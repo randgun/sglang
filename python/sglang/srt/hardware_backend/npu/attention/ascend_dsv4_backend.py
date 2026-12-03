@@ -1700,6 +1700,43 @@ class LowRatioCompressAscendBackendMixin:
             )
         out_dim = kv.shape[-1]
         kv = torch_npu.npu_rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
+        compressed_positions = getattr(fm, f"positions_cmp_padding_c{ratio}")
+        slot = getattr(fm, f"c{ratio}_loc", None)
+        if (
+            is_npu_arch35()
+            and get_parallel().attn_cp_size == 1
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and kv.ndim == 2
+            and kv.shape[0] >= 1024
+            and kv.shape[1] == 512
+            and kv.dtype == torch.bfloat16
+            and kv.is_contiguous()
+            and layer.freqs_cis.shape[1] == 32
+            and slot is not None
+            and slot.numel() == kv.shape[0]
+            and compressed_positions.shape == slot.shape
+            and compressed_positions.ndim == 1
+            and compressed_positions.is_contiguous()
+            and compressed_positions.dtype in (torch.int32, torch.int64)
+        ):
+            pool = self.token_to_kv_pool
+            item = pool.layer_mapping[layer.layer_id]
+            cache = item.compress_kv_pool.kv_buffer[item.compress_layer_id]
+            from sglang.srt.hardware_backend.npu.dsv41_native_layout_cache import (
+                try_write_rope_compressed,
+            )
+
+            if try_write_rope_compressed(
+                kv,
+                compressed_positions,
+                cache,
+                slot,
+                layer.freqs_cis,
+                getattr(layer, "rotary_emb", None),
+                self._dsv4_config.context_len,
+            ):
+                # Keep the native Norm output unrotated for Indexer K.
+                return kv
         latent = kv.clone()
 
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
@@ -5275,7 +5312,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.
