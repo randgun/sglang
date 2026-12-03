@@ -82,6 +82,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.runtime_context import (
     get_context,
+    get_disagg,
     get_exec,
     get_model,
     get_parallel,
@@ -1983,6 +1984,39 @@ class Engram(nn.Module):
             return x
         kv, _ = self.wkv(emb.flatten(-2))
         image_ids = input_ids if self.image_token_id is not None else None
+        if (
+            x.device.type == "npu"
+            and get_disagg().disaggregation_mode == "decode"
+            and gate_basis is None
+            and forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and x.shape[1:] == (4, 5120)
+            and x.dtype == kv.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and kv.is_contiguous()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+                get_tile_kernels_op,
+            )
+
+            op = get_tile_kernels_op(x.device, "engram", "engram_gate_fwd")
+            if op is not None:
+                mask = None if image_ids is None else image_ids == self.image_token_id
+                weight = self.q_weight.float() * self.k_weight.float()
+                return op(
+                    x,
+                    kv.view(x.shape[0], 5, 5120),
+                    weight,
+                    None,
+                    self.eps,
+                    self.clamp_value,
+                    save_for_backward=False,
+                    image_token_mask=mask,
+                    inplace=False,
+                )[0]
         return engram_gate(
             x,
             kv,
