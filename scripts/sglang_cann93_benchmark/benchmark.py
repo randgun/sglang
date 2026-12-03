@@ -138,6 +138,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force_load_balance", action="store_true", help="Align with DeepInfer DEEPINFER_FORCE_LOAD_BALANCE=1")
     parser.add_argument("--enable_decode_graph", action="store_true")
     parser.add_argument("--affinity", default="local12" if os.environ.get("P8_CPU_LAYOUT") else "default", choices=["default", "local12"])
+    parser.add_argument("--profile", action="store_true", help="Enable NPU profiling (equivalent to PROFILE=1)")
+    parser.add_argument(
+        "--profile_ranks",
+        "--profile-ranks",
+        dest="profile_ranks",
+        default=os.environ.get("PROFILE_RANKS", "0"),
+        help="Comma-separated ranks or 'all' to export/parse trace_view.json (default: '0'; also reads PROFILE_RANKS)",
+    )
     parser.add_argument("--profile_memory", action="store_true")
     parser.add_argument("--tracing_path", default=Path("tracing"), type=Path, metavar="DIR")
     parser.add_argument("--result_jsonl", default=None, type=Path, metavar="FILE")
@@ -395,19 +403,35 @@ def main_worker(engine: DirectEngine, *, cfg: dict[str, Any]) -> None:
 
             assert remaining_tokens >= prefill_profile_steps * full_prefill_tokens
             engine.flush_inflight()
-            trace_dir = Path(cfg["tracing_path"]) / cfg["trace_stem"] / "prefill" / f"rank-{tp_rank}"
-            with nprof.profile(
-                activities=[nprof.ProfilerActivity.CPU, nprof.ProfilerActivity.NPU],
-                record_shapes=False,
-                with_stack=False,
-                profile_memory=cfg["profile_memory"],
-                experimental_config=nprof._ExperimentalConfig(profiler_level=nprof.ProfilerLevel.Level1),
-                on_trace_ready=nprof.tensorboard_trace_handler(str(trace_dir)),
-            ):
+            s.device_module.synchronize()
+            dist.barrier(group=cpu_group)
+            trace_dir = (Path(cfg["tracing_path"]) / cfg["trace_stem"] / "prefill" / f"rank-{tp_rank}").resolve()
+            should_trace_this_rank = cfg["profile_ranks"] == "all" or tp_rank in cfg["profile_ranks"]
+            if should_trace_this_rank:
+                trace_dir.mkdir(parents=True, exist_ok=True)
+                if tp_rank == 0:
+                    print(f"[Profile] Capturing {prefill_profile_steps} prefill steps -> {trace_dir.parent}", flush=True)
+                exp_kwargs: dict[str, Any] = {"profiler_level": nprof.ProfilerLevel.Level1}
+                if hasattr(nprof, "ExportType"):
+                    exp_kwargs["export_type"] = [nprof.ExportType.Text]
+                with nprof.profile(
+                    activities=[nprof.ProfilerActivity.CPU, nprof.ProfilerActivity.NPU],
+                    record_shapes=False,
+                    with_stack=False,
+                    profile_memory=cfg["profile_memory"],
+                    experimental_config=nprof._ExperimentalConfig(**exp_kwargs),
+                    on_trace_ready=nprof.tensorboard_trace_handler(str(trace_dir), analyse_flag=True),
+                ):
+                    for _ in range(prefill_profile_steps):
+                        processed = run_stable_prefill_step(measure=False)
+                        assert processed == full_prefill_tokens
+                    s.device_module.synchronize()
+            else:
                 for _ in range(prefill_profile_steps):
                     processed = run_stable_prefill_step(measure=False)
                     assert processed == full_prefill_tokens
                 s.device_module.synchronize()
+            dist.barrier(group=cpu_group)
             while remaining_tokens > 0:
                 run_stable_prefill_step(measure=False)
         else:
@@ -447,18 +471,33 @@ def main_worker(engine: DirectEngine, *, cfg: dict[str, Any]) -> None:
                 from torch_npu import profiler as nprof
 
                 engine.flush_inflight()
-                trace_dir = Path(cfg["tracing_path"]) / cfg["trace_stem"] / "decode" / f"rank-{tp_rank}"
-                with nprof.profile(
-                    activities=[nprof.ProfilerActivity.CPU, nprof.ProfilerActivity.NPU],
-                    record_shapes=False,
-                    with_stack=False,
-                    profile_memory=cfg["profile_memory"],
-                    experimental_config=nprof._ExperimentalConfig(profiler_level=nprof.ProfilerLevel.Level1),
-                    on_trace_ready=nprof.tensorboard_trace_handler(str(trace_dir)),
-                ):
+                s.device_module.synchronize()
+                dist.barrier(group=cpu_group)
+                trace_dir = (Path(cfg["tracing_path"]) / cfg["trace_stem"] / "decode" / f"rank-{tp_rank}").resolve()
+                should_trace_this_rank = cfg["profile_ranks"] == "all" or tp_rank in cfg["profile_ranks"]
+                if should_trace_this_rank:
+                    trace_dir.mkdir(parents=True, exist_ok=True)
+                    if tp_rank == 0:
+                        print(f"[Profile] Capturing {decode_profile_steps + 2} decode steps -> {trace_dir.parent}", flush=True)
+                    exp_kwargs = {"profiler_level": nprof.ProfilerLevel.Level1}
+                    if hasattr(nprof, "ExportType"):
+                        exp_kwargs["export_type"] = [nprof.ExportType.Text]
+                    with nprof.profile(
+                        activities=[nprof.ProfilerActivity.CPU, nprof.ProfilerActivity.NPU],
+                        record_shapes=False,
+                        with_stack=False,
+                        profile_memory=cfg["profile_memory"],
+                        experimental_config=nprof._ExperimentalConfig(**exp_kwargs),
+                        on_trace_ready=nprof.tensorboard_trace_handler(str(trace_dir), analyse_flag=True),
+                    ):
+                        for _ in range(decode_profile_steps + 2):
+                            run_decode_step(measure=False)
+                        s.device_module.synchronize()
+                else:
                     for _ in range(decode_profile_steps + 2):
                         run_decode_step(measure=False)
                     s.device_module.synchronize()
+                dist.barrier(group=cpu_group)
 
         engine.flush_inflight()
         dist.barrier(group=cpu_group)
@@ -538,6 +577,18 @@ def main_worker(engine: DirectEngine, *, cfg: dict[str, Any]) -> None:
                 f"   Step Speed / Max Step       : {decode_metrics['decode_avg_sps']:.3f} steps/s "
                 f"(max_step={decode_metrics['decode_max_step_ms']:.2f} ms)",
             ]
+        if profiling_enabled:
+            trace_root = (Path(cfg["tracing_path"]) / cfg["trace_stem"]).resolve()
+            json_files = sorted(trace_root.rglob("trace_view.json"))
+            lines += [
+                "-" * 76,
+                f" ★ Profiling Trace 目录 : {trace_root}",
+                *(
+                    [f"   - trace_view.json    : {p}" for p in json_files[:4]]
+                    if json_files
+                    else ["   - 原始采集目录已生成（可用 msprof / MindStudio Insight 打开）"]
+                ),
+            ]
         lines.append("=" * 76)
         print("\n".join(lines), flush=True)
         print("Benchmark config: " + ", ".join(f"{k}={v}" for k, v in benchmark_config.items()), flush=True)
@@ -553,7 +604,9 @@ def main_worker(engine: DirectEngine, *, cfg: dict[str, Any]) -> None:
 def main() -> None:
     args = build_parser().parse_args()
     extra_argv = args.extra_argv[1:] if args.extra_argv[:1] == ["--"] else args.extra_argv
-    profiling_enabled = bool(int(os.environ.get("PROFILE", "0")))
+    profiling_enabled = args.profile or bool(int(os.environ.get("PROFILE", "0")))
+    raw_pr = args.profile_ranks.strip().lower()
+    profile_ranks: str | list[int] = "all" if raw_pr == "all" else [int(x) for x in raw_pr.split(",") if x.strip()]
 
     # ================= 并行拓扑 =================
     os.environ.setdefault("RANK", "0")
@@ -691,6 +744,7 @@ def main() -> None:
         "num_extra_experts": num_extra_experts,
         "zos_enabled": resolved["zos_enabled"],
         "profile": profiling_enabled,
+        "profile_ranks": profile_ranks,
         "profile_memory": args.profile_memory,
         "tracing_path": str(args.tracing_path),
         "trace_stem": trace_stem,
