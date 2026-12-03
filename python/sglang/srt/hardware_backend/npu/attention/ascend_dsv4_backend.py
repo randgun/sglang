@@ -54,7 +54,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_exec, get_lora, get_parallel
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
     read_ragged_verify_mode,
@@ -3300,6 +3300,30 @@ class DeepseekV4AscendAttnBackend(
         # Generation, read from the model's own ratios: a draft worker empties
         # the list below, while the spec-support gate must still classify it.
         self._dsv4_is_v41_model = any(ratio in (1, 2) for ratio in hf.compress_ratios)
+        self._prefill_query_graph = None
+        if (
+            envs.SGLANG_NPU_DSV41_PREFILL_QKV_GRAPH.get()
+            and self._dsv4_is_v41_model
+            and is_npu_arch35()
+            and tp_size == 1
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().attn_dcp_size == 1
+            and not self.is_draft_worker
+            and model_runner.spec_algorithm.is_none()
+            and not get_lora().enable_lora
+            and get_disagg().disaggregation_mode == "prefill"
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.prefill_qkv_graph import (
+                PrefillQueryGraph,
+            )
+
+            self._prefill_query_graph = PrefillQueryGraph()
+            if getattr(model_runner.model, "_derived_weight_cache_error", None) is None:
+                model_runner.model._derived_weight_cache_error = (
+                    "Online weight updates are unsupported with Ascend Prefill Q/KV "
+                    "graphs. Disable SGLANG_NPU_DSV41_PREFILL_QKV_GRAPH before updating."
+                )
         if getattr(model_runner, "is_draft_worker", False):
             self._dsv4_compress_ratios = type(hf.compress_ratios)()
         self._dsv4_has_c4 = 4 in self._dsv4_compress_ratios

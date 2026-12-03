@@ -2428,6 +2428,37 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _finish_npu_qkv(
+        self, x, q_lora, qkv_a, positions=None, forward_batch=None, *, rope=None
+    ):
+        q_lora = self.q_norm(q_lora)
+        q, _ = self.wq_b(q_lora)
+        q = q.view(-1, self.n_local_heads, self.head_dim)
+        # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
+        # False) does not -- its only q norm is the q_lora one above.
+        if self.q_head_norm:
+            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+
+        if qkv_a is not None:
+            kv = qkv_a[..., self.q_lora_rank :]
+        else:
+            kv, _ = self.wkv(x)
+        kv = self.kv_norm(kv)
+
+        if rope is None:
+            rope = self._get_npu_rope_position_cache(
+                forward_batch, positions, q.dtype, inverse=False
+            )
+        cos4, sin4 = rope
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            q,
+            kv.unsqueeze(1),
+            cos4,
+            sin4,
+            qk_nope_dim=self.qk_nope_head_dim,
+        )
+        return q_lora, q, kv
+
     def _forward_prepare(
         self,
         x: torch.Tensor,
@@ -2441,13 +2472,6 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
-        if self.fuse_wqa_wkv:
-            qkv_a, _ = self.wqkv_a(x_linear)
-            q_lora = qkv_a[..., : self.q_lora_rank]
-        else:
-            q_lora, _ = self.wq_a(x_linear)
-            qkv_a = None
-
         use_cp = is_cp_active(forward_batch)
         kv: Optional[torch.Tensor]
 
@@ -2457,6 +2481,30 @@ class MQALayer(MqaAttentionBase):
         )
 
         unified = is_unified_kv_triton()
+        graph_qkv = None
+        graph = getattr(attn_backend, "_prefill_query_graph", None)
+        if (
+            graph is not None
+            and _is_npu
+            and not (use_cp or unified or self.use_fused_qk_norm_rope)
+            and q_out is None
+            and x_quant is None
+            and q_rope_out is None
+            and k_nope_out is None
+            and k_rope_out is None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not is_in_breakable_cuda_graph()
+        ):
+            graph_qkv = graph.run(self, x, positions, forward_batch)
+        if graph_qkv is not None:
+            qkv_a = None
+        elif self.fuse_wqa_wkv:
+            qkv_a, _ = self.wqkv_a(x_linear)
+            q_lora = qkv_a[..., : self.q_lora_rank]
+        else:
+            q_lora, _ = self.wq_a(x_linear)
+            qkv_a = None
+
         fp8_2buff = is_unified_kv_fp8()
         is_decode = forward_batch.forward_mode.is_decode_or_idle()
         # The kernel is token-indexed (q, kv and positions are all length M), so
@@ -2637,30 +2685,12 @@ class MQALayer(MqaAttentionBase):
             elif not (unified and fuse_verify and not fuse_verify_fp8):
                 kv = None
         elif _is_npu:
-            q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
-            q = q.view(-1, self.n_local_heads, self.head_dim)
-            # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
-            # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm:
-                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-
-            if qkv_a is not None:
-                kv = qkv_a[..., self.q_lora_rank :]
+            if graph_qkv is None:
+                q_lora, q, kv = self._finish_npu_qkv(
+                    x, q_lora, qkv_a, positions, forward_batch
+                )
             else:
-                kv, _ = self.wkv(x)
-            kv = self.kv_norm(kv)
-
-            cos4, sin4 = self._get_npu_rope_position_cache(
-                forward_batch, positions, q.dtype, inverse=False
-            )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
+                q_lora, q, kv = graph_qkv
             kv_for_cache = kv
             if use_cp:
                 kv_for_cache = cp_gather_full_sequence_states(
