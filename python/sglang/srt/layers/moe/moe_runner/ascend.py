@@ -511,7 +511,9 @@ def _pre_permute_alltoallv(
         .repeat(recv_counts.shape[0], 1)
         .reshape(-1)
     )
-    local_ids = torch.repeat_interleave(local_ids, local_counts).view(-1, 1)
+    local_ids = torch.repeat_interleave(
+        local_ids, local_counts, output_size=received.shape[0]
+    ).view(-1, 1)
 
     if quant_mode not in (-1, INT8_QUANT_MODE) and received_scale is not None:
         received_scale = _reshape_received_scale(received_scale)
