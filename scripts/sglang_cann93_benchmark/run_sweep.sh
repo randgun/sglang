@@ -204,7 +204,7 @@ for IDX in "${!SWEEP_VALUES[@]}"; do
     echo "--- point ${SWEEP_FLAG#--}${VALUE} ($(date +%H:%M:%S)) ---"
     MASTER_PORT=$((BASE_PORT + IDX)) \
     HCCL_IF_BASE_PORT=$((HCCL_BASE_PORT + (IDX * 32) % 4000)) \
-    PROFILE=0 python3 -u "${SCRIPT_DIR}/benchmark.py" \
+    PROFILE="${PROFILE:-0}" python3 -u "${SCRIPT_DIR}/benchmark.py" \
         "${SWEEP_FLAG}" "${VALUE}" \
         "${EXTRA_ARGS[@]}" \
         --result_jsonl "${RESULTS}" \
