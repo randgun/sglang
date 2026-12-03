@@ -1,8 +1,8 @@
-"""SGLang (CANN 9.3 / Ascend 950) 共享推理配置、环境设置与 ServerArgs 构造。
+"""SGLang (CANN 9.3 / Ascend 950) 环境配置与 `sglang.benchmark.offline_throughput` 参数构造。
 
-架构 1:1 对齐 DeepInfer `examples/_config.py`：
-- 顶层绝不提前 import torch / torch_npu / sglang，保证环境变量在 ACL 初始化前生效；
-- 默认开启 Overlap Scheduling（对标 `DEEPINFER_ZERO_OVERHEAD_SCHEDULING=1`），消除步间同步阻塞。
+严格遵循 `randgun/sglang#47` 与 `randgun/sglang#42`：
+- 完全保持 SGLang 原生 `Engine` + `Scheduler.run_event_loop()`（含原生 Overlap Schedule），不使用任何外部/DeepInfer 自定义单步调度；
+- 自动完成 CANN 9.3 环境探测、`bisheng` GCC 13 C++20 头文件预检、`SGLANG_PATH` 子进程透传（屏蔽容器内 PEP-660 editable 抢占）与 Engram Offload 自动回退。
 """
 
 from __future__ import annotations
@@ -16,15 +16,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from sglang.srt.server_args import ServerArgs
+from typing import Any
 
 DEFAULT_MODEL_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 
 ASCEND_CANN93_ENV: dict[str, str] = {
     "HCCL_BUFFSIZE": "400",
+    "DEEPEP_HCCL_BUFFSIZE": "400",
     "HCCL_OP_EXPANSION_MODE": "AIV",
     "ASCEND_USE_FIA": "1",
     "DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ": "1",
@@ -54,6 +52,42 @@ ASCEND_CANN93_ENV: dict[str, str] = {
     "OMP_NUM_THREADS": "1",
 }
 
+_SITECUSTOMIZE_CODE = """\
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+
+if _sgl_py := os.environ.get("SGLANG_PYTHON_ROOT"):
+    while _sgl_py in sys.path:
+        sys.path.remove(_sgl_py)
+    sys.path.insert(0, _sgl_py)
+    sys.meta_path[:] = [
+        f
+        for f in sys.meta_path
+        if not (
+            "editable" in type(f).__name__.lower()
+            and "sglang" in getattr(f, "__module__", "").lower()
+        )
+    ]
+
+if _raw_env := os.environ.get("BENCH_BISHENG_ENV_JSON"):
+    for _k, _v in json.loads(_raw_env).items():
+        if _v:
+            os.environ[_k] = _v
+        else:
+            os.environ.pop(_k, None)
+
+_rest = [p for p in sys.path if p and os.path.abspath(p) != _THIS_DIR]
+_spec = importlib.machinery.PathFinder.find_spec("sitecustomize", _rest)
+if _spec is not None and _spec.loader is not None:
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+"""
+
 
 def resolve_model_path(model_name: str) -> str:
     if model_name == DEFAULT_MODEL_NAME:
@@ -71,7 +105,7 @@ def resolve_model_path(model_name: str) -> str:
 
 
 def _ensure_valid_ascend_env() -> None:
-    """若当前环境未设置 ASCEND_HOME_PATH 或指向不存在的路径（如裸机与容器路径差异），自动探测修复。"""
+    """若当前环境未设置 ASCEND_HOME_PATH 或指向不存在的路径，自动探测修复。"""
     cur = os.environ.get("ASCEND_HOME_PATH", "")
     if cur and Path(cur).is_dir():
         return
@@ -96,8 +130,25 @@ def _ensure_valid_ascend_env() -> None:
             return
 
 
+def _install_sitecustomize_hook(py_root_str: str) -> str:
+    """生成轻量 sitecustomize.py 置顶进 PYTHONPATH，确保 Engine spawn 的所有子进程均优先加载指定 SGLang 源码并保持 bisheng 头文件环境。"""
+    work_base = Path(os.environ.get("WORK_DIR") or (Path(__file__).resolve().parent / ".work-cann930"))
+    hook_dir = work_base / "bench_site"
+    try:
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        sc_file = hook_dir / "sitecustomize.py"
+        if not sc_file.is_file() or sc_file.read_text(encoding="utf-8") != _SITECUSTOMIZE_CODE:
+            sc_file.write_text(_SITECUSTOMIZE_CODE, encoding="utf-8")
+    except OSError:
+        hook_dir = Path(tempfile.gettempdir()) / f"sglang-bench-site-{os.getuid() if hasattr(os, 'getuid') else 0}"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        (hook_dir / "sitecustomize.py").write_text(_SITECUSTOMIZE_CODE, encoding="utf-8")
+    os.environ["SGLANG_PYTHON_ROOT"] = py_root_str
+    return str(hook_dir.resolve())
+
+
 def configure_sglang_path(sglang_path: str | None = None) -> str | None:
-    """支持通过 --sglang-path 或环境变量 SGLANG_PATH 指定 SGLang 源码目录（若脚本位于仓库内则自动识别外层仓库），并屏蔽容器内 editable 包抢占。"""
+    """支持通过 --sglang-path 或环境变量 SGLANG_PATH 指定 SGLang 源码目录，并透传给 Engine 所有子进程。"""
     raw = (sglang_path or os.environ.get("SGLANG_PATH", "")).strip()
     if not raw:
         repo_cand = Path(__file__).resolve().parents[2]
@@ -115,13 +166,18 @@ def configure_sglang_path(sglang_path: str | None = None) -> str | None:
             f"SGLANG_PATH={raw!r} 下未找到 sglang/__init__.py 或 python/sglang/__init__.py"
         )
     py_root_str = str(py_root)
+    hook_dir_str = _install_sitecustomize_hook(py_root_str)
     os.environ["SGLANG_PATH"] = py_root_str
-    cur_pp = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != py_root_str]
-    os.environ["PYTHONPATH"] = os.pathsep.join([py_root_str, *cur_pp])
-    if py_root_str in sys.path:
-        sys.path.remove(py_root_str)
+    cur_pp = [
+        p
+        for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+        if p and p not in (py_root_str, hook_dir_str)
+    ]
+    os.environ["PYTHONPATH"] = os.pathsep.join([hook_dir_str, py_root_str, *cur_pp])
+    for entry in (py_root_str, hook_dir_str):
+        if entry in sys.path:
+            sys.path.remove(entry)
     sys.path.insert(0, py_root_str)
-    # 屏蔽容器内 pip install -e /sgl-workspace/sglang/python 注入的 PEP-660 _EditableFinder，确保优先加载自定义路径
     sys.meta_path[:] = [
         finder
         for finder in sys.meta_path
@@ -326,8 +382,15 @@ def setup_common_env(
     force_load_balance: bool,
     affinity: str = "default",
     sglang_path: str | None = None,
+    profile_with_stack: bool = False,
+    profile_record_shapes: bool = False,
+    profile_lite: bool = False,
+    profile_npu_only: bool = False,
+    profile_activities: list[str] | None = None,
+    profiler_level: str = "level1",
+    profile_memory: bool = False,
 ) -> None:
-    """设置推理底层环境变量（对标 DeepInfer `setup_common_env`）。"""
+    """设置 CANN 9.3 与 SGLang 环境变量（不介入任何调度器逻辑）。"""
     configure_sglang_path(sglang_path)
     _ensure_valid_ascend_env()
     _auto_configure_bisheng_cxx_env()
@@ -338,39 +401,54 @@ def setup_common_env(
         os.environ.get("P8_ALLOC_CONF", "expandable_segments:True"),
     )
     os.environ["BENCH_AFFINITY"] = affinity
-    # 对标 DeepInfer DEEPINFER_FORCE_LOAD_BALANCE=1：可控开启强制专家均衡或保留真实路由
+    os.environ["SGLANG_PROFILE_WITH_STACK"] = "1" if profile_with_stack else "0"
+    os.environ["SGLANG_PROFILE_RECORD_SHAPES"] = "1" if profile_record_shapes else "0"
+    os.environ["PROFILE_WITH_STACK"] = "1" if profile_with_stack else "0"
+    os.environ["PROFILE_RECORD_SHAPES"] = "1" if profile_record_shapes else "0"
+    os.environ["PROFILE_LITE"] = "1" if profile_lite else "0"
+    os.environ["PROFILE_NPU_ONLY"] = "1" if profile_npu_only else "0"
+    if profile_activities:
+        os.environ["PROFILE_ACTIVITIES"] = ",".join(profile_activities)
+    os.environ["PROFILER_LEVEL"] = profiler_level
+    os.environ["PROFILE_MEMORY"] = "1" if profile_memory else "0"
     os.environ["SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS"] = "1" if force_load_balance else "0"
     os.environ["SGLANG_SIMULATE_UNIFORM_EXPERTS"] = "0"
 
 
-def create_server_args(
+def build_offline_throughput_argv(
     model_name: str,
     *,
+    mode: str,
+    run_dir: Path,
     ep_size: int,
     cp_size: int,
     dp_size: int,
-    max_num_seqs: int,
-    max_num_batched_tokens: int,
+    chunksize: int,
     context_length: int,
     non_cached_tokens: int,
-    max_tokens: int,
-    max_model_len: int | None,
-    mem_fraction_static: float = 0.90,
+    decode_num_requests: int,
+    mem_fraction_static: float = 0.85,
     max_total_tokens: int | None = None,
+    max_model_len: int | None = None,
     yoco_clip: int = 140,
-    moe_provider: str,
+    moe_provider: str = "auto",
     enable_deepmegamoe: bool = False,
-    num_extra_experts: int,
-    enable_eplb: bool,
+    num_extra_experts: int = 32,
+    enable_eplb: bool = True,
     engram_offload: bool = True,
     engram_config: str | None = None,
     eplb_rebalance_iters: int | None = None,
     nextn: int = 0,
-    zos_enabled: bool = True,
+    draft_acceptance: float = 0.75,
+    disable_overlap_schedule: bool = False,
     enable_decode_graph: bool = False,
+    profile_steps: int = 0,
+    profile_dp_rank: int = 0,
+    profile_ranks_str: str = "0",
+    bench_seed: int = 42,
     extra_argv: list[str] | None = None,
-) -> tuple[ServerArgs, dict[str, Any]]:
-    """构造 SGLang `ServerArgs`（参数语义对齐 DeepInfer `create_llm`）。"""
+) -> tuple[list[str], dict[str, Any]]:
+    """构造传递给 `python -m sglang.benchmark.offline_throughput` 的标准命令行参数。"""
     model_path = resolve_model_path(model_name)
     hf_cfg = json.loads((Path(model_path) / "config.json").read_text(encoding="utf-8"))
     has_engram = hf_cfg.get("model_type") == "deepseek_v41"
@@ -378,16 +456,14 @@ def create_server_args(
     if enable_deepmegamoe:
         moe_provider = "deepmegamoe"
 
-    # 先在 import sglang 前落盘通信与分发缓冲环境变量，确保子进程与主进程一致
-    os.environ.setdefault("DEEPEP_HCCL_BUFFSIZE", "400")
-    if moe_provider in ("deepmegamoe", "cann_megamoe") and max_num_seqs > 0:
+    if moe_provider in ("deepmegamoe", "cann_megamoe") and decode_num_requests > 0:
         os.environ.setdefault(
             "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK",
-            str(min(2048, max(128, max_num_seqs * (nextn + 1)))),
+            str(min(2048, max(128, decode_num_requests * (nextn + 1)))),
         )
 
     supports_deepmegamoe_unified = False
-    if moe_provider == "deepmegamoe":
+    if moe_provider in ("deepmegamoe", "deepgemm"):
         try:
             from sglang.srt.hardware_backend.npu.moe.config import _validate_deepgemm_prefill
 
@@ -396,20 +472,19 @@ def create_server_args(
             supports_deepmegamoe_unified = False
 
     if moe_provider == "auto":
-        prefill_mode = "allgather" if max_num_batched_tokens <= 4096 else "alltoallv"
+        prefill_mode = "allgather" if chunksize <= 4096 else "alltoallv"
         decode_mode, provider, mode_label = "low_latency", "cann", prefill_mode
     elif moe_provider in ("allgather", "alltoallv"):
         prefill_mode, decode_mode, provider, mode_label = moe_provider, "low_latency", "cann", moe_provider
     elif moe_provider == "cann_megamoe":
         prefill_mode, decode_mode, provider, mode_label = "fused_op", "fused_op", "cann", "cann_megamoe"
-    elif moe_provider == "deepmegamoe":
-        prefill_mode, provider = "fused_op", "deepgemm"
-        if supports_deepmegamoe_unified:
-            decode_mode, mode_label = "fused_op", "deepmegamoe"
-        else:
-            decode_mode, mode_label = "low_latency", "deepmegamoe_pd"
-    elif moe_provider == "deepgemm":
-        prefill_mode, decode_mode, provider, mode_label = "fused_op", "low_latency", "deepgemm", "deepgemm_pd"
+    elif moe_provider in ("deepmegamoe", "deepgemm"):
+        if not supports_deepmegamoe_unified:
+            raise RuntimeError(
+                "Engine / offline_throughput requires unified DeepMegaMoE support "
+                "(decode='fused_op') in sglang.srt.hardware_backend.npu.moe.config"
+            )
+        prefill_mode, decode_mode, provider, mode_label = "fused_op", "fused_op", "deepgemm", "deepmegamoe"
     else:
         raise ValueError(f"Unsupported moe_provider: {moe_provider}")
 
@@ -417,45 +492,39 @@ def create_server_args(
     if provider != "cann":
         moe_cfg["fused_op_provider"] = provider
 
-    # allgather / alltoallv / deepgemm(deepmegamoe) 均复用 tp_group，仅 CANN MC2 / CANN MegaMoE 使用 moe_ep_group
-    needs_ep_comm = (
-        provider == "cann"
-        and (decode_mode == "fused_op" or (max_num_seqs > 0 and decode_mode == "low_latency"))
-    ) or (provider == "deepgemm" and max_num_seqs > 0 and nextn > 0)
-    os.environ["BENCH_NEEDS_DECODE_EP"] = "1" if needs_ep_comm else "0"
-
-    # sglang_kelon 的 deepmegamoe (decode="fused_op") 原生支持统一模式 + ZOS Overlap；仅旧版单 Prefill deepgemm 需固定 PD 模式
-    needs_pd_prefill = provider == "deepgemm" and decode_mode != "fused_op"
-    effective_zos = False if needs_pd_prefill else zos_enabled
     effective_eplb = False if provider == "deepgemm" else enable_eplb
     effective_deepmegamoe = provider == "deepgemm"
+    effective_overlap = not disable_overlap_schedule
 
     page_size = 128
-    cached_tokens = context_length - non_cached_tokens
-    engine_ctx_len = max_model_len or max(135168, context_length + max_tokens + 4096)
-    reqs_per_chunk = max(1, (max_num_batched_tokens + non_cached_tokens - 1) // non_cached_tokens)
-    # SGLang 的 --max-running-requests 与 --chunked-prefill-size 均为跨 DP 全局预算，内部会除以 attn_dp_size：
-    # 这里按单 DP rank 所需并发槽位乘上 dp_size，避免预填中途因单卡槽位耗尽提前切入 Decode
-    per_rank_max_reqs = max(16, max_num_seqs + 2 * reqs_per_chunk + 8)
-    global_max_running_reqs = per_rank_max_reqs * dp_size
+    reqs_per_chunk = max(1, (chunksize + non_cached_tokens - 1) // non_cached_tokens)
+    per_rank_slots = max(64, decode_num_requests + 2 * reqs_per_chunk + 16)
+    global_max_running_reqs = per_rank_slots * dp_size
+
+    max_out_tokens = (200 * (nextn + 1)) if mode == "decode" else 16
+    engine_ctx_len = max_model_len or max(135168, context_length + max_out_tokens + 4096)
 
     if max_total_tokens is None and "MAX_TOTAL_TOKENS" in os.environ:
         raw_kv = int(os.environ["MAX_TOTAL_TOKENS"])
         max_total_tokens = raw_kv if raw_kv > 0 else None
 
-    argv = [
+    base_port = int(os.environ.get("MASTER_PORT", "29500"))
+    http_port = int(os.environ.get("SGLANG_BENCH_PORT", str(30000 + (base_port % 500) * 32)))
+
+    common_server_argv = [
         "--model-path", model_path,
         "--device", "npu",
         "--tp-size", str(ep_size),
         "--attn-dp-size", str(dp_size),
         "--ep-size", str(ep_size),
+        "--port", str(http_port),
+        "--nccl-port", str(base_port),
         "--context-length", str(engine_ctx_len),
         "--mem-fraction-static", str(mem_fraction_static),
         "--max-running-requests", str(global_max_running_reqs),
-        "--chunked-prefill-size", str(max_num_batched_tokens * dp_size),
-        "--max-prefill-tokens", str(max(131072, context_length, max_num_batched_tokens)),
+        "--max-prefill-tokens", str(max(131072, context_length, chunksize)),
         "--page-size", str(page_size),
-        "--random-seed", "42",
+        "--random-seed", str(bench_seed),
         "--attention-backend", "dsv4",
         "--trust-remote-code",
         "--language-model-only",
@@ -467,60 +536,57 @@ def create_server_args(
         "--swa-prefix-tails", "32",
         "--enable-cache-report",
         "--disable-prefill-cuda-graph",
-        "--skip-server-warmup",
-        "--skip-tokenizer-init",
     ]
     if dp_size > 1:
-        argv.append("--enable-dp-lm-head")
+        common_server_argv.append("--enable-dp-lm-head")
     if cp_size > 1:
-        argv += ["--attn-cp-size", str(cp_size)]
+        common_server_argv += ["--attn-cp-size", str(cp_size)]
     if max_total_tokens is not None:
-        argv += ["--max-total-tokens", str(max_total_tokens)]
-    if not effective_zos:
-        argv.append("--disable-overlap-schedule")
+        common_server_argv += ["--max-total-tokens", str(max_total_tokens)]
+    if disable_overlap_schedule:
+        common_server_argv.append("--disable-overlap-schedule")
     if not enable_decode_graph:
-        argv.append("--disable-decode-cuda-graph")
-    argv.append("--enable-decoder-swa-bounded-replay" if yoco_clip > 0 else "--no-enable-decoder-swa-bounded-replay")
+        common_server_argv.append("--disable-decode-cuda-graph")
+    common_server_argv.append(
+        "--enable-decoder-swa-bounded-replay" if yoco_clip > 0 else "--no-enable-decoder-swa-bounded-replay"
+    )
+
     effective_engram_offload = False
     if engram_config:
-        argv += ["--engram-config", engram_config]
+        common_server_argv += ["--engram-config", engram_config]
         effective_engram_offload = '"cpu"' in engram_config
     elif engram_offload and has_engram:
         ok_mf, reason_mf = _probe_npu_engram_offload()
         if ok_mf:
-            base_port = int(os.environ.get("MASTER_PORT", "29500"))
             store_port = 18500 + (base_port % 1000)
             pool_cfg = {
                 "placement": "cpu",
                 "pool": {"store_url": f"tcp://127.0.0.1:{store_port}"},
             }
-            argv += ["--engram-config", json.dumps(pool_cfg, separators=(",", ":"))]
+            common_server_argv += ["--engram-config", json.dumps(pool_cfg, separators=(",", ":"))]
             effective_engram_offload = True
         else:
             print(
                 f"[WARNING] NPU Engram CPU Offload 不可用 ({reason_mf})，"
-                "已自动回退为 NPU HBM 分片常驻 (placement='gpu'，对标 DeepInfer Ascend 默认策略)。",
+                "已自动回退为 NPU HBM 分片常驻 (placement='gpu')。",
                 flush=True,
             )
-    if effective_eplb:
-        argv += ["--enable-eplb", "--ep-dispatch-algorithm", "dynamic"]
-        if eplb_rebalance_iters is not None:
-            argv += ["--eplb-rebalance-num-iterations", str(eplb_rebalance_iters)]
-    else:
-        argv += ["--ep-dispatch-algorithm", "static"]
 
-    if needs_pd_prefill:
-        # resolve_once() 校验禁止 prefill 直接填 fake；传 ascend 通过参数校验，Worker 启动时注入内存级 FakeKVManager
-        argv += ["--disaggregation-mode", "prefill", "--disaggregation-transfer-backend", os.environ.get("PD_BACKEND", "ascend")]
+    if effective_eplb:
+        common_server_argv += ["--enable-eplb", "--ep-dispatch-algorithm", "dynamic"]
+        if eplb_rebalance_iters is not None:
+            common_server_argv += ["--eplb-rebalance-num-iterations", str(eplb_rebalance_iters)]
+    else:
+        common_server_argv += ["--ep-dispatch-algorithm", "static"]
 
     if nextn > 0:
-        argv += [
+        common_server_argv += [
             "--speculative-algorithm", "DSPARK",
             "--speculative-num-steps", str(nextn),
             "--speculative-num-draft-tokens", str(nextn + 1),
         ]
         if provider == "deepgemm":
-            argv += [
+            common_server_argv += [
                 "--speculative-moe-ascend-ops-config",
                 '{"prefill":"alltoallv","decode":"low_latency","fused_op_provider":"cann"}',
             ]
@@ -529,23 +595,83 @@ def create_server_args(
             os.environ.pop(k, None)
 
     if numa := os.environ.get("NUMA_NODES", "").strip():
-        argv += ["--numa-node", *numa.split()]
+        common_server_argv += ["--numa-node", *numa.split()]
+
+    if mode == "prefill":
+        # PR #47 steady-prefill：由 --prefill-batch-size 自动乘 attn-dp-size 推导 --chunked-prefill-size
+        prefill_floor = max(64, decode_num_requests)
+        argv = [
+            "steady-prefill",
+            *common_server_argv,
+            "--prefill-batch-size", str(chunksize),
+            "--input-len", str(context_length),
+            "--suffix-len", str(non_cached_tokens),
+            "--decode-num-requests", str(prefill_floor),
+            "--bench-seed", str(bench_seed),
+            "--run-dir", str(run_dir.resolve()),
+        ]
+        if profile_steps > 0:
+            argv += [
+                "--bench-profile-steps", str(profile_steps),
+                "--bench-profile-dp-rank", str(profile_dp_rank),
+                "--bench-profile-ranks", profile_ranks_str,
+            ]
+    elif mode == "decode":
+        # PR #42 steady-decode：SGLang 原生 Engine + Scheduler 稳态 Decode
+        if decode_num_requests <= 0:
+            raise ValueError("--mode decode requires --decode_num_requests > 0")
+        argv = [
+            "steady-decode",
+            *common_server_argv,
+            "--chunked-prefill-size", str(chunksize * dp_size),
+            "--decode-batch-size-per-dp", str(decode_num_requests),
+            "--input-len", str(context_length),
+            "--suffix-len", str(non_cached_tokens),
+            "--assumed-acceptance", str(draft_acceptance),
+            "--bench-seed", str(bench_seed),
+            "--run-dir", str(run_dir.resolve()),
+        ]
+        if profile_steps > 0:
+            argv += [
+                "--bench-profile-steps", str(profile_steps),
+                "--bench-profile-dp-rank", str(profile_dp_rank),
+            ]
+    elif mode == "offline":
+        # 通用标准 offline_throughput 模式
+        cached_len = max(0, context_length - non_cached_tokens)
+        prompts_per_dp = max(16, decode_num_requests if decode_num_requests > 0 else 64)
+        out_len = 64 if decode_num_requests > 0 else 1
+        argv = [
+            *common_server_argv,
+            "--chunked-prefill-size", str(chunksize * dp_size),
+            "--dataset-name", "generated-shared-prefix",
+            "--gsp-num-groups", str(dp_size),
+            "--gsp-prompts-per-group", str(prompts_per_dp),
+            "--gsp-system-prompt-len", str(cached_len),
+            "--gsp-question-len", str(non_cached_tokens),
+            "--gsp-output-len", str(out_len),
+            "--result-filename", str((run_dir / "offline_result.jsonl").resolve()),
+        ]
+        if profile_steps > 0:
+            argv += ["--profile", "--profile-steps", str(profile_steps)]
+    else:
+        raise ValueError(f"Unsupported benchmark mode: {mode!r}")
+
     if extra_argv:
         argv += extra_argv
 
     import sglang
-    from sglang.srt.plugins import load_plugins
-    from sglang.srt.server_args import prepare_server_args
 
-    load_plugins()
-    server_args = prepare_server_args(argv)
-    server_args.resolve_once()
-    info = server_args.resolved_dict()
-    info["sglang_file"] = str(Path(sglang.__file__).resolve())
-    info["moe_prefill_mode"] = mode_label
-    info["zos_enabled"] = not info["disable_overlap_schedule"]
-    info["effective_eplb"] = effective_eplb
-    info["effective_engram_offload"] = effective_engram_offload
-    info["effective_deepmegamoe"] = effective_deepmegamoe
-    info["engine_argv"] = argv
-    return server_args, info
+    meta = {
+        "sglang_file": str(Path(sglang.__file__).resolve()),
+        "model_path": model_path,
+        "mode": mode,
+        "moe_prefill_mode": mode_label,
+        "effective_overlap": effective_overlap,
+        "effective_eplb": effective_eplb,
+        "effective_engram_offload": effective_engram_offload,
+        "effective_deepmegamoe": effective_deepmegamoe,
+        "enable_dp_attention": dp_size > 1,
+        "offline_argv": argv,
+    }
+    return argv, meta

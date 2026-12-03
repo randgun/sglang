@@ -1,6 +1,6 @@
-"""将 SGLang / DeepInfer 扫点 JSONL 绘制成吞吐-延迟 Pareto 曲线（支持同图叠加 DeepInfer 基线对比）。
+"""将 SGLang (`steady-prefill` / `steady-decode`) 或 DeepInfer 扫点 JSONL 绘制成吞吐-延迟 Pareto 曲线。
 
-完全兼容 DeepInfer `examples/sweep/plot_pareto.py` 的 JSONL 格式：
+同时兼容 `sglang.benchmark.offline_throughput steady-prefill / steady-decode` 原生字段与 DeepInfer 基线 JSONL：
   python3 plot_pareto.py --mode prefill --result_jsonl sweeps/sglang/results.jsonl \
       --baseline_jsonl /path/to/deepinfer/sweeps/npu-prefill-128k/results.jsonl --device_type NPU
 """
@@ -17,10 +17,20 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.ticker import FuncFormatter  # noqa: E402
 
+
 def _point_key(record: dict, mode: str) -> int:
     if mode == "decode":
-        return int(record["decode_num_requests"])
-    return int(record["chunksize"] if "chunksize" in record else record["prefill_batch_size"])
+        return int(record.get("decode_num_requests", record.get("batch_per_dp", 0)))
+    for k in ("chunksize", "chunked_prefill_size_per_dp", "prefill_batch_size"):
+        if k in record and record[k] is not None:
+            return int(record[k])
+    raise KeyError(f"Missing chunksize key in record: {list(record)}")
+
+
+def _has_metric(record: dict, mode: str) -> bool:
+    if mode == "decode":
+        return "decode_tokens_per_s_per_device" in record or "decode_tokens_per_s_per_gpu" in record
+    return "prefill_tokens_per_s_per_device" in record or "prefill_tokens_per_s_per_gpu" in record
 
 
 def load_points(path: Path, mode: str) -> list[dict]:
@@ -29,11 +39,11 @@ def load_points(path: Path, mode: str) -> list[dict]:
         if not line.strip():
             continue
         record = json.loads(line)
-        if f"{mode}_tokens_per_s_per_gpu" not in record:
+        if not _has_metric(record, mode):
             continue
         latest[_point_key(record, mode)] = record
     if not latest:
-        raise ValueError(f"{path} 中未找到包含 {mode}_tokens_per_s_per_gpu 的有效记录")
+        raise ValueError(f"{path} 中未找到包含 {mode} 吞吐指标的有效记录")
     return [latest[v] for v in sorted(latest)]
 
 
@@ -41,11 +51,23 @@ def extract_xy(points: list[dict], mode: str, draft_acceptance: float) -> tuple[
     if mode == "decode":
         tau = 1.0 + points[0].get("nextn", 0) * draft_acceptance
         xs = [p["decode_avg_sps"] * tau for p in points]
-        ys = [p["decode_avg_sps"] * p["decode_num_requests"] * tau / p.get("cp", 1) for p in points]
-        labels = [f"{p['decode_num_requests']:,}" for p in points]
+        ys = [
+            p["decode_avg_sps"] * _point_key(p, "decode") * tau / p.get("cp", 1)
+            for p in points
+        ]
+        labels = [f"{_point_key(p, 'decode'):,}" for p in points]
         return xs, ys, labels
-    xs = [p["prefill_window_seconds"] / p["prefill_window_steps"] * 1000.0 for p in points]
-    ys = [p["prefill_tokens_per_s_per_gpu"] for p in points]
+
+    xs = [
+        float(p["prefill_avg_step_ms"])
+        if "prefill_avg_step_ms" in p
+        else (p["prefill_window_seconds"] / p["prefill_window_steps"] * 1000.0)
+        for p in points
+    ]
+    ys = [
+        float(p.get("prefill_tokens_per_s_per_device", p["prefill_tokens_per_s_per_gpu"]))
+        for p in points
+    ]
     labels = [f"{_point_key(p, 'prefill'):,}" for p in points]
     return xs, ys, labels
 
@@ -54,8 +76,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", required=True, choices=["prefill", "decode"])
     parser.add_argument("--result_jsonl", required=True, type=Path)
-    parser.add_argument("--baseline_jsonl", default=None, type=Path, help="可选：叠加对比的 DeepInfer results.jsonl")
-    parser.add_argument("--label", default="SGLang (Direct)", help="主曲线图例名称")
+    parser.add_argument("--baseline_jsonl", default=None, type=Path, help="可选：叠加对比的基线 results.jsonl")
+    parser.add_argument("--label", default="SGLang (Native Scheduler)", help="主曲线图例名称")
     parser.add_argument("--baseline_label", default="DeepInfer", help="基线曲线图例名称")
     parser.add_argument("--out", default=None, type=Path)
     parser.add_argument("--device_type", default="NPU", choices=["GPU", "NPU"])
@@ -92,22 +114,20 @@ def main() -> None:
         ax.legend(frameon=False, fontsize=11)
 
     head = pts[0]
+    ctx_len = head.get("context_length", head.get("input_len", 131072))
+    non_cached = head.get("non_cached_tokens", head.get("suffix_len", 4096))
+    ep_sz = head.get("ep_size", head.get("tp_size", 8))
+    dp_sz = head.get("dp_size", head.get("dp", 8))
     if args.mode == "prefill":
         title = "Prefill: Non-cached Input Throughput vs. Latency"
-        replay = f"Bounded Replay ({head.get('yoco_clip')})" if head.get("yoco_clip") else "Full Replay"
-        subtitle = (
-            f"EP{head['ep_size']}DP{head['dp_size']} | context {head['context_length']:,} | "
-            f"non_cached {head['non_cached_tokens']:,} | {replay}"
-        )
+        replay = f"Bounded Replay ({head.get('yoco_clip')})" if head.get("yoco_clip", 140) else "Full Replay"
+        subtitle = f"EP{ep_sz}DP{dp_sz} | context {ctx_len:,} | non_cached {non_cached:,} | {replay}"
         xlabel = "Latency (ms / prefill step)"
         ylabel = f"Non-cached Input Throughput (tokens/s/{args.device_type})"
     else:
         tau = 1.0 + head.get("nextn", 0) * args.draft_acceptance
         title = "Decode: Output Throughput vs. Interactivity"
-        subtitle = (
-            f"EP{head['ep_size']}DP{head['dp_size']} | context {head['context_length']:,} | "
-            f"nextn={head.get('nextn', 0)} (τ={tau:.2f})"
-        )
+        subtitle = f"EP{ep_sz}DP{dp_sz} | context {ctx_len:,} | nextn={head.get('nextn', 0)} (τ={tau:.2f})"
         xlabel = "Per-User Speed (tokens/s/user)"
         ylabel = f"Output Throughput (tokens/s/{args.device_type})"
 

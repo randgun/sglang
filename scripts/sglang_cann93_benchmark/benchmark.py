@@ -1,51 +1,100 @@
-"""SGLang V4.1 benchmark and profile (1:1 aligned with DeepInfer `examples/benchmark.py`)."""
+"""SGLang V4.1 benchmark & profile driver via `sglang.benchmark.offline_throughput`.
+
+严格对齐 `randgun/sglang#47` (`steady-prefill`) 与 `randgun/sglang#42` (`steady-decode`)：
+全程使用 SGLang 原生 `Engine` 与 `Scheduler.run_event_loop()`（含原生 Overlap Schedule），绝不接管或替换调度器事件循环。
+"""
 
 from __future__ import annotations
 
 import argparse
-from array import array
-from collections import deque
-import functools
-import gc
-from itertools import pairwise
+from contextlib import nullcontext
+from datetime import datetime
 import json
 import os
 from pathlib import Path
-import random
-import time
-from typing import TYPE_CHECKING, Any
+import tempfile
+from typing import Any
 
-from _config import DEFAULT_MODEL_NAME, create_server_args, setup_common_env
-from _launch import DirectEngine, launch_dp
+from _config import DEFAULT_MODEL_NAME, build_offline_throughput_argv, setup_common_env
+from _launch import format_offline_cmd, run_offline_throughput
 
-if TYPE_CHECKING:
-    from sglang.srt.sampling.sampling_params import SamplingParams
-
-TOKEN_LOW, TOKEN_HIGH = 1000, 50000
 PAGE_SIZE = 128
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="SGLang V4.1 benchmark and profile (aligned with DeepInfer)")
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on", "y")
 
-    # model & parallel
-    parser.add_argument("--model_name", default=DEFAULT_MODEL_NAME, help="HF model id or local HF checkpoint directory")
+
+def _normalize_profiler_level(raw: str) -> str:
+    val = raw.strip().lower()
+    mapping = {
+        "0": "level0",
+        "level0": "level0",
+        "l0": "level0",
+        "1": "level1",
+        "level1": "level1",
+        "l1": "level1",
+        "2": "level2",
+        "level2": "level2",
+        "l2": "level2",
+        "none": "level_none",
+        "level_none": "level_none",
+    }
+    if val not in mapping:
+        raise argparse.ArgumentTypeError(
+            f"Unsupported --profiler-level {raw!r}; choose from level0, level1, level2, level_none"
+        )
+    return mapping[val]
+
+
+def _parse_profile_activities(raw: str) -> list[str]:
+    acts: list[str] = []
+    for part in raw.split(","):
+        tok = part.strip().lower()
+        if not tok:
+            continue
+        if tok in ("gpu", "cuda", "npu"):
+            tok = "npu"
+        elif tok != "cpu":
+            raise ValueError(f"Unsupported --profile-activities item {part!r}; expected 'cpu' and/or 'npu'")
+        if tok not in acts:
+            acts.append(tok)
+    if not acts:
+        raise ValueError("--profile-activities requires at least one of 'cpu', 'npu'")
+    return acts
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="SGLang V4.1 benchmark driver over `python -m sglang.benchmark.offline_throughput`"
+    )
+
+    parser.add_argument(
+        "--mode",
+        default="auto",
+        choices=["auto", "prefill", "decode", "offline"],
+        help="Subcommand of sglang.benchmark.offline_throughput: 'prefill' -> steady-prefill (PR #47), 'decode' -> steady-decode (PR #42), 'offline' -> generic offline_throughput (default: auto)",
+    )
+    parser.add_argument("--model_name", "--model-path", dest="model_name", default=DEFAULT_MODEL_NAME)
     parser.add_argument(
         "--sglang_path",
         "--sglang-path",
         dest="sglang_path",
         default=None,
-        help="Path to SGLang repo root or python/ dir (overrides container /sgl-workspace/sglang; also reads SGLANG_PATH)",
+        help="Path to SGLang repo root or python/ dir (also reads SGLANG_PATH)",
     )
-    parser.add_argument("--ep", default=None, type=int, help="EP/TP total device count; defaults to all visible devices")
-    parser.add_argument("--cp", default=1, type=int, help="Attention CP size")
+    parser.add_argument("--ep", default=None, type=int, help="EP/TP total device count; defaults to all visible NPUs")
+    parser.add_argument("--cp", default=1, type=int, help="Attention CP size (default: 1)")
     parser.add_argument(
         "--enable_dp_attention",
         "--enable-dp-attention",
         dest="enable_dp_attention",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable Attention-DP (maps to SGLang --attn-dp-size + --enable-dp-lm-head; default: True)",
+        help="Enable Attention-DP (--attn-dp-size + --enable-dp-lm-head; default: True)",
     )
     parser.add_argument(
         "--attn_dp_size",
@@ -53,46 +102,46 @@ def build_parser() -> argparse.ArgumentParser:
         dest="attn_dp_size",
         default=None,
         type=int,
-        help="Attention DP size (enables DP-Attention when >1; defaults to ep // cp, e.g. 8 on 8 NPUs)",
+        help="Attention DP size (defaults to ep // cp, e.g. 8 on 8 NPUs)",
     )
 
-    # input length & batch size (default: 128K total = 124K cached hit + 4K non-cached miss)
-    parser.add_argument("--decode_num_requests", default=None, type=int)
-    parser.add_argument("--context_length", default=131072, type=int, help="Total sequence length (default: 131072 = 128K)")
-    parser.add_argument("--cached_tokens", default=None, type=int, help="Optional explicit cached prefix length (default: context_length - non_cached_tokens = 126976 = 124K)")
-    parser.add_argument("--non_cached_tokens", default=4096, type=int, help="Non-cached suffix length per request (default: 4096 = 4K)")
+    parser.add_argument(
+        "--decode_num_requests",
+        "--decode-num-requests",
+        "--decode-batch-size-per-dp",
+        dest="decode_num_requests",
+        default=None,
+        type=int,
+        help="In decode mode: decode batch size per DP rank; in prefill mode: floor on requests per DP rank (0 means pure prefill with PR #47 default floor=64)",
+    )
+    parser.add_argument("--context_length", "--input-len", dest="context_length", default=131072, type=int)
+    parser.add_argument("--cached_tokens", default=None, type=int)
+    parser.add_argument("--non_cached_tokens", "--suffix-len", dest="non_cached_tokens", default=4096, type=int)
     parser.add_argument(
         "--chunksize",
         "--chunk_size",
         "--chunk-size",
         "--prefill_batch_size",
+        "--prefill-batch-size",
         dest="chunksize",
         default=4096,
         type=int,
-        help="Per-DP-rank prefill chunk size in tokens/step (default: 4096)",
+        help="Per-DP-rank prefill chunk size in tokens/step (maps to steady-prefill --prefill-batch-size; default: 4096)",
     )
     parser.add_argument("--max_model_len", default=None, type=int)
     parser.add_argument(
         "--mem_fraction_static",
         "--mem-fraction-static",
         dest="mem_fraction_static",
-        default=float(os.environ.get("MEM_FRACTION_STATIC", "0.90")),
+        default=float(os.environ.get("MEM_FRACTION_STATIC", "0.85")),
         type=float,
-        help="Static HBM fraction for weights + redundant experts + KV cache (default: 0.90; also reads MEM_FRACTION_STATIC)",
+        help="Static HBM fraction for weights + KV cache (default: 0.85, aligned with PR #47; also reads MEM_FRACTION_STATIC)",
     )
-    parser.add_argument(
-        "--max_total_tokens",
-        "--max-total-tokens",
-        dest="max_total_tokens",
-        default=None,
-        type=int,
-        help="Optional explicit KV pool token cap; unset lets SGLang size KV pool directly from --mem-fraction-static",
-    )
+    parser.add_argument("--max_total_tokens", "--max-total-tokens", dest="max_total_tokens", default=None, type=int)
 
-    # YoCo / SWA bounded replay: 0 -> off, bare flag or >0 -> bounded replay
     parser.add_argument("--yoco_clip", nargs="?", const=140, default=140, type=int)
+    parser.add_argument("--draft_acceptance", "--assumed-acceptance", dest="draft_acceptance", default=0.75, type=float)
 
-    # SGLang / CANN 9.3 knobs & output (default: 32 redundant experts + dynamic EPLB enabled)
     parser.add_argument(
         "--moe_provider",
         "--moe-provider",
@@ -107,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="enable_deepmegamoe",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable sglang_kelon Ascend DeepMegaMoE (fused_op + deepgemm for both prefill/decode; default: False, toggle with --enable-deepmegamoe / --no-enable-deepmegamoe)",
+        help="Enable Ascend DeepMegaMoE (fused_op + deepgemm for both prefill & decode; default: False)",
     )
     parser.add_argument(
         "--num_redundant_experts",
@@ -115,7 +164,6 @@ def build_parser() -> argparse.ArgumentParser:
         dest="num_redundant_experts",
         default=int(os.environ.get("DEEPINFER_OVERRIDE_NUM_EXTRA_EXPERTS", "32")),
         type=int,
-        help="Number of redundant routed experts across EP (default: 32)",
     )
     parser.add_argument(
         "--enable_eplb",
@@ -123,7 +171,6 @@ def build_parser() -> argparse.ArgumentParser:
         dest="enable_eplb",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable dynamic EPLB (--enable-eplb --ep-dispatch-algorithm dynamic; default: True)",
     )
     parser.add_argument("--eplb_rebalance_iters", "--eplb-rebalance-iters", dest="eplb_rebalance_iters", default=None, type=int)
     parser.add_argument(
@@ -132,483 +179,248 @@ def build_parser() -> argparse.ArgumentParser:
         dest="engram_offload",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Offload DeepSeek-V4.1 Engram tables to host CPU memory (--engram-config '{\"placement\":\"cpu\"}'; default: True)",
     )
-    parser.add_argument("--engram_config", "--engram-config", dest="engram_config", default=None, help="Optional raw JSON for --engram-config")
-    parser.add_argument("--force_load_balance", action="store_true", help="Align with DeepInfer DEEPINFER_FORCE_LOAD_BALANCE=1")
+    parser.add_argument("--engram_config", "--engram-config", dest="engram_config", default=None)
+    parser.add_argument("--force_load_balance", action="store_true", help="Set SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1")
     parser.add_argument("--enable_decode_graph", action="store_true")
     parser.add_argument("--affinity", default="local12" if os.environ.get("P8_CPU_LAYOUT") else "default", choices=["default", "local12"])
+
     parser.add_argument("--profile", action="store_true", help="Enable NPU profiling (equivalent to PROFILE=1)")
+    parser.add_argument("--profile_steps", "--bench-profile-steps", dest="profile_steps", default=None, type=int)
     parser.add_argument(
         "--profile_ranks",
         "--profile-ranks",
         dest="profile_ranks",
         default=os.environ.get("PROFILE_RANKS", "0"),
-        help="Comma-separated ranks or 'all' to export/parse trace_view.json (default: '0'; also reads PROFILE_RANKS)",
+    )
+    parser.add_argument(
+        "--profile_with_stack",
+        "--profile-with-stack",
+        "--profile-stack",
+        dest="profile_with_stack",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("PROFILE_WITH_STACK", False),
+        help="Capture Python/Module call stacks in trace_view.json (default: False; toggle via --profile-stack / --no-profile-stack or PROFILE_WITH_STACK=0|1)",
+    )
+    parser.add_argument(
+        "--profile_record_shapes",
+        "--profile-record-shapes",
+        dest="profile_record_shapes",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("PROFILE_RECORD_SHAPES", False),
+    )
+    parser.add_argument(
+        "--profile_npu_only",
+        "--profile-npu-only",
+        dest="profile_npu_only",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("PROFILE_NPU_ONLY", False),
+        help="Collect NPU device stream only (omits ProfilerActivity.CPU Host/Python call-stack tracks; also reads PROFILE_NPU_ONLY=1)",
+    )
+    parser.add_argument(
+        "--profile_lite",
+        "--profile-lite",
+        dest="profile_lite",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("PROFILE_LITE", False),
+        help="Pure NPU hardware kernel timeline preset: activities=npu + profiler_level=level0 + with_stack=False (also reads PROFILE_LITE=1)",
+    )
+    parser.add_argument(
+        "--profile_activities",
+        "--profile-activities",
+        dest="profile_activities",
+        default=os.environ.get("PROFILE_ACTIVITIES", "cpu,npu"),
+    )
+    parser.add_argument(
+        "--profiler_level",
+        "--profiler-level",
+        dest="profiler_level",
+        default=os.environ.get("PROFILER_LEVEL", "level1"),
+        type=_normalize_profiler_level,
     )
     parser.add_argument("--profile_memory", action="store_true")
+    parser.add_argument("--run_dir", "--run-dir", dest="run_dir", default=None, type=Path, metavar="DIR")
     parser.add_argument("--tracing_path", default=Path("tracing"), type=Path, metavar="DIR")
-    parser.add_argument("--result_jsonl", default=None, type=Path, metavar="FILE")
-    parser.add_argument("--check", action="store_true", help="Dry-run config resolution without starting NPU workers")
+    parser.add_argument("--result_jsonl", "--result-jsonl", dest="result_jsonl", default=None, type=Path, metavar="FILE")
+    parser.add_argument("--bench_seed", "--bench-seed", dest="bench_seed", default=42, type=int)
+    parser.add_argument("--check", action="store_true", help="Dry-run command & config resolution without starting NPU workers")
     parser.add_argument("extra_argv", nargs=argparse.REMAINDER)
     return parser
 
 
-def _percentile(values: list[float], q: float) -> float:
-    ordered = sorted(values)
-    idx = (len(ordered) - 1) * q
-    lo = int(idx)
-    hi = min(lo + 1, len(ordered) - 1)
-    return ordered[lo] + (ordered[hi] - ordered[lo]) * (idx - lo)
-
-
-def _eplb_tick(engine: DirectEngine) -> int | None:
-    runner = getattr(getattr(engine.scheduler, "tp_worker", None), "model_runner", None)
-    mgr = getattr(runner, "eplb_manager", None)
-    if mgr is None:
-        return None
-    for attr in ("rebalance_count", "num_rebalances", "_iter_count"):
-        if isinstance(val := getattr(mgr, attr, None), int):
-            return val
-    return None
-
-
-def main_worker(engine: DirectEngine, *, cfg: dict[str, Any]) -> None:
-    import torch.distributed as dist
-    from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
-    from sglang.srt.runtime_context import get_parallel
-    from sglang.srt.sampling.sampling_params import SamplingParams
-
-    s = engine.scheduler
-    tp_rank, dp_rank, cp_size = engine.tp_rank, engine.dp_rank, engine.cp_size
-    cpu_group = get_parallel().tp_group.cpu_group
-
-    cached_tokens: int = cfg["cached_tokens"]
-    non_cached_tokens: int = cfg["non_cached_tokens"]
-    full_prefill_tokens: int = cfg["full_prefill_tokens"]
-    decode_num_requests: int = cfg["decode_num_requests"]
-    batch_num_requests: int = cfg["batch_num_requests"]
-    max_tokens: int = cfg["max_tokens"]
-    nextn: int = cfg["nextn"]
-    profiling_enabled: bool = cfg["profile"]
-
-    prefill_warmup_steps: int = cfg["prefill_warmup_steps"]
-    prefill_measure_steps: int = cfg["prefill_measure_steps"]
-    prefill_profile_steps: int = cfg["prefill_profile_steps"]
-    decode_warmup_steps: int = cfg["decode_warmup_steps"]
-    decode_measure_steps: int = cfg["decode_measure_steps"]
-    decode_profile_steps: int = cfg["decode_profile_steps"]
-
-    assert s.chunked_prefill_size == full_prefill_tokens, (
-        f"Resolved chunked_prefill_size={s.chunked_prefill_size} != {full_prefill_tokens}"
-    )
-    assert s.max_running_requests >= max(1, decode_num_requests), (
-        f"Resolved per-rank max_running_requests={s.max_running_requests} < decode_num_requests={decode_num_requests}"
+def _print_summary(
+    raw_result: dict[str, Any],
+    *,
+    meta: dict[str, Any],
+    ep_size: int,
+    dp_size: int,
+    cp_size: int,
+    cached_tokens: int,
+    non_cached_tokens: int,
+    chunksize: int,
+    moe_provider: str,
+    num_extra_experts: int,
+    mem_fraction_static: float,
+    yoco_clip: int,
+    force_load_balance: bool,
+    profiling_enabled: bool,
+    profile_activities: list[str],
+    profiler_level: str,
+    profile_with_stack: bool,
+    profile_record_shapes: bool,
+    run_dir: Path,
+) -> dict[str, Any]:
+    mode = meta["mode"]
+    total_len = cached_tokens + non_cached_tokens
+    enriched = dict(raw_result)
+    enriched.update(
+        mode=mode,
+        ep_size=ep_size,
+        dp_size=dp_size,
+        attn_dp_size=dp_size,
+        cp=cp_size,
+        context_length=total_len,
+        cached_tokens=cached_tokens,
+        non_cached_tokens=non_cached_tokens,
+        chunksize=chunksize,
+        prefill_batch_size=chunksize,
+        mem_fraction_static=mem_fraction_static,
+        yoco_clip=yoco_clip,
+        moe_provider=moe_provider,
+        moe_prefill_mode=meta["moe_prefill_mode"],
+        enable_deepmegamoe=meta["effective_deepmegamoe"],
+        enable_eplb=meta["effective_eplb"],
+        num_extra_experts=num_extra_experts,
+        engram_offload=meta["effective_engram_offload"],
+        force_load_balance=force_load_balance,
+        zos=meta["effective_overlap"],
     )
 
-    sampling_params = SamplingParams(
-        max_new_tokens=max_tokens,
-        temperature=0.0 if cfg["moe_provider"] in ("deepgemm", "deepmegamoe") else 0.3,
-        top_p=0.95,
-        ignore_eos=True,
-    )
-    sampling_params.normalize(s.tokenizer)
-    prefill_only_sampling_params = SamplingParams(max_new_tokens=1, temperature=0.0, ignore_eos=True)
-    prefill_only_sampling_params.normalize(s.tokenizer)
+    lines = [
+        "",
+        "=" * 78,
+        f" SGLang Native Offline Throughput Summary (subcommand: {mode})",
+        "-" * 78,
+        f" Topology & MoE : EP={ep_size}, Attn-DP={dp_size}, CP={cp_size} "
+        f"| MoE={moe_provider}({meta['moe_prefill_mode']}), "
+        f"deepmegamoe={meta['effective_deepmegamoe']} | Overlap={meta['effective_overlap']}",
+        f" EPLB & Experts : enable_eplb={meta['effective_eplb']} "
+        f"({'dynamic' if meta['effective_eplb'] else 'static'}), "
+        f"redundant_experts={num_extra_experts}, force_lb={force_load_balance}",
+        f" Memory & Chunk : mem_fraction_static={mem_fraction_static}, "
+        f"engram_offload={meta['effective_engram_offload']} "
+        f"| chunksize={chunksize} tokens/step/DP (yoco_clip={yoco_clip})",
+        f" Sequence Shape : total={total_len} ({total_len // 1024}K) = "
+        f"hit {cached_tokens} ({cached_tokens // 1024}K) + miss {non_cached_tokens} ({non_cached_tokens // 1024}K)",
+    ]
 
-    num_prefill_only = batch_num_requests - decode_num_requests
-
-    def params_for_request(index: int) -> SamplingParams:
-        # prefill-only 请求前置：跑完首 token 立即退场释放 KV；最后 decode_num_requests 条齐步转入 Decode
-        return sampling_params if index >= num_prefill_only else prefill_only_sampling_params
-
-    rng = random.Random(f"82719:{dp_rank}")
-    shared_prefix = array("q", rng.choices(range(TOKEN_LOW, TOKEN_HIGH), k=cached_tokens))
-
-    def enqueue(rid: str, token_ids: array, params: SamplingParams) -> None:
-        s.handle_generate_request(
-            TokenizedGenerateReqInput(
-                rid=rid,
-                input_text=None,
-                input_ids=token_ids,
-                input_embeds=None,
-                mm_inputs=None,
-                token_type_ids=None,
-                sampling_params=params,
-                return_logprob=False,
-                logprob_start_len=-1,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-                routed_dp_rank=dp_rank,
-            )
+    if "prefill_tokens_per_s_per_device" in raw_result:
+        per_npu = float(raw_result["prefill_tokens_per_s_per_device"])
+        total_tps = per_npu * ep_size
+        ctx_scale = total_len / non_cached_tokens
+        avg_step_ms = float(raw_result["prefill_avg_step_ms"])
+        p50_step_ms = float(raw_result.get("prefill_step_p50_ms", avg_step_ms))
+        max_step_ms = float(raw_result.get("prefill_step_max_ms", avg_step_ms))
+        enriched.update(
+            prefill_tokens_per_s_per_gpu=per_npu,
+            prefill_input_tps_per_npu=per_npu,
+            prefill_input_tps_total=total_tps,
+            prefill_total_ctx_tps_per_npu=per_npu * ctx_scale,
+            prefill_total_ctx_tps_total=total_tps * ctx_scale,
+            prefill_step_avg_ms=avg_step_ms,
         )
-
-    def prefill_cached_prefix() -> None:
-        t0 = time.perf_counter()
-        prime_chunk = min(full_prefill_tokens, 4096)
-        if tp_rank == 0:
-            print(
-                f"[1/3] Priming shared prefix ({cached_tokens} tokens, prime_chunk={prime_chunk}; "
-                "first run includes Triton/CANN JIT compile)...",
-                flush=True,
-            )
-        s.chunked_prefill_size = prime_chunk
-        try:
-            enqueue(f"_prime_{dp_rank}", shared_prefix + array("q", [TOKEN_HIGH]), prefill_only_sampling_params)
-            step_idx = 0
-            while engine.has_pending_prefill():
-                engine.step()
-                step_idx += 1
-                if tp_rank == 0 and (step_idx == 1 or step_idx % 8 == 0):
-                    print(f"  priming step {step_idx} ({time.perf_counter() - t0:.1f}s)", flush=True)
-            engine.flush_inflight()
-        finally:
-            s.chunked_prefill_size = full_prefill_tokens
-        s.device_module.empty_cache()
-        dist.barrier(group=cpu_group)
-        if tp_rank == 0:
-            print(f"[1/3] Shared prefix primed in {time.perf_counter() - t0:.1f}s ({step_idx} steps).", flush=True)
-
-    def add_requests(request_count: int) -> None:
-        """一次性无间隔注入全部压测请求，彻底消除客户端分批发送阻塞。"""
-        for i in range(request_count):
-            ids = shared_prefix + array("q", [TOKEN_HIGH + 1 + i])
-            if non_cached_tokens > 1:
-                ids.extend(rng.choices(range(TOKEN_LOW, TOKEN_HIGH), k=non_cached_tokens - 1))
-            enqueue(f"_bench_{dp_rank}_{i}", ids, params_for_request(i))
-
-    def add_benchmark_batch() -> None:
-        if cached_tokens > 0:
-            prefill_cached_prefix()
-        add_requests(batch_num_requests)
-        dist.barrier(group=cpu_group)
-
-    remaining_tokens = batch_num_requests * non_cached_tokens
-    req_start_ts: dict[str, float] = {}
-    req_progressed: dict[str, int] = {}
-    last_prefill_end_ts: float | None = None
-    stable_prefill: deque[tuple[int, float, bool, list[float]]] = deque(maxlen=prefill_measure_steps + 1)
-    stable_decode: deque[tuple[float, bool]] = deque(maxlen=decode_measure_steps + 1)
-
-    def measure_prefill() -> dict[str, float]:
-        clean = [(toks, ts - prev[1], ttfts) for prev, (toks, ts, flushed, ttfts) in pairwise(stable_prefill) if not flushed]
-        if not clean:
-            return {}
-        window_tokens = sum(toks for toks, _, _ in clean)
-        window_seconds = sum(dt for _, dt, _ in clean)
-        step_ms_list = [dt * 1000.0 for _, dt, _ in clean]
-        ttft_ms_list = [x for _, _, ttfts in clean for x in ttfts]
-        if not ttft_ms_list:
-            chunks_per_req = non_cached_tokens / min(full_prefill_tokens, non_cached_tokens)
-            ttft_ms_list = [ms * chunks_per_req for ms in step_ms_list]
-
-        input_tps_per_npu = window_tokens / window_seconds / cp_size
-        input_tps_total = input_tps_per_npu * cfg["ep_size"]
-        ctx_scale = (cached_tokens + non_cached_tokens) / non_cached_tokens
-        return {
-            "prefill_window_steps": len(clean),
-            "prefill_window_tokens": window_tokens,
-            "prefill_window_seconds": window_seconds,
-            "prefill_tokens_per_s_per_gpu": input_tps_per_npu,
-            "prefill_input_tps_per_npu": input_tps_per_npu,
-            "prefill_input_tps_total": input_tps_total,
-            "prefill_total_ctx_tps_per_npu": input_tps_per_npu * ctx_scale,
-            "prefill_total_ctx_tps_total": input_tps_total * ctx_scale,
-            "prefill_step_avg_ms": (window_seconds / len(clean)) * 1000.0,
-            "prefill_step_p50_ms": _percentile(step_ms_list, 0.50),
-            "prefill_step_max_ms": max(step_ms_list),
-            "prefill_ttft_count": len(ttft_ms_list),
-            "prefill_ttft_avg_ms": sum(ttft_ms_list) / len(ttft_ms_list),
-            "prefill_ttft_p50_ms": _percentile(ttft_ms_list, 0.50),
-            "prefill_ttft_p99_ms": _percentile(ttft_ms_list, 0.99),
-            "prefill_ttft_max_ms": max(ttft_ms_list),
-        }
-
-    def measure_decode() -> dict[str, float]:
-        clean = [ts - prev[0] for prev, (ts, flushed) in pairwise(stable_decode) if not flushed]
-        if not clean:
-            return {}
-        avg_sps = len(clean) / sum(clean)
-        tps_per_npu = avg_sps * decode_num_requests * (nextn + 1) / cp_size
-        return {
-            "decode_window_steps": len(clean),
-            "decode_avg_sps": avg_sps,
-            "decode_max_step_ms": max(clean) * 1000.0,
-            "decode_tokens_per_s_per_gpu": tps_per_npu,
-            "decode_output_tps_per_npu": tps_per_npu,
-            "decode_output_tps_total": tps_per_npu * cfg["ep_size"],
-        }
-
-    def run_stable_prefill_step(*, measure: bool) -> int:
-        nonlocal remaining_tokens, last_prefill_end_ts
-        step_start_ts = last_prefill_end_ts if last_prefill_end_ts is not None else time.perf_counter()
-        tick_before = _eplb_tick(engine) if measure else None
-        batch, processed = engine.step()
-        step_end_ts = time.perf_counter()
-        last_prefill_end_ts = step_end_ts
-        assert batch.forward_mode.is_extend() and not batch.forward_mode.is_mixed() and processed > 0
-        remaining_tokens -= processed
-
-        completed_ttfts_ms: list[float] = []
-        for req, ext_len in zip(batch.reqs, batch.extend_lens):
-            t_first = req_start_ts.setdefault(req.rid, step_start_ts)
-            prog = req_progressed.get(req.rid, 0) + int(ext_len)
-            req_progressed[req.rid] = prog
-            if prog >= non_cached_tokens:
-                completed_ttfts_ms.append((step_end_ts - t_first) * 1000.0)
-                req_start_ts.pop(req.rid, None)
-                req_progressed.pop(req.rid, None)
-
-        if measure:
-            tick_after = _eplb_tick(engine)
-            flushed = tick_before is not None and tick_after is not None and tick_after != tick_before
-            stable_prefill.append((processed, step_end_ts, flushed, completed_ttfts_ms))
-        return processed
-
-    def run_decode_step(*, measure: bool) -> None:
-        tick_before = _eplb_tick(engine) if measure else None
-        batch, _ = engine.step()
-        assert batch.forward_mode.is_decode()
-        if measure:
-            tick_after = _eplb_tick(engine)
-            flushed = tick_before is not None and tick_after is not None and tick_after != tick_before
-            stable_decode.append((time.perf_counter(), flushed))
-
-    engine.set_log_enabled(False)
-    add_benchmark_batch()
-    gc.collect()
-    gc.freeze()
-
-    try:
-        if tp_rank == 0:
-            print(
-                f"[2/3] Running prefill benchmark ({batch_num_requests} reqs × {non_cached_tokens} new tokens, "
-                f"chunk={full_prefill_tokens})...",
-                flush=True,
-            )
-        for _ in range(prefill_warmup_steps):
-            run_stable_prefill_step(measure=False)
-        engine.set_log_enabled(True)
-
-        if profiling_enabled:
-            from torch_npu import profiler as nprof
-
-            profile_supply_chunks = 2 * prefill_profile_steps + 1
-            while remaining_tokens >= (profile_supply_chunks + prefill_measure_steps + 1) * full_prefill_tokens:
-                run_stable_prefill_step(measure=False)
-            engine.set_log_enabled(False)
-            while remaining_tokens >= profile_supply_chunks * full_prefill_tokens:
-                run_stable_prefill_step(measure=True)
-
-            assert remaining_tokens >= prefill_profile_steps * full_prefill_tokens
-            engine.flush_inflight()
-            s.device_module.synchronize()
-            dist.barrier(group=cpu_group)
-            trace_dir = (Path(cfg["tracing_path"]) / cfg["trace_stem"] / "prefill" / f"rank-{tp_rank}").resolve()
-            should_trace_this_rank = cfg["profile_ranks"] == "all" or tp_rank in cfg["profile_ranks"]
-            if should_trace_this_rank:
-                trace_dir.mkdir(parents=True, exist_ok=True)
-                if tp_rank == 0:
-                    print(f"[Profile] Capturing {prefill_profile_steps} prefill steps -> {trace_dir.parent}", flush=True)
-                exp_kwargs: dict[str, Any] = {"profiler_level": nprof.ProfilerLevel.Level1}
-                if hasattr(nprof, "ExportType"):
-                    exp_kwargs["export_type"] = [nprof.ExportType.Text]
-                with nprof.profile(
-                    activities=[nprof.ProfilerActivity.CPU, nprof.ProfilerActivity.NPU],
-                    record_shapes=False,
-                    with_stack=False,
-                    profile_memory=cfg["profile_memory"],
-                    experimental_config=nprof._ExperimentalConfig(**exp_kwargs),
-                    on_trace_ready=nprof.tensorboard_trace_handler(str(trace_dir), analyse_flag=True),
-                ):
-                    for _ in range(prefill_profile_steps):
-                        processed = run_stable_prefill_step(measure=False)
-                        assert processed == full_prefill_tokens
-                    s.device_module.synchronize()
-            else:
-                for _ in range(prefill_profile_steps):
-                    processed = run_stable_prefill_step(measure=False)
-                    assert processed == full_prefill_tokens
-                s.device_module.synchronize()
-            dist.barrier(group=cpu_group)
-            while remaining_tokens > 0:
-                run_stable_prefill_step(measure=False)
-        else:
-            while remaining_tokens >= (prefill_measure_steps + 2) * full_prefill_tokens:
-                run_stable_prefill_step(measure=False)
-            engine.set_log_enabled(False)
-            while remaining_tokens >= full_prefill_tokens:
-                run_stable_prefill_step(measure=True)
-            while remaining_tokens > 0:
-                run_stable_prefill_step(measure=False)
-
-        assert remaining_tokens == 0, f"Unexpected remaining prefill tokens: {remaining_tokens}"
-
-        if decode_num_requests > 0:
-            engine.flush_inflight()
-            s.device_module.empty_cache()
-            if tp_rank == 0:
-                print(
-                    f"[3/3] Running decode benchmark (bs={decode_num_requests}, warmup={decode_warmup_steps}, "
-                    f"measure={decode_measure_steps})...",
-                    flush=True,
-                )
-            for _ in range(decode_warmup_steps):
-                if not engine.has_unfinished_requests():
-                    break
-                run_decode_step(measure=False)
-            engine.set_log_enabled(True)
-            for _ in range(decode_measure_steps):
-                if not engine.has_unfinished_requests():
-                    break
-                run_decode_step(measure=False)
-            engine.set_log_enabled(False)
-            while len(stable_decode) < stable_decode.maxlen and engine.has_unfinished_requests():
-                run_decode_step(measure=True)
-
-            if profiling_enabled:
-                from torch_npu import profiler as nprof
-
-                engine.flush_inflight()
-                s.device_module.synchronize()
-                dist.barrier(group=cpu_group)
-                trace_dir = (Path(cfg["tracing_path"]) / cfg["trace_stem"] / "decode" / f"rank-{tp_rank}").resolve()
-                should_trace_this_rank = cfg["profile_ranks"] == "all" or tp_rank in cfg["profile_ranks"]
-                if should_trace_this_rank:
-                    trace_dir.mkdir(parents=True, exist_ok=True)
-                    if tp_rank == 0:
-                        print(f"[Profile] Capturing {decode_profile_steps + 2} decode steps -> {trace_dir.parent}", flush=True)
-                    exp_kwargs = {"profiler_level": nprof.ProfilerLevel.Level1}
-                    if hasattr(nprof, "ExportType"):
-                        exp_kwargs["export_type"] = [nprof.ExportType.Text]
-                    with nprof.profile(
-                        activities=[nprof.ProfilerActivity.CPU, nprof.ProfilerActivity.NPU],
-                        record_shapes=False,
-                        with_stack=False,
-                        profile_memory=cfg["profile_memory"],
-                        experimental_config=nprof._ExperimentalConfig(**exp_kwargs),
-                        on_trace_ready=nprof.tensorboard_trace_handler(str(trace_dir), analyse_flag=True),
-                    ):
-                        for _ in range(decode_profile_steps + 2):
-                            run_decode_step(measure=False)
-                        s.device_module.synchronize()
-                else:
-                    for _ in range(decode_profile_steps + 2):
-                        run_decode_step(measure=False)
-                    s.device_module.synchronize()
-                dist.barrier(group=cpu_group)
-
-        engine.flush_inflight()
-        dist.barrier(group=cpu_group)
-    finally:
-        gc.unfreeze()
-
-    if tp_rank == 0:
-        hf_text_cfg = s.model_config.hf_text_config
-        benchmark_config = {
-            **cfg["cli_summary"],
-            "ep_size": cfg["ep_size"],
-            "dp_size": cfg["dp_size"],
-            "attn_dp_size": cfg["dp_size"],
-            "enable_dp_attention": cfg["enable_dp_attention"],
-            "num_routed_experts": getattr(hf_text_cfg, "n_routed_experts", 0),
-            "num_extra_experts": cfg["num_extra_experts"],
-            "cached_tokens": cached_tokens,
-            "prefill_num_requests": cfg["prefill_num_requests"],
-            "batch_num_requests": batch_num_requests,
-            "max_tokens": max_tokens,
-            "nextn": nextn,
-            "mtp_varlen": 0,
-            "zos": cfg["zos_enabled"],
-            "profile": profiling_enabled,
-        }
-        prefill_metrics, decode_metrics = measure_prefill(), measure_decode()
-        prefill_tps = f"{prefill_metrics['prefill_tokens_per_s_per_gpu']:.1f} tokens/s/NPU" if prefill_metrics else "N/A"
-        decode_tps = (
-            f"avg_SPS={decode_metrics['decode_avg_sps']:.3f} steps/s, "
-            f"throughput={decode_metrics['decode_tokens_per_s_per_gpu']:.1f} tokens/s/NPU, "
-            f"max_step={decode_metrics['decode_max_step_ms']:.2f}ms"
-            if decode_metrics
-            else "avg_SPS=N/A"
-        )
-        total_len = cached_tokens + non_cached_tokens
-        lines = [
-            "",
-            "=" * 76,
-            " SGLang Direct Benchmark Summary",
-            "-" * 76,
-            f" Topology & MoE : EP={cfg['ep_size']}, Attn-DP={cfg['dp_size']}, CP={cfg['cli_summary']['cp']} "
-            f"| MoE={cfg['moe_provider']}({cfg['cli_summary']['moe_prefill_mode']}), "
-            f"deepmegamoe={cfg['cli_summary']['enable_deepmegamoe']} | ZOS={cfg['zos_enabled']}",
-            f" EPLB & Experts : enable_eplb={cfg['cli_summary']['enable_eplb']} "
-            f"({'dynamic' if cfg['cli_summary']['enable_eplb'] else 'static'}), "
-            f"redundant_experts={cfg['num_extra_experts']}, force_lb={cfg['cli_summary']['force_load_balance']}",
-            f" Memory & Chunk : mem_fraction_static={cfg['cli_summary']['mem_fraction_static']}, "
-            f"engram_offload={cfg['cli_summary']['engram_offload']} "
-            f"| chunksize={full_prefill_tokens} tokens/step/NPU (yoco_clip={cfg['cli_summary']['yoco_clip']})",
-            f" Sequence Shape : total={total_len} ({total_len // 1024}K) = "
-            f"hit {cached_tokens} ({cached_tokens // 1024}K) + miss {non_cached_tokens} ({non_cached_tokens // 1024}K)",
+        steps_desc = raw_result.get("prefill_steps_per_rank", [])
+        lines += [
+            "-" * 78,
+            f" [SGLang Native Steady-Prefill 结果] (steps/rank={steps_desc})",
+            f"   ★ 输入吞吐 (未命中 {non_cached_tokens // 1024}K 实算口径, PR #47 最慢卡保守口径):",
+            f"     - 单卡输入吞吐 (Per NPU)   : {per_npu:10.1f} tokens/s/NPU",
+            f"     - {ep_size}卡总输入吞吐 (Total)    : {total_tps:10.1f} tokens/s",
+            f"   ☆ 等效全长吞吐 (含 {cached_tokens // 1024}K 缓存命中, 共 {total_len // 1024}K/req):",
+            f"     - 单卡等效吞吐 (Per NPU)   : {per_npu * ctx_scale:10.1f} tokens/s/NPU",
+            f"     - {ep_size}卡总等效吞吐 (Total)    : {total_tps * ctx_scale:10.1f} tokens/s",
         ]
-        if prefill_metrics:
+        if "prefill_ttft_avg_ms" in raw_result:
             lines += [
-                "-" * 76,
-                f" [纯 Prefill 核心结果] (测量窗口={prefill_metrics['prefill_window_steps']} steps, "
-                f"每卡实算={prefill_metrics['prefill_window_tokens']} tokens)",
-                f"   ★ 输入吞吐 (Input Throughput, 未命中 {non_cached_tokens // 1024}K 实算口径, 对标 DeepInfer):",
-                f"     - 单卡输入吞吐 (Per NPU)   : {prefill_metrics['prefill_input_tps_per_npu']:10.1f} tokens/s/NPU",
-                f"     - {cfg['ep_size']}卡总输入吞吐 (Total)    : {prefill_metrics['prefill_input_tps_total']:10.1f} tokens/s",
-                f"   ☆ 等效全长吞吐 (含 {cached_tokens // 1024}K 缓存命中, 共 {total_len // 1024}K/req):",
-                f"     - 单卡等效吞吐 (Per NPU)   : {prefill_metrics['prefill_total_ctx_tps_per_npu']:10.1f} tokens/s/NPU",
-                f"     - {cfg['ep_size']}卡总等效吞吐 (Total)    : {prefill_metrics['prefill_total_ctx_tps_total']:10.1f} tokens/s",
-                "   ★ 首字延迟 TTFT (无排队纯执行耗时):",
-                f"     - TTFT Avg / P50           : {prefill_metrics['prefill_ttft_avg_ms']:10.2f} ms / {prefill_metrics['prefill_ttft_p50_ms']:.2f} ms",
-                f"     - TTFT P99 / Max           : {prefill_metrics['prefill_ttft_p99_ms']:10.2f} ms / {prefill_metrics['prefill_ttft_max_ms']:.2f} ms",
-                "   Step 单步耗时:",
-                f"     - Step Avg / P50 / Max     : {prefill_metrics['prefill_step_avg_ms']:10.2f} ms / "
-                f"{prefill_metrics['prefill_step_p50_ms']:.2f} ms / {prefill_metrics['prefill_step_max_ms']:.2f} ms",
+                "   ★ 单请求纯执行耗时 (Extend Execution Span):",
+                f"     - Avg / P50                : {raw_result['prefill_ttft_avg_ms']:10.2f} ms / {raw_result['prefill_ttft_p50_ms']:.2f} ms",
+                f"     - P99 / Max                : {raw_result['prefill_ttft_p99_ms']:10.2f} ms / {raw_result['prefill_ttft_max_ms']:.2f} ms",
             ]
-        if decode_metrics:
-            lines += [
-                "-" * 76,
-                f" [Decode Results] (bs={decode_num_requests}, window={decode_metrics['decode_window_steps']} steps)",
-                f"   Output Throughput Per NPU   : {decode_metrics['decode_output_tps_per_npu']:10.1f} tokens/s/NPU",
-                f"   Output Throughput {cfg['ep_size']}-NPU Sum : {decode_metrics['decode_output_tps_total']:10.1f} tokens/s",
-                f"   Step Speed / Max Step       : {decode_metrics['decode_avg_sps']:.3f} steps/s "
-                f"(max_step={decode_metrics['decode_max_step_ms']:.2f} ms)",
-            ]
-        if profiling_enabled:
-            trace_root = (Path(cfg["tracing_path"]) / cfg["trace_stem"]).resolve()
-            json_files = sorted(trace_root.rglob("trace_view.json"))
-            lines += [
-                "-" * 76,
-                f" ★ Profiling Trace 目录 : {trace_root}",
-                *(
-                    [f"   - trace_view.json    : {p}" for p in json_files[:4]]
-                    if json_files
-                    else ["   - 原始采集目录已生成（可用 msprof / MindStudio Insight 打开）"]
-                ),
-            ]
-        lines.append("=" * 76)
-        print("\n".join(lines), flush=True)
-        print("Benchmark config: " + ", ".join(f"{k}={v}" for k, v in benchmark_config.items()), flush=True)
-        print(f"Benchmark throughput: prefill throughput={prefill_tps}, decode {decode_tps}", flush=True)
-        if cfg["result_jsonl"] is not None:
-            out_path = Path(cfg["result_jsonl"])
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            with out_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(benchmark_config | prefill_metrics | decode_metrics, default=str) + "\n")
-            print(f"Benchmark result appended to {out_path.resolve()}", flush=True)
+        lines += [
+            "   Step 单步耗时:",
+            f"     - Step Avg / P50 / Max     : {avg_step_ms:10.2f} ms / {p50_step_ms:.2f} ms / {max_step_ms:.2f} ms",
+        ]
+
+    if "decode_tokens_per_s_per_device" in raw_result:
+        per_npu_dec = float(raw_result["decode_tokens_per_s_per_device"])
+        plot_per_npu = float(raw_result.get("plot_tokens_per_s_per_device", per_npu_dec))
+        per_user = float(raw_result.get("plot_tokens_per_s_per_user", 0.0))
+        sps = float(raw_result["decode_avg_sps"])
+        enriched.update(
+            decode_tokens_per_s_per_gpu=per_npu_dec,
+            decode_output_tps_per_npu=per_npu_dec,
+            decode_output_tps_total=per_npu_dec * ep_size,
+        )
+        lines += [
+            "-" * 78,
+            f" [SGLang Native Steady-Decode 结果] (bs/DP={raw_result.get('batch_per_dp')}, window={raw_result.get('decode_window_steps')} steps)",
+            f"   ★ 输出吞吐 (满接受 / 折算接受率) : {per_npu_dec:8.1f} / {plot_per_npu:.1f} tokens/s/NPU",
+            f"   ★ {ep_size}卡总输出吞吐 (满接受)        : {per_npu_dec * ep_size:10.1f} tokens/s",
+            f"   ★ 单用户交互速率 / Avg SPS      : {per_user:8.2f} tokens/s/user ({sps:.3f} steps/s)",
+        ]
+
+    if "input_throughput" in raw_result:
+        lines += [
+            "-" * 78,
+            f" [Offline Throughput 结果] (duration={raw_result.get('total_latency', 0.0):.2f}s)",
+            f"   - Input Throughput (Total)   : {raw_result['input_throughput']:10.2f} tokens/s",
+            f"   - Output Throughput (Total)  : {raw_result['output_throughput']:10.2f} tokens/s",
+            f"   - Total Throughput           : {raw_result['total_throughput']:10.2f} tokens/s",
+        ]
+
+    if profiling_enabled:
+        json_files = raw_result.get("trace_files") or [str(p) for p in sorted(run_dir.rglob("trace_view.json"))]
+        lines += [
+            "-" * 78,
+            f" ★ Profiling Trace 目录 : {(run_dir / 'profile').resolve()}",
+            f"   - 采集模式           : activities={'+'.join(profile_activities)}, "
+            f"level={profiler_level}, with_stack={profile_with_stack}, record_shapes={profile_record_shapes}",
+            *(
+                [f"   - trace_view.json    : {p}" for p in json_files[:4]]
+                if json_files
+                else ["   - 原始采集目录已生成（可用 msprof / MindStudio Insight 打开）"]
+            ),
+        ]
+
+    lines.append("=" * 78)
+    print("\n".join(lines), flush=True)
+    return enriched
 
 
 def main() -> None:
     args = build_parser().parse_args()
     extra_argv = args.extra_argv[1:] if args.extra_argv[:1] == ["--"] else args.extra_argv
-    profiling_enabled = args.profile or bool(int(os.environ.get("PROFILE", "0")))
-    raw_pr = args.profile_ranks.strip().lower()
-    profile_ranks: str | list[int] = "all" if raw_pr == "all" else [int(x) for x in raw_pr.split(",") if x.strip()]
+    profiling_enabled = args.profile or _env_bool("PROFILE", False) or bool(args.profile_steps)
 
-    # ================= 并行拓扑 =================
+    raw_pr = args.profile_ranks.strip().lower()
+    first_prof_rank = 0 if raw_pr == "all" else int([x for x in raw_pr.split(",") if x.strip()][0])
+
+    if args.profile_lite:
+        profile_activities = ["npu"]
+        profiler_level = "level0"
+        profile_with_stack = False
+        profile_record_shapes = False
+    else:
+        profile_activities = ["npu"] if args.profile_npu_only else _parse_profile_activities(args.profile_activities)
+        profiler_level = args.profiler_level
+        profile_with_stack = args.profile_with_stack and ("cpu" in profile_activities)
+        profile_record_shapes = args.profile_record_shapes and ("cpu" in profile_activities)
+        if args.profile_with_stack and "cpu" not in profile_activities:
+            print(
+                "[Profile] NOTE: --profile-npu-only / activities=npu omits CPU activity; forcing with_stack=False.",
+                flush=True,
+            )
+
     os.environ.setdefault("RANK", "0")
     os.environ.setdefault("WORLD_SIZE", "1")
     visible_raw = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES") or "0,1,2,3,4,5,6,7"
@@ -628,16 +440,18 @@ def main() -> None:
     assert dp_size > 0 and ep_size % (dp_size * cp_size) == 0, (
         f"ep_size={ep_size} 必须能被 attn_dp_size({dp_size}) × cp({cp_size}) 整除"
     )
-    cards_per_dp_group = ep_size // dp_size
 
-    effective_moe_provider = "deepmegamoe" if args.enable_deepmegamoe else args.moe_provider
+    if args.mode == "auto":
+        mode = "decode" if (args.decode_num_requests is not None and args.decode_num_requests > 0) else "prefill"
+    else:
+        mode = args.mode
+
     decode_num_requests = (
-        (0 if effective_moe_provider == "deepgemm" else 64)
+        (64 if mode == "decode" else 0)
         if args.decode_num_requests is None
         else args.decode_num_requests
     )
 
-    # ================= prompt 形状 =================
     assert 2 <= args.non_cached_tokens <= args.context_length
     if args.cached_tokens is not None:
         assert args.cached_tokens + args.non_cached_tokens == args.context_length, (
@@ -649,164 +463,153 @@ def main() -> None:
         cached_tokens = args.context_length - args.non_cached_tokens
     assert cached_tokens % PAGE_SIZE == 0, f"cached_tokens={cached_tokens} 必须按 page_size={PAGE_SIZE} 对齐"
     cp_alignment = 2 * cp_size if cp_size > 1 else 1
-    full_prefill_tokens = args.chunksize // cp_alignment * cp_alignment
-    assert full_prefill_tokens >= PAGE_SIZE
+    chunksize = args.chunksize // cp_alignment * cp_alignment
+    assert chunksize >= PAGE_SIZE
     assert args.yoco_clip >= 0
-    yoco_mode = "off" if args.yoco_clip == 0 else "compact"
-
-    # ================= Benchmark configs（对齐 DeepInfer） =================
-    prefill_warmup_steps = 5
-    prefill_measure_steps = 10
-    prefill_profile_steps = 2
-    prefill_total_steps = prefill_warmup_steps + 2 * (prefill_measure_steps + 1) + (2 * prefill_profile_steps if profiling_enabled else 0)
-
-    decode_warmup_steps = 50
-    decode_measure_steps = 60
-    decode_profile_steps = 3
-    decode_total_steps = decode_warmup_steps + 2 * (decode_measure_steps + 1) + (2 * (decode_profile_steps + 2) if profiling_enabled else 0)
-
-    prefill_num_requests = min(
-        (prefill_total_steps * full_prefill_tokens + args.non_cached_tokens - 1) // args.non_cached_tokens,
-        512,
-    )
-    batch_num_requests = max(prefill_num_requests, decode_num_requests)
-
-    total_non_cached_tokens = batch_num_requests * args.non_cached_tokens
-    min_prefill_steps = prefill_warmup_steps + (2 * prefill_profile_steps if profiling_enabled else 0)
-    assert total_non_cached_tokens >= min_prefill_steps * full_prefill_tokens, (
-        f"prefill 总量 {total_non_cached_tokens} tokens 不足 {min_prefill_steps} 个满 chunk；"
-        "请增大 --non_cached_tokens / --decode_num_requests 或设置 PROFILE=0"
-    )
-    if total_non_cached_tokens < prefill_total_steps * full_prefill_tokens:
-        print(
-            f"WARNING: prefill 总量 {total_non_cached_tokens} tokens 小于稳态计划的 "
-            f"{prefill_total_steps} 个满 chunk（{prefill_total_steps * full_prefill_tokens} tokens）"
-        )
 
     nextn = int(os.environ.get("DEEPINFER_USE_NEXTN_DECODE", "0"))
-    num_extra_experts = args.num_redundant_experts
-    # 默认对齐 DeepInfer ZOS=1 开启 Overlap Scheduling，可通过 SGLANG_ZERO_OVERHEAD_SCHEDULING=0 关闭
-    zos_req = bool(int(os.environ.get("SGLANG_ZERO_OVERHEAD_SCHEDULING", os.environ.get("DEEPINFER_ZERO_OVERHEAD_SCHEDULING", "1"))))
-    max_tokens = (decode_total_steps + 16) * (nextn + 1) if decode_num_requests > 0 else 1
+    disable_overlap = not _env_bool("SGLANG_ZERO_OVERHEAD_SCHEDULING", _env_bool("DEEPINFER_ZERO_OVERHEAD_SCHEDULING", True))
+    effective_moe_provider = "deepmegamoe" if args.enable_deepmegamoe else args.moe_provider
+
+    profile_steps = (
+        args.profile_steps
+        if args.profile_steps is not None
+        else ((2 if mode == "prefill" else 3) if profiling_enabled else 0)
+    )
 
     setup_common_env(
         force_load_balance=args.force_load_balance,
         affinity=args.affinity,
         sglang_path=args.sglang_path,
-    )
-    server_args, resolved = create_server_args(
-        args.model_name,
-        ep_size=ep_size,
-        cp_size=cp_size,
-        dp_size=dp_size,
-        max_num_seqs=decode_num_requests,
-        max_num_batched_tokens=full_prefill_tokens,
-        context_length=args.context_length,
-        non_cached_tokens=args.non_cached_tokens,
-        max_tokens=max_tokens,
-        max_model_len=args.max_model_len,
-        mem_fraction_static=args.mem_fraction_static,
-        max_total_tokens=args.max_total_tokens,
-        yoco_clip=args.yoco_clip,
-        moe_provider=effective_moe_provider,
-        enable_deepmegamoe=args.enable_deepmegamoe,
-        num_extra_experts=num_extra_experts,
-        enable_eplb=args.enable_eplb,
-        engram_offload=args.engram_offload,
-        engram_config=args.engram_config,
-        eplb_rebalance_iters=args.eplb_rebalance_iters,
-        nextn=nextn,
-        zos_enabled=zos_req,
-        enable_decode_graph=args.enable_decode_graph,
-        extra_argv=extra_argv,
+        profile_with_stack=profile_with_stack,
+        profile_record_shapes=profile_record_shapes,
+        profile_lite=args.profile_lite,
+        profile_npu_only=args.profile_npu_only,
+        profile_activities=profile_activities,
+        profiler_level=profiler_level,
+        profile_memory=args.profile_memory,
     )
 
-    trace_stem = (
-        f"{Path(server_args.model_path).name}-ep{ep_size}-dp{dp_size}-cp{cp_size}"
-        f"-{resolved['moe_prefill_mode']}-chunk{full_prefill_tokens}-noncached{args.non_cached_tokens}"
-        f"-input{args.context_length}-bs{decode_num_requests}"
-        f"-nextn{nextn}-zos{int(resolved['zos_enabled'])}-yoco-{yoco_mode}{args.yoco_clip}"
+    yoco_tag = "off0" if args.yoco_clip == 0 else f"compact{args.yoco_clip}"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stem = (
+        f"{mode}-ep{ep_size}-dp{dp_size}-cp{cp_size}-{effective_moe_provider}"
+        f"-chunk{chunksize}-input{args.context_length}-suffix{args.non_cached_tokens}"
+        f"-bs{decode_num_requests}-yoco-{yoco_tag}-{stamp}"
     )
 
-    cfg = {
-        "ep_size": ep_size,
-        "dp_size": dp_size,
-        "enable_dp_attention": resolved["enable_dp_attention"],
-        "cached_tokens": cached_tokens,
-        "non_cached_tokens": args.non_cached_tokens,
-        "full_prefill_tokens": full_prefill_tokens,
-        "decode_num_requests": decode_num_requests,
-        "prefill_num_requests": prefill_num_requests,
-        "batch_num_requests": batch_num_requests,
-        "max_tokens": max_tokens,
-        "nextn": nextn,
-        "moe_provider": effective_moe_provider,
-        "num_extra_experts": num_extra_experts,
-        "zos_enabled": resolved["zos_enabled"],
-        "profile": profiling_enabled,
-        "profile_ranks": profile_ranks,
-        "profile_memory": args.profile_memory,
-        "tracing_path": str(args.tracing_path),
-        "trace_stem": trace_stem,
-        "result_jsonl": str(args.result_jsonl) if args.result_jsonl else None,
-        "prefill_warmup_steps": prefill_warmup_steps,
-        "prefill_measure_steps": prefill_measure_steps,
-        "prefill_profile_steps": prefill_profile_steps,
-        "decode_warmup_steps": decode_warmup_steps,
-        "decode_measure_steps": decode_measure_steps,
-        "decode_profile_steps": decode_profile_steps,
-        "cli_summary": {
-            "model_name": args.model_name,
-            "cp": cp_size,
-            "context_length": args.context_length,
-            "chunksize": args.chunksize,
-            "non_cached_tokens": args.non_cached_tokens,
-            "decode_num_requests": decode_num_requests,
-            "mem_fraction_static": args.mem_fraction_static,
-            "yoco_clip": args.yoco_clip,
-            "moe_provider": effective_moe_provider,
-            "moe_prefill_mode": resolved["moe_prefill_mode"],
-            "enable_deepmegamoe": resolved["effective_deepmegamoe"],
-            "force_load_balance": args.force_load_balance,
-            "enable_eplb": resolved["effective_eplb"],
-            "engram_offload": resolved["effective_engram_offload"],
-        },
-    }
+    if args.run_dir is not None:
+        run_dir_ctx = nullcontext(args.run_dir.resolve())
+    elif profiling_enabled:
+        run_dir_ctx = nullcontext((args.tracing_path / stem).resolve())
+    else:
+        run_dir_ctx = tempfile.TemporaryDirectory(prefix=f"sgl-{mode}-")
 
-    if args.check:
-        print(
-            json.dumps(
-                {
-                    "sglang_file": resolved["sglang_file"],
-                    "cfg": cfg,
-                    "engine_argv": resolved["engine_argv"],
-                },
-                indent=2,
-            )
+    with run_dir_ctx as raw_dir:
+        run_dir = Path(raw_dir)
+        if (run_dir / "launch-node-0").exists():
+            run_dir = run_dir / stamp
+
+        offline_argv, meta = build_offline_throughput_argv(
+            args.model_name,
+            mode=mode,
+            run_dir=run_dir,
+            ep_size=ep_size,
+            cp_size=cp_size,
+            dp_size=dp_size,
+            chunksize=chunksize,
+            context_length=args.context_length,
+            non_cached_tokens=args.non_cached_tokens,
+            decode_num_requests=decode_num_requests,
+            mem_fraction_static=args.mem_fraction_static,
+            max_total_tokens=args.max_total_tokens,
+            max_model_len=args.max_model_len,
+            yoco_clip=args.yoco_clip,
+            moe_provider=effective_moe_provider,
+            enable_deepmegamoe=args.enable_deepmegamoe,
+            num_extra_experts=args.num_redundant_experts,
+            enable_eplb=args.enable_eplb,
+            engram_offload=args.engram_offload,
+            engram_config=args.engram_config,
+            eplb_rebalance_iters=args.eplb_rebalance_iters,
+            nextn=nextn,
+            draft_acceptance=args.draft_acceptance,
+            disable_overlap_schedule=disable_overlap,
+            enable_decode_graph=args.enable_decode_graph,
+            profile_steps=profile_steps,
+            profile_dp_rank=first_prof_rank,
+            profile_ranks_str=args.profile_ranks,
+            bench_seed=args.bench_seed,
+            extra_argv=extra_argv,
         )
-        return
 
-    print(
-        f"sglang benchmark (sglang={resolved['sglang_file']}): "
-        f"ep={ep_size}, attn_dp={dp_size} (dp_attn={resolved['enable_dp_attention']}), cp={cp_size}, "
-        f"moe={effective_moe_provider}({resolved['moe_prefill_mode']}, deepmegamoe={resolved['effective_deepmegamoe']}), "
-        f"eplb={resolved['effective_eplb']}(redundant={num_extra_experts}), "
-        f"engram_offload={resolved['effective_engram_offload']}, mem_frac={args.mem_fraction_static}, "
-        f"seq={args.context_length}(hit={cached_tokens}, miss={args.non_cached_tokens}), "
-        f"zos={resolved['zos_enabled']}, yoco={yoco_mode}({args.yoco_clip}), "
-        f"force_lb={args.force_load_balance}, profile={profiling_enabled}",
-        flush=True,
-    )
-    if profiling_enabled:
-        args.tracing_path.mkdir(parents=True, exist_ok=True)
+        if args.check:
+            print(
+                json.dumps(
+                    {
+                        "sglang_file": meta["sglang_file"],
+                        "mode": mode,
+                        "command": format_offline_cmd(offline_argv),
+                        "offline_argv": offline_argv,
+                    },
+                    indent=2,
+                )
+            )
+            return
 
-    launch_dp(
-        server_args,
-        functools.partial(main_worker, cfg=cfg),
-        ep_size=ep_size,
-        cp_size=cards_per_dp_group,
-        affinity=args.affinity,
-    )
+        prof_desc = (
+            f"True(steps={profile_steps}, acts={'+'.join(profile_activities)}, level={profiler_level}, stack={profile_with_stack}, ranks={args.profile_ranks})"
+            if profiling_enabled
+            else "False"
+        )
+        print(
+            f"sglang offline_throughput ({mode}, sglang={meta['sglang_file']}): "
+            f"ep={ep_size}, attn_dp={dp_size}, cp={cp_size}, "
+            f"moe={effective_moe_provider}({meta['moe_prefill_mode']}, deepmegamoe={meta['effective_deepmegamoe']}), "
+            f"eplb={meta['effective_eplb']}(redundant={args.num_redundant_experts}), "
+            f"engram_offload={meta['effective_engram_offload']}, mem_frac={args.mem_fraction_static}, "
+            f"seq={args.context_length}(hit={cached_tokens}, miss={args.non_cached_tokens}), "
+            f"overlap={meta['effective_overlap']}, yoco_clip={args.yoco_clip}, "
+            f"force_lb={args.force_load_balance}, profile={prof_desc}",
+            flush=True,
+        )
+
+        run_offline_throughput(offline_argv)
+
+        if mode in ("prefill", "decode"):
+            res_path = run_dir / "result.json"
+            raw_result = json.loads(res_path.read_text(encoding="utf-8"))
+        else:
+            lines_raw = (run_dir / "offline_result.jsonl").read_text(encoding="utf-8").splitlines()
+            raw_result = json.loads(lines_raw[-1])
+
+        enriched = _print_summary(
+            raw_result,
+            meta=meta,
+            ep_size=ep_size,
+            dp_size=dp_size,
+            cp_size=cp_size,
+            cached_tokens=cached_tokens,
+            non_cached_tokens=args.non_cached_tokens,
+            chunksize=chunksize,
+            moe_provider=effective_moe_provider,
+            num_extra_experts=args.num_redundant_experts,
+            mem_fraction_static=args.mem_fraction_static,
+            yoco_clip=args.yoco_clip,
+            force_load_balance=args.force_load_balance,
+            profiling_enabled=profiling_enabled,
+            profile_activities=profile_activities,
+            profiler_level=profiler_level,
+            profile_with_stack=profile_with_stack,
+            profile_record_shapes=profile_record_shapes,
+            run_dir=run_dir,
+        )
+
+        if args.result_jsonl is not None:
+            args.result_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            with args.result_jsonl.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(enriched, default=str) + "\n")
+            print(f"Benchmark result appended to {args.result_jsonl.resolve()}", flush=True)
 
 
 if __name__ == "__main__":
