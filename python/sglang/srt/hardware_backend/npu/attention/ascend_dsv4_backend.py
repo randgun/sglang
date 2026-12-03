@@ -2539,6 +2539,33 @@ class LowRatioCompressAscendBackendMixin:
             return cached
         return attn_sink.reshape(-1).to(torch.float32)
 
+    def _try_dsv41_flashmla(self, q, forward_batch, kwargs):
+        from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
+            DSV41FlashMLAAdapter,
+            FlashMLAUnsupported,
+        )
+
+        adapter = getattr(self, "_dsv41_flashmla_adapter", None)
+        if adapter is None:
+            adapter = DSV41FlashMLAAdapter()
+            self._dsv41_flashmla_adapter = adapter
+        mode = forward_batch.forward_mode
+        return adapter.forward(
+            q,
+            prefill=not (mode.is_decode() or mode.is_target_verify()),
+            ori_kv=kwargs["ori_kv"],
+            ori_block_table=kwargs["ori_block_table"],
+            ori_sparse_indices=kwargs["ori_sparse_indices"],
+            ori_topk_length=kwargs["ori_topk_length"],
+            cu_seqlens_q=kwargs["cu_seqlens_q"],
+            sinks=kwargs["sinks"],
+            softmax_scale=kwargs["softmax_scale"],
+            cmp_kv=kwargs.get("cmp_kv"),
+            cmp_block_table=kwargs.get("cmp_block_table"),
+            cmp_sparse_indices=kwargs.get("cmp_sparse_indices"),
+            cmp_topk_length=kwargs.get("cmp_topk_length"),
+        )
+
     def _forward_low_ratio_attention(
         self,
         q: torch.Tensor,
@@ -2652,6 +2679,15 @@ class LowRatioCompressAscendBackendMixin:
                 # capture reads the zero-length seeding, which skips the side.
                 cmp_topk_length=getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}"),
             )
+        flashmla_out = self._try_dsv41_flashmla(
+            attention_q, forward_batch, attn_kwargs
+        )
+        if flashmla_out is not None:
+            if flashmla_out.shape[0] < q.shape[0]:
+                flashmla_out = F.pad(
+                    flashmla_out, (0, 0, 0, 0, 0, q.shape[0] - flashmla_out.shape[0])
+                )
+            return flashmla_out
         # The DSL attention is caller-allocated: pass the output and the
         # (unused, empty) softmax-lse tensors explicitly.
         attn_out = torch.empty(

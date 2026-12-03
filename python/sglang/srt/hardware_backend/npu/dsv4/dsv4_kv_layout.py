@@ -99,13 +99,10 @@ class NPUDSV4KVLayout(str, enum.Enum):
             )
         head = nope_dim + rope_dim
         assert head > 0, head
+        # V4.1 A5 has a single native byte contract, including quantized RoPE.
+        assert head == 512, head
         data = head // 2 if self is NPUDSV4KVLayout.V41_CMP_FP4 else head
-        raw = data + 2 * -(-head // self.quant_group)
-        align = self.row_alignment
-        dtype = (
-            torch.uint8 if self is NPUDSV4KVLayout.V41_CMP_FP4 else torch.float8_e4m3fn
-        )
-        return -(-raw // align) * align, dtype
+        return data + head // self.quant_group, torch.uint8
 
     def indexer_kv_info(self, head_dim: int) -> tuple:
         """(k_dim, scale_dim, k_dtype, scale_dtype) of the indexer K / K-scale

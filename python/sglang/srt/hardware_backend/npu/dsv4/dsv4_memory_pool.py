@@ -1094,16 +1094,10 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         if cache_2d.shape[0] == 0:
             return
-        quant_mode, quant_group_size = layout.quant
-        kv_compress_epilog_v2(
-            buf.view(-1, buf.shape[-1]),
-            cache_2d,
-            slot_mapping,
-            quant_group_size=quant_group_size,
-            quant_mode=quant_mode,
-            round_scale=True,
-            x_scale=1.0,
-        )
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import store_flashmla_kv
+
+        # Quantize once at write time; attention consumes these bytes directly.
+        store_flashmla_kv(cache_2d, buf, slot_mapping)
 
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,
