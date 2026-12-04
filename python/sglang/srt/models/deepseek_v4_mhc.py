@@ -22,7 +22,6 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
-import os
 from functools import partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
@@ -368,14 +367,14 @@ def mix_stats_from_state(
 ) -> HcTriplet:
     """``mix_stats``, unless the combine already stashed the triplet.
 
-    The NPU combine (``mhc_pre_dpskv4``, see ``_npu_combine_premix``) predicts
-    this sublayer's ``(pre, post, comb)`` as a by-product and parks it on
-    ``state.stats``.  This consumes the fused operator's coefficients exactly
-    like the target model does (``precomputed=state.stats`` through
-    ``run_attn_post`` / ``run_moe_post``), so the draft and the target run the
-    same operator; re-predicting would take the CUDA-only sinkhorn path, which
-    has no Ascend implementation.  Every other platform leaves ``state.stats``
-    unset, so this lands on plain ``mix_stats`` there.
+    The NPU combine (DeepInfer's mHC pre kernels, see ``_npu_combine_premix``)
+    predicts this sublayer's ``(pre, post, comb)`` as a by-product and parks it on
+    ``state.stats``.  This consumes those coefficients exactly like the target
+    model does (``precomputed=state.stats`` through ``run_attn_post`` /
+    ``run_moe_post``), so the draft and the target run the same operator;
+    re-predicting would take the CUDA-only sinkhorn path, which has no Ascend
+    implementation.  Every other platform leaves ``state.stats`` unset, so this
+    lands on plain ``mix_stats`` there.
     """
     if state.stats is not None:
         return state.stats
@@ -545,21 +544,6 @@ def combine(
     return _combine(hc, state, quantized)
 
 
-def _mhc_pre_impl() -> str:
-    """Pick the mhc_pre_dpskv4 impl for this CANN release; auto lacks pre_mix support."""
-    override = os.environ.get("SGLANG_MHC_IMPL")
-    if override:
-        return override
-    try:
-        from sgl_kernel_npu.operators.utils.cann import detect_cann_version
-        version = detect_cann_version()
-    except Exception:
-        return "auto"
-    if version.startswith("9.2."):
-        return "cann_recipes_infer_cann920"
-    return "torch_native"
-
-
 def _npu_combine_premix(
     hc: HcSubLayer,
     state: HcState,
@@ -582,9 +566,9 @@ def _npu_combine_premix(
         # one-hot (stream 0 on its own).
         apply_pre = x.new_zeros((x.shape[0], cfg.mult), dtype=torch.float32)
         apply_pre[:, 0] = 1.0
-    from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
+    from sglang.kernels.ops.layernorm.mhc_deepinfer import mhc_pre_deepinfer
 
-    y, post_mix, comb, pre = mhc_pre_dpskv4(
+    y, post_mix, comb, pre = mhc_pre_deepinfer(
         x,
         hc.fn,
         hc.scale,
@@ -595,7 +579,6 @@ def _npu_combine_premix(
         cfg.rms_eps,
         pre_mix=apply_pre,
         return_pre=True,
-        impl=_mhc_pre_impl(),
     )
     state.stats = (pre, post_mix, comb)
     return hc.norm(y)
