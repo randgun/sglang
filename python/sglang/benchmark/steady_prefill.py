@@ -1053,6 +1053,31 @@ def main(argv=None):
     )
 
     server = ServerArgs.from_cli_args(args)
+    if (
+        getattr(server, "moe_a2a_backend", None) == "ascend_ops"
+        and "deepgemm" in (getattr(server, "moe_ascend_ops_config", None) or "")
+    ):
+        try:
+            import inspect as _inspect
+            import deep_gemm  # type: ignore[import-not-found]
+
+            if "SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT" not in os.environ:
+                _moe_fn = getattr(deep_gemm, "fp8_fp4_mega_moe", None)
+                _ext_moe = getattr(getattr(deep_gemm, "_C", None), "fp8_fp4_mega_moe", None)
+                if (
+                    callable(_moe_fn)
+                    and "shared_routed_post_scale" in _inspect.signature(_moe_fn).parameters
+                    and callable(_ext_moe)
+                    and "shared_routed_post_scale" in (getattr(_ext_moe, "__doc__", None) or "")
+                ):
+                    os.environ["SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT"] = "1"
+            if (
+                "SGLANG_OPT_DEEPGEMM_MEGA_GATE" not in os.environ
+                and callable(getattr(deep_gemm, "bf16_mega_gate", None))
+            ):
+                os.environ["SGLANG_OPT_DEEPGEMM_MEGA_GATE"] = "1"
+        except Exception:
+            pass
     if server.gc_threshold is None:
         server.gc_threshold = list(DEFAULT_GC_THRESHOLD)
     if args.prefill_batch_size is not None:

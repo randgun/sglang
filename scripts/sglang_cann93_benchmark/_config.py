@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -198,6 +199,55 @@ def configure_sglang_path(sglang_path: str | None = None) -> str | None:
         )
     ]
     return py_root_str
+
+
+def _pick_free_local_port(preferred: int) -> int:
+    for cand in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", cand))
+                return int(sock.getsockname()[1])
+            except OSError:
+                continue
+    return preferred
+
+
+def _auto_enable_deepgemm_fusions() -> None:
+    """探测已安装的 DeepGEMM-Ascend 能力，自动开启 Shared Expert 融合与 MegaGate（若用户未显式指定）。"""
+    need_shared = "SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT" not in os.environ
+    need_gate = "SGLANG_OPT_DEEPGEMM_MEGA_GATE" not in os.environ
+    if not need_shared and not need_gate:
+        return
+    try:
+        import deep_gemm  # type: ignore[import-not-found]
+    except Exception:
+        return
+    if need_shared:
+        moe_fn = getattr(deep_gemm, "fp8_fp4_mega_moe", None)
+        ext_moe = getattr(getattr(deep_gemm, "_C", None), "fp8_fp4_mega_moe", None)
+        has_shared = False
+        try:
+            has_shared = (
+                callable(moe_fn)
+                and "shared_routed_post_scale" in inspect.signature(moe_fn).parameters
+                and callable(ext_moe)
+                and "shared_routed_post_scale" in (getattr(ext_moe, "__doc__", None) or "")
+            )
+        except (TypeError, ValueError):
+            has_shared = False
+        if has_shared:
+            os.environ["SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT"] = "1"
+            print("[DeepGEMM] Enabled SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT=1 (Shared Expert fused into MegaMoE)", flush=True)
+        else:
+            print(
+                "[DeepGEMM] WARNING: current deep_gemm build lacks shared_routed_post_scale; "
+                "shared experts will fall back to separate MLP + SwiGLU.",
+                flush=True,
+            )
+    if need_gate and callable(getattr(deep_gemm, "bf16_mega_gate", None)):
+        os.environ["SGLANG_OPT_DEEPGEMM_MEGA_GATE"] = "1"
+        print("[DeepGEMM] Enabled SGLANG_OPT_DEEPGEMM_MEGA_GATE=1", flush=True)
 
 
 def _probe_npu_engram_offload() -> tuple[bool, str]:
@@ -509,6 +559,8 @@ def build_offline_throughput_argv(
 
     effective_eplb = False if provider == "deepgemm" else enable_eplb
     effective_deepmegamoe = provider == "deepgemm"
+    if effective_deepmegamoe:
+        _auto_enable_deepgemm_fusions()
     effective_overlap = not disable_overlap_schedule
 
     page_size = 128
@@ -585,7 +637,7 @@ def build_offline_throughput_argv(
     elif engram_offload and has_engram:
         ok_mf, reason_mf = _probe_npu_engram_offload()
         if ok_mf:
-            store_port = 18500 + (base_port % 1000)
+            store_port = _pick_free_local_port(18500 + (base_port % 1000))
             pool_cfg = {
                 "placement": "cpu",
                 "pool": {"store_url": f"tcp://127.0.0.1:{store_port}"},
