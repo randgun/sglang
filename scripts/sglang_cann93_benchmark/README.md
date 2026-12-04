@@ -1,17 +1,17 @@
 # SGLang (CANN 9.3 / Ascend 950) 原生 `offline_throughput` 压测与扫点套件
 
-本目录严格遵循 `randgun/sglang#47`（`steady-prefill`）与 `randgun/sglang#42`（`steady-decode`），通过 **`python3 -m sglang.benchmark.offline_throughput`** 执行测试，**100% 保持 SGLang 原生 `Engine` + `Scheduler.run_event_loop()`（含原生 Overlap Schedule）调度逻辑**，不使用任何 DeepInfer 风格的外部单步接管。
+本目录通过 `python3 -m sglang.benchmark.offline_throughput steady-prefill` 测量纯 Prefill 性能，使用 SGLang 原生 `Engine` 与 `Scheduler.run_event_loop()`（含原生 Overlap Schedule）。每个请求设置 `max_new_tokens=1`，在 Prefill 完成后结束。
 
 ## 1. 目录结构
 
 - `_config.py`：CANN 9.3 环境变量、`bisheng` GCC 13 C++20 头文件预检、`sitecustomize.py` 子进程源码透传、`Engram` 自动回退与 `sglang.benchmark.offline_throughput` CLI 构造。
 - `_launch.py`：启动独立子进程运行 `python3 -u -m sglang.benchmark.offline_throughput`。
-- `benchmark.py`：封装 `steady-prefill` / `steady-decode` / `offline` 三种模式的参数映射、无栈 Profiling 配置与汇总报告。
+- `benchmark.py`：封装 `steady-prefill` 的参数映射、无栈 Profiling 配置与汇总报告。
 - `run_sweep.sh` + `plot_pareto.py`：端口轮转（`MASTER_PORT` + `SGLANG_BENCH_PORT` + `HCCL_IF_BASE_PORT`）、Pareto 扫点汇总与绘图。
 
 ## 2. 运行示例
 
-### 方式一：直接运行原生 `sglang.benchmark.offline_throughput`（PR #47 / #42）
+### 方式一：直接运行原生 `sglang.benchmark.offline_throughput`（steady-prefill）
 ```bash
 source run_sweep.sh env
 
@@ -28,7 +28,7 @@ python3 -m sglang.benchmark.offline_throughput steady-prefill \
     --ep-dispatch-algorithm static --ep-num-redundant-experts 0 \
     --disable-prefill-cuda-graph --disable-decode-cuda-graph \
     --mem-fraction-static 0.85 \
-    --prefill-batch-size 4096 --decode-num-requests 64 \
+    --prefill-batch-size 4096 --min-num-requests 64 \
     --input-len 131072 --suffix-len 4096 \
     --run-dir ./runs/dsv41-prefill-4096
 ```
@@ -67,7 +67,8 @@ bash run_sweep.sh single \
   - **不带 Python 源码栈、仅保留 PyTorch 算子下发与 `torch_to_npu` 连线**：传 `SGLANG_PROFILE_WITH_STACK=0` + `--profile --profile-activities CPU GPU`（或 `--no-profile-with-stack`）。
   - **完整带栈（Python `.py` 源码行号栈 + PyTorch `aten::*` 栈 + NPU 硬件流）**：传 `SGLANG_PROFILE_WITH_STACK=1` + `--profile --profile-activities CPU GPU`（或 `--profile-with-stack`）。
 - **每 DP 请求条数 (`--num_requests` / 原生 `--prefill-num-requests`)**：
-  - 未显式指定时，遵循 PR #47 自动推导：`max(ceil(total_chunks * chunksize / non_cached_tokens), decode_num_requests or 64)`（例如 `chunksize=4096, non_cached_tokens=4096` 时每 DP 为 `64` 条，`8` 卡共 `512` 条）。
+  - 未显式指定时，遵循 PR #47 自动推导：`max(ceil(total_chunks * chunksize / non_cached_tokens), min_num_requests or 64)`（例如 `chunksize=4096, non_cached_tokens=4096` 时每 DP 为 `64` 条，`8` 卡共 `512` 条）。
+  - `--min-num-requests` 控制自动推导时的请求数下限，默认 `64`。兼容旧参数 `--decode-num-requests`，该参数只参与 Prefill 请求数计算。
   - 可通过 `--num_requests 32`（或直接调用 `steady-prefill --prefill-num-requests 32`）精确指定每个 DP rank 的请求条数（全卡总条数 = `attn_dp_size * num_requests`）。
 - **稳态统计窗口 (`--warmup_steps` / `--measure_steps`)**：
   - `steady-prefill` 默认跳过前 `5` 步预热 chunk（`--warmup-steps 5`），按 Overlap 完成时刻差统计后续所有满载稳态 chunk；传 `--warmup_steps 0` 可恢复从第 0 步起算。

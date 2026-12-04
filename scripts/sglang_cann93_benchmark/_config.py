@@ -1,8 +1,7 @@
 """SGLang (CANN 9.3 / Ascend 950) 环境配置与 `sglang.benchmark.offline_throughput` 参数构造。
 
-严格遵循 `randgun/sglang#47` 与 `randgun/sglang#42`：
-- 完全保持 SGLang 原生 `Engine` + `Scheduler.run_event_loop()`（含原生 Overlap Schedule），不使用任何外部/DeepInfer 自定义单步调度；
-- 自动完成 CANN 9.3 环境探测、`bisheng` GCC 13 C++20 头文件预检、`SGLANG_PATH` 子进程透传（屏蔽容器内 PEP-660 editable 抢占）与 Engram Offload 自动回退。
+构造纯 Prefill 测试命令，使用 SGLang 原生 Engine 与 Scheduler。
+自动完成 CANN 9.3 环境探测、bisheng C++20 头文件预检、子进程源码透传与 Engram Offload 回退。
 """
 
 from __future__ import annotations
@@ -418,7 +417,6 @@ def setup_common_env(
 def build_offline_throughput_argv(
     model_name: str,
     *,
-    mode: str,
     run_dir: Path,
     ep_size: int,
     cp_size: int,
@@ -426,7 +424,7 @@ def build_offline_throughput_argv(
     chunksize: int,
     context_length: int,
     non_cached_tokens: int,
-    decode_num_requests: int,
+    min_num_requests: int = 64,
     num_requests: int | None = None,
     warmup_steps: int | None = None,
     measure_steps: int | None = None,
@@ -442,10 +440,7 @@ def build_offline_throughput_argv(
     engram_offload: bool = True,
     engram_config: str | None = None,
     eplb_rebalance_iters: int | None = None,
-    nextn: int = 0,
-    draft_acceptance: float = 0.75,
     disable_overlap_schedule: bool = False,
-    enable_decode_graph: bool = False,
     profile_steps: int = 0,
     profile_dp_rank: int = 0,
     profile_ranks_str: str = "0",
@@ -460,12 +455,6 @@ def build_offline_throughput_argv(
 
     if enable_deepmegamoe:
         moe_provider = "deepmegamoe"
-
-    if moe_provider in ("deepmegamoe", "cann_megamoe") and decode_num_requests > 0:
-        os.environ.setdefault(
-            "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK",
-            str(min(2048, max(128, decode_num_requests * (nextn + 1)))),
-        )
 
     supports_deepmegamoe_unified = False
     if moe_provider in ("deepmegamoe", "deepgemm"):
@@ -503,11 +492,10 @@ def build_offline_throughput_argv(
 
     page_size = 128
     reqs_per_chunk = max(1, (chunksize + non_cached_tokens - 1) // non_cached_tokens)
-    per_rank_slots = max(64, decode_num_requests + 2 * reqs_per_chunk + 16)
+    per_rank_slots = max(64, 2 * reqs_per_chunk + 16)
     global_max_running_reqs = per_rank_slots * dp_size
 
-    max_out_tokens = (200 * (nextn + 1)) if mode == "decode" else 16
-    engine_ctx_len = max_model_len or max(135168, context_length + max_out_tokens + 4096)
+    engine_ctx_len = max_model_len or max(135168, context_length + 16 + 4096)
 
     if max_total_tokens is None and "MAX_TOTAL_TOKENS" in os.environ:
         raw_kv = int(os.environ["MAX_TOTAL_TOKENS"])
@@ -551,8 +539,7 @@ def build_offline_throughput_argv(
         common_server_argv += ["--max-total-tokens", str(max_total_tokens)]
     if disable_overlap_schedule:
         common_server_argv.append("--disable-overlap-schedule")
-    if not enable_decode_graph:
-        common_server_argv.append("--disable-decode-cuda-graph")
+    common_server_argv.append("--disable-decode-cuda-graph")
     common_server_argv.append(
         "--enable-decoder-swa-bounded-replay" if yoco_clip > 0 else "--no-enable-decoder-swa-bounded-replay"
     )
@@ -585,108 +572,40 @@ def build_offline_throughput_argv(
     else:
         common_server_argv += ["--ep-dispatch-algorithm", "static"]
 
-    if nextn > 0:
-        common_server_argv += [
-            "--speculative-algorithm", "DSPARK",
-            "--speculative-num-steps", str(nextn),
-            "--speculative-num-draft-tokens", str(nextn + 1),
-        ]
-        if provider == "deepgemm":
-            common_server_argv += [
-                "--speculative-moe-ascend-ops-config",
-                '{"prefill":"alltoallv","decode":"low_latency","fused_op_provider":"cann"}',
-            ]
-    else:
-        for k in ("SGLANG_ENABLE_SPEC_V2", "SGLANG_RAGGED_VERIFY_MODE", "SGLANG_SIMULATE_ACC_LEN", "SGLANG_SIMULATE_ACC_METHOD"):
-            os.environ.pop(k, None)
+    for k in ("SGLANG_ENABLE_SPEC_V2", "SGLANG_RAGGED_VERIFY_MODE", "SGLANG_SIMULATE_ACC_LEN", "SGLANG_SIMULATE_ACC_METHOD"):
+        os.environ.pop(k, None)
 
     if numa := os.environ.get("NUMA_NODES", "").strip():
         common_server_argv += ["--numa-node", *numa.split()]
 
-    if mode == "prefill":
-        # PR #47 steady-prefill：由 --prefill-batch-size 自动乘 attn-dp-size 推导 --chunked-prefill-size
-        prefill_floor = decode_num_requests if decode_num_requests > 0 else 64
-        argv = [
-            "steady-prefill",
-            *common_server_argv,
-            "--prefill-batch-size", str(chunksize),
-            "--input-len", str(context_length),
-            "--suffix-len", str(non_cached_tokens),
-            "--decode-num-requests", str(prefill_floor),
-            "--bench-seed", str(bench_seed),
-            "--run-dir", str(run_dir.resolve()),
+    # PR #47 steady-prefill：由 --prefill-batch-size 自动乘 attn-dp-size 推导 --chunked-prefill-size
+    prefill_floor = min_num_requests if min_num_requests > 0 else 64
+    argv = [
+        "steady-prefill",
+        *common_server_argv,
+        "--prefill-batch-size", str(chunksize),
+        "--input-len", str(context_length),
+        "--suffix-len", str(non_cached_tokens),
+        "--min-num-requests", str(prefill_floor),
+        "--bench-seed", str(bench_seed),
+        "--run-dir", str(run_dir.resolve()),
+    ]
+    if num_requests is not None:
+        argv += ["--prefill-num-requests", str(num_requests)]
+    if warmup_steps is not None:
+        argv += ["--warmup-steps", str(warmup_steps)]
+    if measure_steps is not None:
+        argv += ["--measure-steps", str(measure_steps)]
+    if not stage_requests:
+        argv.append("--no-stage-requests")
+    if profile_steps > 0:
+        argv += [
+            "--bench-profile-steps", str(profile_steps),
+            "--bench-profile-dp-rank", str(profile_dp_rank),
+            "--bench-profile-ranks", profile_ranks_str,
         ]
-        if num_requests is not None:
-            argv += ["--prefill-num-requests", str(num_requests)]
-        if warmup_steps is not None:
-            argv += ["--warmup-steps", str(warmup_steps)]
-        if measure_steps is not None:
-            argv += ["--measure-steps", str(measure_steps)]
-        if not stage_requests:
-            argv.append("--no-stage-requests")
-        if profile_steps > 0:
-            argv += [
-                "--bench-profile-steps", str(profile_steps),
-                "--bench-profile-dp-rank", str(profile_dp_rank),
-                "--bench-profile-ranks", profile_ranks_str,
-            ]
-            if profile_activities:
-                argv += ["--profile-activities", *(a.upper() for a in profile_activities)]
-    elif mode == "decode":
-        # PR #42 steady-decode：SGLang 原生 Engine + Scheduler 稳态 Decode
-        if decode_num_requests <= 0:
-            raise ValueError("--mode decode requires --decode_num_requests > 0")
-        argv = [
-            "steady-decode",
-            *common_server_argv,
-            "--chunked-prefill-size", str(chunksize * dp_size),
-            "--decode-batch-size-per-dp", str(decode_num_requests),
-            "--input-len", str(context_length),
-            "--suffix-len", str(non_cached_tokens),
-            "--assumed-acceptance", str(draft_acceptance),
-            "--bench-seed", str(bench_seed),
-            "--run-dir", str(run_dir.resolve()),
-        ]
-        if warmup_steps is not None:
-            argv += ["--warmup-steps", str(warmup_steps)]
-        if measure_steps is not None:
-            argv += ["--measure-steps", str(measure_steps)]
-        if not stage_requests:
-            argv.append("--no-stage-requests")
-        if profile_steps > 0:
-            argv += [
-                "--bench-profile-steps", str(profile_steps),
-                "--bench-profile-dp-rank", str(profile_dp_rank),
-                "--bench-profile-ranks", profile_ranks_str,
-            ]
-            if profile_activities:
-                argv += ["--profile-activities", *(a.upper() for a in profile_activities)]
-    elif mode == "offline":
-        # 通用标准 offline_throughput 模式
-        cached_len = max(0, context_length - non_cached_tokens)
-        prompts_per_dp = (
-            num_requests
-            if num_requests is not None
-            else max(16, decode_num_requests if decode_num_requests > 0 else 64)
-        )
-        out_len = 64 if decode_num_requests > 0 else 1
-        argv = [
-            *common_server_argv,
-            "--chunked-prefill-size", str(chunksize * dp_size),
-            "--dataset-name", "generated-shared-prefix",
-            "--gsp-num-groups", str(dp_size),
-            "--gsp-prompts-per-group", str(prompts_per_dp),
-            "--gsp-system-prompt-len", str(cached_len),
-            "--gsp-question-len", str(non_cached_tokens),
-            "--gsp-output-len", str(out_len),
-            "--result-filename", str((run_dir / "offline_result.jsonl").resolve()),
-        ]
-        if profile_steps > 0:
-            os.environ.setdefault("SGLANG_TORCH_PROFILER_DIR", str((run_dir / "profile").resolve()))
-            sgl_acts = ["GPU" if a == "npu" else "CPU" for a in (profile_activities or ["cpu", "npu"])]
-            argv += ["--profile", "--profile-steps", str(profile_steps), "--profile-activities", *sgl_acts]
-    else:
-        raise ValueError(f"Unsupported benchmark mode: {mode!r}")
+        if profile_activities:
+            argv += ["--profile-activities", *(a.upper() for a in profile_activities)]
 
     if extra_argv:
         argv += extra_argv
@@ -696,7 +615,7 @@ def build_offline_throughput_argv(
     meta = {
         "sglang_file": str(Path(sglang.__file__).resolve()),
         "model_path": model_path,
-        "mode": mode,
+        "mode": "prefill",
         "moe_prefill_mode": mode_label,
         "effective_overlap": effective_overlap,
         "effective_eplb": effective_eplb,

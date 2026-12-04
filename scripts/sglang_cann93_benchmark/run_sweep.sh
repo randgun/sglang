@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # SGLang (CANN 9.3 / Ascend 950) 原生 `sglang.benchmark.offline_throughput` 压测与 Pareto 扫点脚本
-# 严格遵循 randgun/sglang#47 (steady-prefill) 与 randgun/sglang#42 (steady-decode)，保持 SGLang 原生调度逻辑。
+# 使用 steady-prefill 测量纯 Prefill 性能，保持 SGLang 原生调度逻辑。
 #
 #   source run_sweep.sh env                                                             # 激活 CANN 9.3 环境，随后可直接 python3 -m sglang.benchmark.offline_throughput ...
 #   bash run_sweep.sh prepare                                                           # 可选：首次构建 .work-cann930 (adapter + DeepGEMM-Ascend)
 #   bash run_sweep.sh single  [benchmark.py 参数...]                                    # 单点压测 (底层调用 sglang.benchmark.offline_throughput)
 #   bash run_sweep.sh prefill <tag> <context_length> --sweep_values N... [参数...]      # Prefill Pareto 扫描 (steady-prefill)
-#   bash run_sweep.sh decode  <tag> <context_length> <nextn> <accept> --sweep_values N... [参数...]  # Decode Pareto 扫描 (steady-decode)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="${WORK_DIR:-$SCRIPT_DIR/.work-cann930}"
@@ -176,9 +175,9 @@ case "$MODE" in
     env) setup_cann93_env; exit 0 ;;
     prepare) prepare_cann93; exit $? ;;
     single) shift; setup_cann93_env; exec python3 -u "${SCRIPT_DIR}/benchmark.py" "$@" ;;
-    prefill|decode) ;;
+    prefill) ;;
     *)
-        echo "Usage: bash run_sweep.sh {prepare | single [args...] | prefill <tag> <ctx> --sweep_values N... | decode <tag> <ctx> <nextn> <accept> --sweep_values N...}" >&2
+        echo "Usage: bash run_sweep.sh {prepare | single [args...] | prefill <tag> <ctx> --sweep_values N...}" >&2
         exit 1
         ;;
 esac
@@ -198,23 +197,10 @@ BASE_PORT="${MASTER_PORT:-29500}"
 HTTP_BASE_PORT="${SGLANG_BENCH_PORT:-31000}"
 HCCL_BASE_PORT="${HCCL_IF_BASE_PORT:-60000}"
 
-case "${MODE}" in
-    decode)
-        CONTEXT="${1:?decode requires <context_length>}"
-        NEXTN="${2:?decode requires <nextn>}"
-        ACCEPT="${3:?decode requires <draft_acceptance>}"
-        shift 3
-        export DEEPINFER_USE_NEXTN_DECODE="${NEXTN}"
-        SWEEP_FLAG="--decode_num_requests"
-        EXTRA_ARGS=(--mode decode --context_length "${CONTEXT}" --non_cached_tokens 4096 --draft_acceptance "${ACCEPT}")
-        ;;
-    prefill)
-        CONTEXT="${1:?prefill requires <context_length>}"
-        shift 1
-        SWEEP_FLAG="--chunksize"
-        EXTRA_ARGS=(--mode prefill --context_length "${CONTEXT}" --yoco_clip 140)
-        ;;
-esac
+CONTEXT="${1:?prefill requires <context_length>}"
+shift 1
+SWEEP_FLAG="--chunksize"
+EXTRA_ARGS=(--mode prefill --context_length "${CONTEXT}" --yoco_clip 140)
 
 [[ "${1:-}" == "--sweep_values" ]] || { echo "Missing --sweep_values N..." >&2; exit 2; }
 shift
@@ -247,48 +233,26 @@ if [[ "${RANK:-0}" -eq 0 && -s "${RESULTS}" ]]; then
 import json, pathlib, sys
 mode, jsonl_path, summary_path = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
 rows = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-if mode == "prefill":
-    latest = {
-        int(r.get("chunksize", r.get("chunked_prefill_size_per_dp", r.get("prefill_batch_size", 0)))): r
-        for r in rows
-        if "prefill_tokens_per_s_per_device" in r or "prefill_tokens_per_s_per_gpu" in r
-    }
-    hdr = f"{'chunksize':>10} | {'moe_mode':>12} | {'Per-NPU Input(tok/s)':>20} | {'Total Input(tok/s)':>18} | {'TTFT Avg(ms)':>12} | {'TTFT P50(ms)':>12} | {'Step Avg(ms)':>12}"
-    sep = "-" * len(hdr)
-    out_lines = ["\n=== SGLang Native Steady-Prefill Sweep Summary ===", hdr, sep]
-    for ck in sorted(latest):
-        r = latest[ck]
-        per_npu = r.get("prefill_tokens_per_s_per_device", r.get("prefill_tokens_per_s_per_gpu", 0.0))
-        tot = r.get("prefill_input_tps_total", per_npu * r.get("ep_size", 8))
-        step_avg = r.get("prefill_avg_step_ms", r.get("prefill_step_avg_ms", 0.0))
-        out_lines.append(
-            f"{ck:10d} | {str(r.get('moe_prefill_mode', 'auto')):>12} | {per_npu:20.1f} | {tot:18.1f} | "
-            f"{r.get('prefill_ttft_avg_ms', 0.0):12.2f} | {r.get('prefill_ttft_p50_ms', 0.0):12.2f} | {step_avg:12.2f}"
-        )
-    text = "\n".join(out_lines)
-    print(text, flush=True)
-    summary_path.write_text(text + "\n", encoding="utf-8")
-elif mode == "decode":
-    latest = {
-        int(r.get("decode_num_requests", r.get("batch_per_dp", 0))): r
-        for r in rows
-        if "decode_tokens_per_s_per_device" in r or "decode_tokens_per_s_per_gpu" in r
-    }
-    hdr = f"{'batch/DP':>10} | {'moe_mode':>12} | {'Per-NPU Out(tok/s)':>20} | {'Total Out(tok/s)':>18} | {'Per-User(tok/s)':>15} | {'Avg SPS':>10}"
-    sep = "-" * len(hdr)
-    out_lines = ["\n=== SGLang Native Steady-Decode Sweep Summary ===", hdr, sep]
-    for bs in sorted(latest):
-        r = latest[bs]
-        per_npu = r.get("decode_tokens_per_s_per_device", r.get("decode_tokens_per_s_per_gpu", 0.0))
-        tot = per_npu * r.get("ep_size", 8)
-        per_user = r.get("plot_tokens_per_s_per_user", r.get("decode_avg_sps", 0.0))
-        out_lines.append(
-            f"{bs:10d} | {str(r.get('moe_prefill_mode', 'auto')):>12} | {per_npu:20.1f} | {tot:18.1f} | "
-            f"{per_user:15.2f} | {r.get('decode_avg_sps', 0.0):10.3f}"
-        )
-    text = "\n".join(out_lines)
-    print(text, flush=True)
-    summary_path.write_text(text + "\n", encoding="utf-8")
+latest = {
+    int(r.get("chunksize", r.get("chunked_prefill_size_per_dp", r.get("prefill_batch_size", 0)))): r
+    for r in rows
+    if "prefill_tokens_per_s_per_device" in r or "prefill_tokens_per_s_per_gpu" in r
+}
+hdr = f"{'chunksize':>10} | {'moe_mode':>12} | {'Per-NPU Input(tok/s)':>20} | {'Total Input(tok/s)':>18} | {'TTFT Avg(ms)':>12} | {'TTFT P50(ms)':>12} | {'Step Avg(ms)':>12}"
+sep = "-" * len(hdr)
+out_lines = ["\n=== SGLang Native Steady-Prefill Sweep Summary ===", hdr, sep]
+for ck in sorted(latest):
+    r = latest[ck]
+    per_npu = r.get("prefill_tokens_per_s_per_device", r.get("prefill_tokens_per_s_per_gpu", 0.0))
+    tot = r.get("prefill_input_tps_total", per_npu * r.get("ep_size", 8))
+    step_avg = r.get("prefill_avg_step_ms", r.get("prefill_step_avg_ms", 0.0))
+    out_lines.append(
+        f"{ck:10d} | {str(r.get('moe_prefill_mode', 'auto')):>12} | {per_npu:20.1f} | {tot:18.1f} | "
+        f"{r.get('prefill_ttft_avg_ms', 0.0):12.2f} | {r.get('prefill_ttft_p50_ms', 0.0):12.2f} | {step_avg:12.2f}"
+    )
+text = "\n".join(out_lines)
+print(text, flush=True)
+summary_path.write_text(text + "\n", encoding="utf-8")
 PY
 fi
 
@@ -297,7 +261,6 @@ fi
 
 if python3 -c "import matplotlib" >/dev/null 2>&1; then
     PLOT_ARGS=(--mode "${MODE}" --result_jsonl "${RESULTS}" --out "${OUT}/${MODE}_pareto.png" --device_type NPU)
-    [[ "${MODE}" == "decode" ]] && PLOT_ARGS+=(--draft_acceptance "${ACCEPT}")
     [[ -n "${BASELINE_JSONL:-}" ]] && PLOT_ARGS+=(--baseline_jsonl "${BASELINE_JSONL}")
     python3 "${SCRIPT_DIR}/plot_pareto.py" "${PLOT_ARGS[@]}"
 fi

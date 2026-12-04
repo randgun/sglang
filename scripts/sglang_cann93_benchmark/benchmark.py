@@ -1,7 +1,7 @@
 """SGLang V4.1 benchmark & profile driver via `sglang.benchmark.offline_throughput`.
 
-严格对齐 `randgun/sglang#47` (`steady-prefill`) 与 `randgun/sglang#42` (`steady-decode`)：
-全程使用 SGLang 原生 `Engine` 与 `Scheduler.run_event_loop()`（含原生 Overlap Schedule），绝不接管或替换调度器事件循环。
+通过 `steady-prefill` 测量纯 Prefill 性能，使用 SGLang 原生 `Engine` 与
+`Scheduler.run_event_loop()`（含原生 Overlap Schedule）。
 """
 
 from __future__ import annotations
@@ -86,9 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument(
         "--mode",
-        default="auto",
-        choices=["auto", "prefill", "decode", "offline"],
-        help="Subcommand of sglang.benchmark.offline_throughput: 'prefill' -> steady-prefill (PR #47), 'decode' -> steady-decode (PR #42), 'offline' -> generic offline_throughput (default: auto)",
+        default="prefill",
+        choices=["prefill"],
+        help="Run the steady-prefill benchmark (default: prefill)",
     )
     parser.add_argument("--model_name", "--model-path", dest="model_name", default=DEFAULT_MODEL_NAME)
     parser.add_argument(
@@ -125,16 +125,16 @@ def build_parser() -> argparse.ArgumentParser:
         dest="num_requests",
         default=None,
         type=int,
-        help="Explicit requests per DP rank (prefill: maps to --prefill-num-requests; decode: fallback for --decode_num_requests; offline: --gsp-prompts-per-group)",
+        help="Explicit prefill requests per DP rank (maps to --prefill-num-requests)",
     )
     parser.add_argument(
+        "--min-num-requests",
         "--decode_num_requests",
         "--decode-num-requests",
-        "--decode-batch-size-per-dp",
-        dest="decode_num_requests",
-        default=None,
+        dest="min_num_requests",
+        default=64,
         type=int,
-        help="In decode mode: decode batch size per DP rank; in prefill mode: floor on requests per DP rank when --num_requests is unset (0 uses default floor=64)",
+        help="Minimum prefill requests per DP rank when --num_requests is unset (0 uses default floor=64)",
     )
     parser.add_argument(
         "--warmup_steps",
@@ -142,7 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="warmup_steps",
         default=None,
         type=int,
-        help="Warmup steps per DP rank to skip before steady measurement (default: 5 in prefill, 110 in decode)",
+        help="Warmup steps per DP rank to skip before steady measurement (default: 5)",
     )
     parser.add_argument(
         "--measure_steps",
@@ -150,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="measure_steps",
         default=None,
         type=int,
-        help="Steady steps per DP rank to measure after warmup (default: all remaining full chunks in prefill, 60 in decode)",
+        help="Steady steps per DP rank to measure after warmup (default: all remaining full prefill chunks)",
     )
     parser.add_argument(
         "--stage_requests",
@@ -186,7 +186,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_total_tokens", "--max-total-tokens", dest="max_total_tokens", default=None, type=int)
 
     parser.add_argument("--yoco_clip", nargs="?", const=140, default=140, type=int)
-    parser.add_argument("--draft_acceptance", "--assumed-acceptance", dest="draft_acceptance", default=0.75, type=float)
 
     parser.add_argument(
         "--moe_provider",
@@ -202,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="enable_deepmegamoe",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable Ascend DeepMegaMoE (fused_op + deepgemm for both prefill & decode; default: False)",
+        help="Enable Ascend DeepMegaMoE for prefill (fused_op + deepgemm; default: False)",
     )
     parser.add_argument(
         "--num_redundant_experts",
@@ -228,7 +227,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--engram_config", "--engram-config", dest="engram_config", default=None)
     parser.add_argument("--force_load_balance", action="store_true", help="Set SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1")
-    parser.add_argument("--enable_decode_graph", action="store_true")
     parser.add_argument("--affinity", default="local12" if os.environ.get("P8_CPU_LAYOUT") else "default", choices=["default", "local12"])
 
     parser.add_argument("--profile", action="store_true", help="Enable NPU profiling (equivalent to PROFILE=1)")
@@ -410,33 +408,6 @@ def _print_summary(
             f"     - Min / Avg / P50 / Max    : {min_step_ms:7.2f} / {avg_step_ms:.2f} / {p50_step_ms:.2f} / {max_step_ms:.2f} ms",
         ]
 
-    if "decode_tokens_per_s_per_device" in raw_result:
-        per_npu_dec = float(raw_result["decode_tokens_per_s_per_device"])
-        plot_per_npu = float(raw_result.get("plot_tokens_per_s_per_device", per_npu_dec))
-        per_user = float(raw_result.get("plot_tokens_per_s_per_user", 0.0))
-        sps = float(raw_result["decode_avg_sps"])
-        enriched.update(
-            decode_tokens_per_s_per_gpu=per_npu_dec,
-            decode_output_tps_per_npu=per_npu_dec,
-            decode_output_tps_total=per_npu_dec * ep_size,
-        )
-        lines += [
-            "-" * 78,
-            f" [SGLang Native Steady-Decode 结果] (bs/DP={raw_result.get('batch_per_dp')}, window={raw_result.get('decode_window_steps')} steps)",
-            f"   ★ 输出吞吐 (满接受 / 折算接受率) : {per_npu_dec:8.1f} / {plot_per_npu:.1f} tokens/s/NPU",
-            f"   ★ {ep_size}卡总输出吞吐 (满接受)        : {per_npu_dec * ep_size:10.1f} tokens/s",
-            f"   ★ 单用户交互速率 / Avg SPS      : {per_user:8.2f} tokens/s/user ({sps:.3f} steps/s)",
-        ]
-
-    if "input_throughput" in raw_result:
-        lines += [
-            "-" * 78,
-            f" [Offline Throughput 结果] (duration={raw_result.get('total_latency', 0.0):.2f}s)",
-            f"   - Input Throughput (Total)   : {raw_result['input_throughput']:10.2f} tokens/s",
-            f"   - Output Throughput (Total)  : {raw_result['output_throughput']:10.2f} tokens/s",
-            f"   - Total Throughput           : {raw_result['total_throughput']:10.2f} tokens/s",
-        ]
-
     if profiling_enabled:
         json_files = raw_result.get("trace_files") or [str(p) for p in sorted(run_dir.rglob("trace_view.json"))]
         lines += [
@@ -512,17 +483,8 @@ def main() -> None:
     if args.measure_steps is not None:
         assert args.measure_steps > 0, "--measure_steps 必须 > 0"
 
-    if args.mode == "auto":
-        mode = "decode" if (args.decode_num_requests is not None and args.decode_num_requests > 0) else "prefill"
-    else:
-        mode = args.mode
-
-    if args.decode_num_requests is not None:
-        decode_num_requests = args.decode_num_requests
-    elif mode == "decode" and args.num_requests is not None:
-        decode_num_requests = args.num_requests
-    else:
-        decode_num_requests = 64 if mode == "decode" else 0
+    mode = args.mode
+    assert args.min_num_requests >= 0, "--min-num-requests 必须 >= 0"
 
     assert 2 <= args.non_cached_tokens <= args.context_length
     if args.cached_tokens is not None:
@@ -539,14 +501,13 @@ def main() -> None:
     assert chunksize >= PAGE_SIZE
     assert args.yoco_clip >= 0
 
-    nextn = int(os.environ.get("DEEPINFER_USE_NEXTN_DECODE", "0"))
     disable_overlap = not _env_bool("SGLANG_ZERO_OVERHEAD_SCHEDULING", _env_bool("DEEPINFER_ZERO_OVERHEAD_SCHEDULING", True))
     effective_moe_provider = "deepmegamoe" if args.enable_deepmegamoe else args.moe_provider
 
     profile_steps = (
         args.profile_steps
         if args.profile_steps is not None
-        else ((2 if mode == "prefill" else 3) if profiling_enabled else 0)
+        else (2 if profiling_enabled else 0)
     )
 
     setup_common_env(
@@ -584,7 +545,6 @@ def main() -> None:
 
         offline_argv, meta = build_offline_throughput_argv(
             args.model_name,
-            mode=mode,
             run_dir=run_dir,
             ep_size=ep_size,
             cp_size=cp_size,
@@ -592,7 +552,7 @@ def main() -> None:
             chunksize=chunksize,
             context_length=args.context_length,
             non_cached_tokens=args.non_cached_tokens,
-            decode_num_requests=decode_num_requests,
+            min_num_requests=args.min_num_requests,
             num_requests=args.num_requests,
             warmup_steps=args.warmup_steps,
             measure_steps=args.measure_steps,
@@ -608,10 +568,7 @@ def main() -> None:
             engram_offload=args.engram_offload,
             engram_config=args.engram_config,
             eplb_rebalance_iters=args.eplb_rebalance_iters,
-            nextn=nextn,
-            draft_acceptance=args.draft_acceptance,
             disable_overlap_schedule=disable_overlap,
-            enable_decode_graph=args.enable_decode_graph,
             profile_steps=profile_steps,
             profile_dp_rank=first_prof_rank,
             profile_ranks_str=args.profile_ranks,
@@ -653,12 +610,8 @@ def main() -> None:
 
         run_offline_throughput(offline_argv)
 
-        if mode in ("prefill", "decode"):
-            res_path = run_dir / "result.json"
-            raw_result = json.loads(res_path.read_text(encoding="utf-8"))
-        else:
-            lines_raw = (run_dir / "offline_result.jsonl").read_text(encoding="utf-8").splitlines()
-            raw_result = json.loads(lines_raw[-1])
+        res_path = run_dir / "result.json"
+        raw_result = json.loads(res_path.read_text(encoding="utf-8"))
 
         enriched = _print_summary(
             raw_result,

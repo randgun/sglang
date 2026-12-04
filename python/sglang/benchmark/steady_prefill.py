@@ -1,7 +1,6 @@
 """Offline DeepSeek-V4.1 prefill benchmark. Run with SGLang's Engine environment.
 
-This mirrors ``steady_decode.py`` (PR #42) for the prefill stage, and the
-prefill form of ``randgun/sglang#47``:
+This implements the prefill workload in ``randgun/sglang#47``:
 
   * every attention-DP rank seeds one cached prefix of
     ``input_len - suffix_len`` tokens;
@@ -102,7 +101,7 @@ def _percentile(values: list[float], q: float) -> float:
 
 
 def add_profile_cli_args(parser: argparse.ArgumentParser) -> None:
-    """Add unified NPU profiling CLI options shared by steady-prefill & steady-decode."""
+    """Add NPU profiling CLI options for the prefill benchmark."""
     parser.add_argument(
         "--profile",
         action="store_true",
@@ -895,14 +894,16 @@ def main(argv=None):
         type=int,
         default=None,
         help="Explicit number of benchmark requests per DP rank (overrides automatic "
-        "max(ceil(total_chunks * chunk / suffix_len), decode_num_requests) sizing).",
+        "max(ceil(total_chunks * chunk / suffix_len), min_num_requests) sizing).",
     )
     parser.add_argument(
+        "--min-num-requests",
         "--decode-num-requests",
+        dest="min_num_requests",
         type=int,
         default=64,
         help="Minimum requests per DP rank when --prefill-num-requests is not set "
-        "(floor for max(auto_requests, decode_num_requests), 0 defaults to 64); "
+        "(floor for max(auto_requests, min_num_requests), 0 defaults to 64); "
         "every request uses max_new_tokens=1 so no decode steps occur.",
     )
     parser.add_argument(
@@ -952,15 +953,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0 < args.suffix_len <= args.input_len:
         parser.error("Invalid workload: require 0 < --suffix-len <= --input-len")
-    if args.decode_num_requests < 0:
-        parser.error("--decode-num-requests must be non-negative")
+    if args.min_num_requests < 0:
+        parser.error("--min-num-requests must be non-negative")
     if args.prefill_num_requests is not None and args.prefill_num_requests <= 0:
         parser.error("--prefill-num-requests / --num-requests must be positive")
     if args.warmup_steps < 0:
         parser.error("--warmup-steps must be non-negative")
     if args.measure_steps is not None and args.measure_steps <= 0:
         parser.error("--measure-steps must be positive when specified")
-    decode_floor = args.decode_num_requests if args.decode_num_requests > 0 else 64
+    request_floor = args.min_num_requests if args.min_num_requests > 0 else 64
 
     sync_profile_cli_to_env(args)
     prof_requested = args.profile or _env_bool("PROFILE", False)
@@ -1039,7 +1040,7 @@ def main(argv=None):
     if args.prefill_num_requests is not None:
         requests_per_rank = args.prefill_num_requests
     else:
-        requests_per_rank = max(auto_prefill_requests, decode_floor)
+        requests_per_rank = max(auto_prefill_requests, request_floor)
 
     min_reqs_two_chunks = max(1, (2 * chunk + args.suffix_len - 1) // args.suffix_len)
     actual_full_chunks = (requests_per_rank * args.suffix_len) // chunk
@@ -1181,7 +1182,7 @@ def main(argv=None):
         total_requests=dp * requests_per_rank,
         prefill_num_requests=requests_per_rank,
         auto_prefill_num_requests=auto_prefill_requests,
-        decode_num_requests=args.decode_num_requests,
+        min_num_requests=args.min_num_requests,
         stage_requests=args.stage_requests,
         chunked_prefill_size=cfg.chunked_prefill_size,
         chunked_prefill_size_per_dp=chunk,
