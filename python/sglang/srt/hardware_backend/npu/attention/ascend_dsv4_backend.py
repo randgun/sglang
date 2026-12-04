@@ -1872,9 +1872,13 @@ class LowRatioCompressAscendBackendMixin:
         pre_sum = fmdbg_sum(topk) if dump_phys else None
         convert_kv_index(idx, int(self.page_size) // ratio, lengths, tables)
         if dump_phys:
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_stack_sum,
+            )
+
             logger.info(
                 "FMDBG phys L=%d r=%d t=%d bs=%d width=%d blk=%d pre=%.6e post=%.6e "
-                "neg1=%d len(s,max)=%d,%d",
+                "neg1=%d len(s,max)=%d,%d stk=%.6e",
                 layer_id,
                 ratio,
                 t,
@@ -1886,6 +1890,7 @@ class LowRatioCompressAscendBackendMixin:
                 int((topk == -1).sum().item()),
                 int(lengths.sum().item()),
                 int(lengths.max().item()),
+                fmdbg_stack_sum(),
             )
 
     def _dsv41_index_k_store(self, layer, latent) -> None:
@@ -2902,6 +2907,7 @@ class LowRatioCompressAscendBackendMixin:
             kv_index = win_index.reshape(t, -1).contiguous()
         from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
             fmdbg_active,
+            fmdbg_stack_sum,
             fmdbg_sum,
         )
 
@@ -2951,6 +2957,10 @@ class LowRatioCompressAscendBackendMixin:
         sinks = self._dsv41_attention_sinks(
             attn_sink, q.device, int(self._dsv4_q_head_num)
         )
+        # FMDBG(dsv41, temporary): stack content just before the vendored call;
+        # pf prints stk2 (same handle, after the call) so a differ localizes a
+        # stack rewrite to inside the sparse-prefill window.
+        _stk1 = fmdbg_stack_sum() if dump is not None else 0.0
         out = dsv41_flashmla_sparse_prefill(
             attention_q,
             kv,
@@ -2982,13 +2992,15 @@ class LowRatioCompressAscendBackendMixin:
             logger.info(
                 "FMDBG pf L=%d r=%d t=%d bs=%d win=%d cmp=%d neg1=%d wisum=%.6e "
                 "wlen=%s clen=%s qsum=%.6e wkv=%.6e ckv=%.6e outsum=%.6e dead=%d "
-                "tksum=%s dedsum=%.6e kvi=%d snk=%.6e o2=%.6e",
+                "tksum=%s dedsum=%.6e kvi=%d snk=%.6e o2=%.6e stk1=%.6e stk2=%.6e",
                 *dump,
                 fmdbg_sum(out),
                 int(dead.sum().item()),
                 int(kv_index.to(torch.int64).sum().item()),
                 fmdbg_sum(sinks),
                 fmdbg_sum(out2) if out2 is not None else -1.0,
+                _stk1,
+                fmdbg_stack_sum(),
             )
         return out.masked_fill(dead[:, None, None], 0)
 

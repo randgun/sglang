@@ -154,11 +154,16 @@ def dsv41_flashmla_decode(
         torch.npu.synchronize()
     out = output[:, 0]
     if dump is not None:
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_stack_sum,
+        )
+
         logger.info(
             "FMDBG sdec t=%d width=%d win_neg1=%d wlen(s,min,max)=%.0f,%d,%d "
-            "kcachesum=%.6e ex_neg1=%d ex_len=%.0f outsum=%.6e",
+            "kcachesum=%.6e ex_neg1=%d ex_len=%.0f outsum=%.6e stk=%.6e",
             *dump,
             fmdbg_sum(out),
+            fmdbg_stack_sum(),
         )
     # A row with no live KV on either side has an undefined softmax; zero it
     # so padded / idle rows never leak NaNs into the projection. The mask
@@ -229,12 +234,17 @@ def dsv41_flashmla_sparse_prefill(
         # frees / recycles tensor storage it may still address.
         torch.npu.synchronize()
     if dump is not None:
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_stack_sum,
+        )
+
         logger.info(
             "FMDBG spre t=%d width=%d neg1=%d rows_with=%d/%d kvsum=%.6e "
-            "outsum=%.6e outabsmax=%.6e",
+            "outsum=%.6e outabsmax=%.6e stk=%.6e",
             *dump,
             fmdbg_sum(output),
             float(output.to(torch.float32).abs().max().item()),
+            fmdbg_stack_sum(),
         )
     return output[:, :num_heads]
 

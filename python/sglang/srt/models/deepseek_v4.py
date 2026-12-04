@@ -3036,11 +3036,16 @@ class MQALayer(MqaAttentionBase):
             and forward_batch.forward_mode.is_extend()
             and fmdbg_active("lay", budget=2500)
         ):
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_stack_sum,
+            )
+
             fmdbg_logger.info(
-                "FMDBG lay L=%d t=%d xsum=%.6e",
+                "FMDBG lay L=%d t=%d xsum=%.6e stk=%.6e",
                 self.layer_id,
                 int(x.shape[0]),
                 fmdbg_sum(x),
+                fmdbg_stack_sum(),
             )
 
         attn_backend = get_attn_backend()
@@ -3360,6 +3365,7 @@ class MQALayer(MqaAttentionBase):
         # outsum would mean a corruptor between the dump and here.
         from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
             fmdbg_active,
+            fmdbg_stack_sum,
             fmdbg_sum,
             logger as fmdbg_logger,
         )
@@ -3370,10 +3376,11 @@ class MQALayer(MqaAttentionBase):
             and fmdbg_active("bko", budget=2500)
         ):
             fmdbg_logger.info(
-                "FMDBG bko L=%d t=%d osum=%.6e",
+                "FMDBG bko L=%d t=%d osum=%.6e stk=%.6e",
                 self.layer_id,
                 int(o.shape[0]),
                 fmdbg_sum(o),
+                fmdbg_stack_sum(),
             )
         if self._can_use_v41f_wv_o_proj(
             o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
@@ -3396,10 +3403,11 @@ class MQALayer(MqaAttentionBase):
             and fmdbg_active("woa", budget=2500)
         ):
             fmdbg_logger.info(
-                "FMDBG woa L=%d t=%d asum=%.6e",
+                "FMDBG woa L=%d t=%d asum=%.6e stk=%.6e",
                 self.layer_id,
                 int(o.shape[0]),
                 fmdbg_sum(o),
+                fmdbg_stack_sum(),
             )
         y = self._project_wo_b(o, defer_all_reduce)
         _aret = y.partial if isinstance(y, mhc.AttnOutput) else y
@@ -3410,10 +3418,11 @@ class MQALayer(MqaAttentionBase):
             and fmdbg_active("wob", budget=2500)
         ):
             fmdbg_logger.info(
-                "FMDBG wob L=%d t=%d bsum=%.6e",
+                "FMDBG wob L=%d t=%d bsum=%.6e stk=%.6e",
                 self.layer_id,
                 int(_aret.shape[0]),
                 fmdbg_sum(_aret),
+                fmdbg_stack_sum(),
             )
         return y
 

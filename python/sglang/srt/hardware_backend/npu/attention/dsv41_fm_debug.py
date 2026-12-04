@@ -127,3 +127,25 @@ def fmdbg_canary_safe(tag: str) -> None:
     except Exception as e:
         _FMDBG_CANARY_BROKEN.add(tag)
         logger.info("FMDBG canary %s disabled after: %r", tag, e)
+
+
+_FMDBG_STACK: list = []
+
+
+def fmdbg_set_stack(t) -> None:
+    """FMDBG(dsv41, temporary): publish the current residual-stack tensor so the
+    per-kernel attention probes can re-checksum the SAME object between stages.
+    The content changing mid-attention names the writer kernel."""
+    if _FMDBG_STACK:
+        _FMDBG_STACK[0] = t
+    else:
+        _FMDBG_STACK.append(t)
+
+
+def fmdbg_stack_sum() -> float:
+    if not _FMDBG_STACK:
+        return float("nan")
+    try:
+        return fmdbg_sum(_FMDBG_STACK[0])
+    except Exception:
+        return float("nan")

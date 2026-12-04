@@ -191,6 +191,11 @@ class NonCudaDecoderMixin:
                 )
 
                 if fmdbg_active("rstack", budget=3000):
+                    from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                        fmdbg_set_stack,
+                    )
+
+                    fmdbg_set_stack(residual)
                     _fmdbg_logger.info(
                         "FMDBG rstack P=T2 L=%d t=%d ssum=%.6e",
                         self.layer_id,

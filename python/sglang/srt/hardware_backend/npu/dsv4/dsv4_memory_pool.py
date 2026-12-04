@@ -1166,13 +1166,18 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         store_flashmla_kv(cache_2d, buf, slot_mapping)
         if dump is not None:
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_stack_sum,
+            )
+
             flat8 = buf.view(torch.uint8).view(-1, buf.shape[-1])
             fmdbg_logger.info(
-                "FMDBG w4 rows=%d neg=%d slotmax=%d cin=%.6e rback=%.6e",
+                "FMDBG w4 rows=%d neg=%d slotmax=%d cin=%.6e rback=%.6e stk=%.6e",
                 *dump,
                 fmdbg_sum(
                     flat8.index_select(0, slot_mapping.to(torch.int64).clamp_min(0))
                 ),
+                fmdbg_stack_sum(),
             )
 
     def _write_dsv41_e8m0_kv(
@@ -1243,13 +1248,18 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             torch.where(valid[:, None], compact, torch.zeros_like(compact)),
         )
         if dump is not None:
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_stack_sum,
+            )
+
             fmdbg_logger.info(
                 "FMDBG w8 rows=%d neg=%d slotmax=%d cin=%.6e expo=%.0f "
-                "wrote=%.6e rback=%.6e",
+                "wrote=%.6e rback=%.6e stk=%.6e",
                 *dump,
                 expo_sum,
                 fmdbg_sum(compact),
                 fmdbg_sum(flat.index_select(0, slots.clamp_min(0))),
+                fmdbg_stack_sum(),
             )
 
     def set_swa_key_buffer_radix_fused_norm_rope(
