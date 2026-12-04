@@ -2905,6 +2905,15 @@ class LowRatioCompressAscendBackendMixin:
                 if compress_ratio > 0
                 else None
             )
+            # Raw selection + dedup content at attention time: phys already
+            # checksummed the topk at physicalize time, so tksum differing while
+            # phys was identical means the topk tensor changed in between;
+            # dedsum differing with tksum identical points at dedup/win layout.
+            tk_sum = -1
+            ded_sum = -1.0
+            if compress_ratio > 0:
+                tk_sum = int(topk[:t].to(torch.int64).sum().item())
+                ded_sum = fmdbg_sum(cmp_remapped[:t])
             dump = (
                 int(layer.layer_id),
                 int(compress_ratio),
@@ -2923,6 +2932,8 @@ class LowRatioCompressAscendBackendMixin:
                 fmdbg_sum(attention_q),
                 fmdbg_sum(kv[:win_size]),
                 fmdbg_sum(kv[win_size:]) if cmp_size else 0.0,
+                tk_sum,
+                ded_sum,
             )
         out = dsv41_flashmla_sparse_prefill(
             attention_q,
@@ -2944,7 +2955,8 @@ class LowRatioCompressAscendBackendMixin:
         if dump is not None:
             logger.info(
                 "FMDBG pf L=%d r=%d t=%d bs=%d win=%d cmp=%d neg1=%d wisum=%.6e "
-                "wlen=%s clen=%s qsum=%.6e wkv=%.6e ckv=%.6e outsum=%.6e dead=%d",
+                "wlen=%s clen=%s qsum=%.6e wkv=%.6e ckv=%.6e outsum=%.6e dead=%d "
+                "tksum=%s dedsum=%.6e",
                 *dump,
                 fmdbg_sum(out),
                 int(dead.sum().item()),

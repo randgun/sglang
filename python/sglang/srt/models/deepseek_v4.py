@@ -3021,6 +3021,28 @@ class MQALayer(MqaAttentionBase):
         if not get_attn_tp_context().input_scattered and x.shape[0] == 0:
             return x
 
+        # FMDBG(dsv41, temporary): residual-chain probe -- the attention input x
+        # is exactly what the Q/KV chain consumes, so a divergence here with an
+        # identical previous-layer pf outsum localizes the flip to the FFN/MHC
+        # segment between the two attention blocks.
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_active,
+            fmdbg_sum,
+            logger as fmdbg_logger,
+        )
+
+        if (
+            x.shape[0] > 0
+            and forward_batch.forward_mode.is_extend()
+            and fmdbg_active("lay", budget=2500)
+        ):
+            fmdbg_logger.info(
+                "FMDBG lay L=%d t=%d xsum=%.6e",
+                self.layer_id,
+                int(x.shape[0]),
+                fmdbg_sum(x),
+            )
+
         attn_backend = get_attn_backend()
         if TYPE_CHECKING:
             assert isinstance(

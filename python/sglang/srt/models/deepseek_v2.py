@@ -1675,6 +1675,38 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states.device,
             )
 
+        # FMDBG(dsv41, temporary): routing probe -- topk ids/weights checksums.
+        # Identical MoE input with different idsum => the router/mega-gate/topk
+        # kernel is non-deterministic; identical idsum with different MoE output
+        # => the dispatch/expert/combine side flips instead.
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_active,
+            logger as fmdbg_logger,
+        )
+
+        if (
+            _is_npu
+            and forward_batch.forward_mode.is_extend()
+            and fmdbg_active("rt", budget=2500)
+        ):
+            ids = getattr(topk_output, "topk_ids", None)
+            wts = getattr(topk_output, "topk_weights", None)
+            fmdbg_logger.info(
+                "FMDBG rt L=%s t=%d idsum=%s wsum=%.6e",
+                getattr(self, "layer_id", -1),
+                int(hidden_states.shape[0]),
+                (
+                    int(ids.to(torch.int64).sum().item())
+                    if ids is not None and ids.numel() > 0
+                    else -1
+                ),
+                (
+                    float(wts.to(torch.float32).sum().item())
+                    if wts is not None and wts.numel() > 0
+                    else -1.0
+                ),
+            )
+
         if sbo_overlap_dispatch_flag:
             shared_output = None
 

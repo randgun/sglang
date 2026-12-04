@@ -345,6 +345,23 @@ class NonCudaDecoderMixin:
         input_ids_global: Optional[torch.Tensor],
         return_moe_output: bool = False,
     ) -> Union[torch.Tensor, deepseek_v2.MoEOutput]:
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_active,
+            fmdbg_sum,
+            logger as fmdbg_logger,
+        )
+
+        # FMDBG(dsv41, temporary): bracket the whole MoE (router + dispatch +
+        # experts + combine). insum identical + outsum different => MoE-internal
+        # non-determinism; insum different => the flip is upstream (MHC combine
+        # or the attention post-mix).
+        fmdbg_in = None
+        if (
+            hidden_states.shape[0] > 0
+            and forward_batch.forward_mode.is_extend()
+            and fmdbg_active("moe", budget=2500)
+        ):
+            fmdbg_in = (int(hidden_states.shape[0]), fmdbg_sum(hidden_states))
         prepared = MoeRowTransport(
             self.mlp,
             hidden_states,
@@ -369,6 +386,14 @@ class NonCudaDecoderMixin:
                 return_moe_output=return_moe_output,
             )
         prepared.input = None
+        if fmdbg_in is not None and isinstance(hidden_states, torch.Tensor):
+            fmdbg_logger.info(
+                "FMDBG moe L=%d t=%d insum=%.6e outsum=%.6e",
+                self.layer_id,
+                fmdbg_in[0],
+                fmdbg_in[1],
+                fmdbg_sum(hidden_states),
+            )
         return prepared.return_output(hidden_states)
 
     def op_mhc_prepare_attn(
