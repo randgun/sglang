@@ -3000,7 +3000,7 @@ class LowRatioCompressAscendBackendMixin:
             _pfbar = fmdbg_acl_barrier()
             logger.info(
                 "FMDBG pfbar L=%d t=%d pre=%.6e post=%.6e",
-                layer_id,
+                int(layer.layer_id),
                 t,
                 _pfbar[0],
                 _pfbar[1],

@@ -215,6 +215,7 @@ def dsv41_flashmla_sparse_prefill(
             int(kv_index.shape[1]),
             int((kv_index == -1).sum().item()),
             int((kv_index == -1).any(-1).sum().item()),
+            int(kv_index.shape[0]),  # FMDBG(dsv41, temporary): total rows for %d/%d
             fmdbg_sum(kv),
         )
     output, _, _ = module.flash_mla_sparse_fwd(
