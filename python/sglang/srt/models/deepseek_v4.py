@@ -5772,6 +5772,12 @@ class DeepseekV4ForCausalLM(
         for layer_id in range(self.model.start_layer, self.model.end_layer):
             layer = self.model.layers[layer_id]
             self_attn = layer.self_attn
+            if _is_npu and self_attn.compress_ratio == 2:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv41_tilelang_c2 import (
+                    prepare_c2_projection,
+                )
+
+                prepare_c2_projection(self_attn.compressor)
             if (
                 self_attn.compress_ratio in (4, 128)
                 and not self_attn.compressor.ape_converted
