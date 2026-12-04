@@ -710,16 +710,28 @@ def post(
                 fmdbg_canary_safe("mpst")
                 out1 = _mhc_post_op(residual, comb, x, post_mix)
                 out2 = _mhc_post_op(residual, comb, x, post_mix)
+                # FMDBG(dsv41, temporary): re-read every arg and out1 AFTER the
+                # sums. o3 != o1 => out1 was rewritten between two host syncs
+                # with nothing on the current stream in between (async stomp,
+                # red-handed). r2 != rsum => the input stack was rewritten.
+                _o1 = fmdbg_sum(out1)
+                _o2 = fmdbg_sum(out2)
+                _o3 = fmdbg_sum(out1)
+                _r2 = fmdbg_sum(residual)
+                _x2 = fmdbg_sum(x)
                 fmdbg_logger.info(
                     "FMDBG mpst t=%d rsum=%.6e csum=%.6e xsum=%.6e psum=%.6e "
-                    "o1=%.6e o2=%.6e",
+                    "o1=%.6e o2=%.6e o3=%.6e r2=%.6e x2=%.6e",
                     int(residual.shape[0]),
                     fmdbg_sum(residual),
                     fmdbg_sum(comb),
                     fmdbg_sum(x),
                     fmdbg_sum(post_mix),
-                    fmdbg_sum(out1),
-                    fmdbg_sum(out2),
+                    _o1,
+                    _o2,
+                    _o3,
+                    _r2,
+                    _x2,
                 )
                 return out1
             return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post_mix)

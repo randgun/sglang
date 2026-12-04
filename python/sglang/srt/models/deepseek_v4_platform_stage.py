@@ -180,6 +180,23 @@ class NonCudaDecoderMixin:
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.attn_hc is not None
             residual = state.residual
+            # FMDBG(dsv41, temporary): T2 -- stack identity/content at the attn
+            # sublayer entry. Compared against T1 (ffn post return) and T3
+            # (pre-post) to localize which segment rewrites the stack buffer.
+            if forward_batch.forward_mode.is_extend():
+                from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                    fmdbg_active,
+                    fmdbg_sum,
+                    logger as _fmdbg_logger,
+                )
+
+                if fmdbg_active("rstack", budget=3000):
+                    _fmdbg_logger.info(
+                        "FMDBG rstack P=T2 L=%d t=%d ssum=%.6e",
+                        self.layer_id,
+                        int(residual.shape[0]),
+                        fmdbg_sum(residual),
+                    )
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
@@ -199,6 +216,26 @@ class NonCudaDecoderMixin:
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x
+            _fmdbg_t3 = None
+            if forward_batch.forward_mode.is_extend():
+                from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                    fmdbg_active,
+                    fmdbg_sum,
+                    logger as _fmdbg_logger,
+                )
+
+                if fmdbg_active("rstack", budget=3000):
+                    # FMDBG(dsv41, temporary): T3 -- after the attention, right
+                    # before the post consumes the stack. A change vs T2
+                    # implicates the attention segment; a change here vs the
+                    # mpst rsum implicates the post prelude itself.
+                    _fmdbg_t3 = fmdbg_sum(residual)
+                    _fmdbg_logger.info(
+                        "FMDBG rstack P=T3 L=%d t=%d ssum=%.6e",
+                        self.layer_id,
+                        int(residual.shape[0]),
+                        _fmdbg_t3,
+                    )
             _st = mhc.run_attn_post(
                 self.attn_hc,
                 y,
@@ -247,7 +284,7 @@ class NonCudaDecoderMixin:
                 return_moe_output=fuse_all_reduce_mhc,
             )
             del x
-            return mhc.run_moe_post(
+            _st = mhc.run_moe_post(
                 self.ffn_hc,
                 y,
                 residual,
@@ -256,6 +293,26 @@ class NonCudaDecoderMixin:
                 world_size=self.mlp.tp_size,
                 precomputed=precomputed,
             )
+            if forward_batch.forward_mode.is_extend():
+                from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                    fmdbg_active,
+                    fmdbg_sum,
+                    logger as _fmdbg_logger,
+                )
+
+                if fmdbg_active("rstack", budget=3000):
+                    # FMDBG(dsv41, temporary): T1 -- the stack this post just
+                    # returned, re-read immediately at the caller. Diff vs the
+                    # mpst o1 (same tensor, one return-path apart) catches a
+                    # rewrite inside the return window; diff vs T2 localizes
+                    # the inter-layer gap.
+                    _fmdbg_logger.info(
+                        "FMDBG rstack P=T1 L=%d t=%d ssum=%.6e",
+                        self.layer_id,
+                        int(_st.residual.shape[0]),
+                        fmdbg_sum(_st.residual),
+                    )
+            return _st
 
         return run_ffn_hc(run_attn_hc(state))
 
