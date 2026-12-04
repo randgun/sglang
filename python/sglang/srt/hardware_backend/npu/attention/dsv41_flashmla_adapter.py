@@ -18,7 +18,11 @@ pay for them.
 
 from typing import Optional
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 # FlashMLA's supported per-CTA query-head counts.
 _FLASHMLA_HEAD_CHOICES = (64, 128)
@@ -225,16 +229,35 @@ def dedup_slots(
     eager prefill. Holes clamp onto slot 0 and would spuriously mark it, so a
     scalar fixup restores slot 0's mark to "some entry legitimately targets
     it"; the observable contract matches the previous boolean-index version.
+
+    Out-of-range physical slots are treated as holes (-1): an OOB scatter
+    into the pool-wide mark buffer would either corrupt a neighbouring
+    tensor (silent garbage downstream) or fault the vector core at the next
+    stream sync. Neither should ever happen -- the physicalized indices are
+    bounded by the pool -- so OOB entries are counted and logged loudly.
     """
-    valid = indices >= 0
-    flat = indices.clamp_min(0).flatten().to(torch.int64)
+    numel = scratch.numel()
+    valid = (indices >= 0) & (indices < numel)
+    oob = int((indices >= numel).sum().item())
+    if oob:
+        logger.warning(
+            "dedup_slots: %d of %d physical slots exceed the %d-row pool "
+            "(max=%d); treating them as holes -- the QLI physicalize pass "
+            "produced out-of-pool indices",
+            oob,
+            indices.numel(),
+            numel,
+            int(indices.max().item()),
+        )
+    flat = indices.clamp(0, numel - 1).flatten().to(torch.int64)
     scratch.scatter_(0, flat, torch.ones(flat.shape, dtype=torch.int32, device=scratch.device))
     # Duplicate-index scatter lanes are order-undefined, so slot 0's mark is
-    # settled by a scalar write instead of mixing 0/1 sources above.
+    # settled by a scalar write instead of mixing 0/1 sources above. The
+    # clamp maps holes and OOB entries onto slot 0 / the last row; the
+    # ``valid`` fixup and the hole-masked ``remapped`` below neutralize both.
     scratch[0] = (valid & (indices == 0)).any().to(torch.int32)
     rank = torch.cumsum(scratch, dim=0) - scratch
     count = int(scratch.sum().item())
-    numel = scratch.numel()
     dst = torch.where(
         scratch != 0,
         rank.to(torch.int64),
