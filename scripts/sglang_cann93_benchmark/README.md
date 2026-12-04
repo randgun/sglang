@@ -47,13 +47,29 @@ bash run_sweep.sh prefill npu-prefill-128k-deepmegamoe 131072 \
     --cached_tokens 126976 --non_cached_tokens 4096 \
     --yoco_clip 140
 
-# 2) 单点开启纯净无栈 Profiling (--profile-lite / PROFILE_LITE=1)
-PROFILE=1 PROFILE_LITE=1 bash run_sweep.sh single \
+# 2) 单点开启纯净无调用栈 Profiling（对齐 sglang.benchmark: --profile-activities GPU / NPU）
+bash run_sweep.sh single \
     --mode prefill \
     --ep 8 --attn-dp-size 8 --cp 1 \
     --context_length 131072 --chunksize 4096 \
     --enable-deepmegamoe \
     --mem-fraction-static 0.85 \
     --cached_tokens 126976 --non_cached_tokens 4096 \
-    --yoco_clip 140 --tracing_path ./traces
+    --yoco_clip 140 \
+    --profile --profile-steps 2 --profile-activities GPU \
+    --tracing_path ./traces
 ```
+
+## 3. 请求条数、预热窗口、防抖动与带栈/不带栈采集
+
+- **Profiling 调用栈控制（100% 对齐 `sglang.benchmark` 行为）**：
+  - **完全不带任何调用栈（去掉 Python 栈 + 去掉 PyTorch `aten::*` 栈，仅保留 NPU Stream + CANN）**：传 `--profile --profile-activities GPU`（或 `NPU`，简写 `--profile-npu-only`；叠加 `--profiler-level level0` 或 `--profile-lite` 则连 CANN 层也最精简）。
+  - **不带 Python 源码栈、仅保留 PyTorch 算子下发与 `torch_to_npu` 连线**：传 `SGLANG_PROFILE_WITH_STACK=0` + `--profile --profile-activities CPU GPU`（或 `--no-profile-with-stack`）。
+  - **完整带栈（Python `.py` 源码行号栈 + PyTorch `aten::*` 栈 + NPU 硬件流）**：传 `SGLANG_PROFILE_WITH_STACK=1` + `--profile --profile-activities CPU GPU`（或 `--profile-with-stack`）。
+- **每 DP 请求条数 (`--num_requests` / 原生 `--prefill-num-requests`)**：
+  - 未显式指定时，遵循 PR #47 自动推导：`max(ceil(total_chunks * chunksize / non_cached_tokens), decode_num_requests or 64)`（例如 `chunksize=4096, non_cached_tokens=4096` 时每 DP 为 `64` 条，`8` 卡共 `512` 条）。
+  - 可通过 `--num_requests 32`（或直接调用 `steady-prefill --prefill-num-requests 32`）精确指定每个 DP rank 的请求条数（全卡总条数 = `attn_dp_size * num_requests`）。
+- **稳态统计窗口 (`--warmup_steps` / `--measure_steps`)**：
+  - `steady-prefill` 默认跳过前 `5` 步预热 chunk（`--warmup-steps 5`），按 Overlap 完成时刻差统计后续所有满载稳态 chunk；传 `--warmup_steps 0` 可恢复从第 0 步起算。
+- **全卡预入队对齐与 GC 冻结 (`--stage-requests` 默认开启)**：
+  - 利用 SGLang 原生 `PauseGenerationReqInput(mode="in_place")` 等待全部 DP rank 完成请求入队，并在恢复前执行 `freeze_gc()`（配合 `--gc-threshold 100000 1000 1000`），消除跨 DP 串行反序列化偏斜与 Python Gen-2 GC 单步抖动（传 `--no-stage-requests` 可关闭）。

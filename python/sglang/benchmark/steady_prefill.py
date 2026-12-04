@@ -11,18 +11,24 @@ prefill form of ``randgun/sglang#47``:
   * chunked prefill splits the ``K * suffix`` non-cached tokens into steps of
     ``--chunked-prefill-size / attn-dp-size`` tokens per rank using SGLang's
     native ``Scheduler`` event loop (including Overlap Schedule when enabled);
+  * by default (``--stage-requests``), SGLang's native ``in_place`` scheduler
+    pause stages all ``dp * K`` requests into each rank's ``waiting_queue`` and
+    freezes Python's cyclic GC before resuming, eliminating ZMQ unpickle skew
+    and mid-run Gen-2 GC stalls without modifying scheduler logic;
   * the scheduler observer records, per extend step, the step launch time, the
     completion time and the number of extend tokens;
   * when profiling is enabled (``--profile`` / ``PROFILE=1`` /
-    ``--bench-profile-steps N``), throughput is measured strictly over the first
-    31 unperturbed chunks before the profiler starts, and then ``N`` full-chunk
-    overlap cycles are captured cleanly without disturbing SGLang's scheduler.
+    ``--bench-profile-steps N``), throughput is measured strictly over the
+    unperturbed steady chunks before the profiler starts, and then ``N``
+    full-chunk overlap cycles are captured cleanly without disturbing SGLang's
+    scheduler.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Callable
 import inspect
 import json
 import os
@@ -31,10 +37,11 @@ import random
 import time
 from typing import Any
 
-# PR #47 sizes its prefill batch for 31 chunks (5 warmup + 2 * (10 + 1) + 2 * 2);
-# every unprofiled prefill step is measured across the wall-clock span.
+# PR #47 sizes its prefill batch for 31 chunks (5 warmup + 26 steady chunks).
 PREFILL_TOTAL_CHUNKS = 31
+DEFAULT_PREFILL_WARMUP_STEPS = 5
 MAX_PREFILL_REQUESTS = 512
+DEFAULT_GC_THRESHOLD = [100000, 1000, 1000]
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -42,6 +49,48 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on", "y")
+
+
+def _resolve_env_bool(*names: str, default: bool = False) -> bool:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            return raw.strip().lower() in ("1", "true", "yes", "on", "y")
+    return default
+
+
+def _normalize_activity_tokens(raw_items: list[str] | tuple[str, ...] | str | None) -> list[str]:
+    if raw_items is None:
+        return ["cpu", "npu"]
+    items = [raw_items] if isinstance(raw_items, str) else list(raw_items)
+    acts: list[str] = []
+    for item in items:
+        for part in str(item).split(","):
+            tok = part.strip().lower()
+            if not tok:
+                continue
+            if tok in ("gpu", "cuda", "npu"):
+                tok = "npu"
+            elif tok != "cpu":
+                raise ValueError(
+                    f"Unsupported --profile-activities value {part!r}; choose from CPU, GPU, NPU"
+                )
+            if tok not in acts:
+                acts.append(tok)
+    return acts or ["npu"]
+
+
+def _filter_sig_kwargs(callable_obj: Any, cand: dict[str, Any]) -> dict[str, Any]:
+    try:
+        sig = inspect.signature(callable_obj)
+    except (TypeError, ValueError):
+        return cand
+    if any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    ):
+        return cand
+    return {k: v for k, v in cand.items() if k in sig.parameters}
 
 
 def _percentile(values: list[float], q: float) -> float:
@@ -96,8 +145,9 @@ def add_profile_cli_args(parser: argparse.ArgumentParser) -> None:
         "--profile-activities",
         "--profile_activities",
         dest="profile_activities",
+        nargs="+",
         default=None,
-        help="Comma-separated activities from {cpu,npu} (also reads PROFILE_ACTIVITIES)",
+        help="Profiler activities aligned with sglang.benchmark (e.g. '--profile-activities GPU' or 'NPU' to omit all Host/PyTorch call stacks; '--profile-activities CPU GPU' for Host+Device)",
     )
     parser.add_argument(
         "--profiler-level",
@@ -119,37 +169,52 @@ def sync_profile_cli_to_env(args: argparse.Namespace) -> None:
         os.environ["PROFILE_WITH_STACK"] = val
         os.environ["SGLANG_PROFILE_WITH_STACK"] = val
     else:
-        os.environ.setdefault("SGLANG_PROFILE_WITH_STACK", "1" if _env_bool("PROFILE_WITH_STACK", False) else "0")
+        resolved_stack = _resolve_env_bool(
+            "SGLANG_PROFILE_WITH_STACK", "PROFILE_WITH_STACK", default=False
+        )
+        val = "1" if resolved_stack else "0"
+        os.environ["PROFILE_WITH_STACK"] = val
+        os.environ["SGLANG_PROFILE_WITH_STACK"] = val
     if getattr(args, "profile_record_shapes", None) is not None:
         val = "1" if args.profile_record_shapes else "0"
         os.environ["PROFILE_RECORD_SHAPES"] = val
         os.environ["SGLANG_PROFILE_RECORD_SHAPES"] = val
     else:
-        os.environ.setdefault("SGLANG_PROFILE_RECORD_SHAPES", "1" if _env_bool("PROFILE_RECORD_SHAPES", False) else "0")
+        resolved_shapes = _resolve_env_bool(
+            "SGLANG_PROFILE_RECORD_SHAPES", "PROFILE_RECORD_SHAPES", default=False
+        )
+        val = "1" if resolved_shapes else "0"
+        os.environ["PROFILE_RECORD_SHAPES"] = val
+        os.environ["SGLANG_PROFILE_RECORD_SHAPES"] = val
     if getattr(args, "profile_activities", None):
-        os.environ["PROFILE_ACTIVITIES"] = args.profile_activities
+        norm_acts = _normalize_activity_tokens(args.profile_activities)
+        os.environ["PROFILE_ACTIVITIES"] = ",".join(norm_acts)
     if getattr(args, "profiler_level", None):
         os.environ["PROFILER_LEVEL"] = args.profiler_level
 
 
-def build_npu_profiler(output_dir: Path):
-    """Create a daemon-safe torch_npu profiler honoring stack-free env knobs."""
+def build_npu_profiler(output_dir: Path, *, dp_rank: int | None = None):
+    """Create a daemon-safe torch_npu profiler aligned with SGLang SchedulerProfilerManager."""
     import torch_npu
 
     p = torch_npu.profiler
     lite = _env_bool("PROFILE_LITE", False)
     npu_only = lite or _env_bool("PROFILE_NPU_ONLY", False)
     raw_acts = "npu" if npu_only else os.environ.get("PROFILE_ACTIVITIES", "cpu,npu")
-    act_names = [a.strip().lower() for a in raw_acts.split(",") if a.strip()]
+    act_names = _normalize_activity_tokens(raw_acts)
     acts = []
     if "cpu" in act_names:
         acts.append(p.ProfilerActivity.CPU)
-    if any(a in ("npu", "gpu", "cuda") for a in act_names) or not acts:
+    if "npu" in act_names or not acts:
         acts.append(p.ProfilerActivity.NPU)
 
     has_cpu = p.ProfilerActivity.CPU in acts
-    with_stack = (not lite) and has_cpu and _env_bool("PROFILE_WITH_STACK", False)
-    record_shapes = (not lite) and has_cpu and _env_bool("PROFILE_RECORD_SHAPES", False)
+    with_stack = (not lite) and has_cpu and _resolve_env_bool(
+        "SGLANG_PROFILE_WITH_STACK", "PROFILE_WITH_STACK", default=False
+    )
+    record_shapes = (not lite) and has_cpu and _resolve_env_bool(
+        "SGLANG_PROFILE_RECORD_SHAPES", "PROFILE_RECORD_SHAPES", default=False
+    )
     profile_memory = _env_bool("PROFILE_MEMORY", False)
 
     raw_level = "level0" if lite else os.environ.get("PROFILER_LEVEL", "level1").strip().lower()
@@ -169,27 +234,30 @@ def build_npu_profiler(output_dir: Path):
     level_attr = level_map.get(raw_level, "Level1")
     level_enum = getattr(p.ProfilerLevel, level_attr, p.ProfilerLevel.Level1)
 
-    exp_sig = inspect.signature(p._ExperimentalConfig)
-    cand_exp: dict[str, Any] = {"profiler_level": level_enum}
+    cand_exp: dict[str, Any] = {
+        "profiler_level": level_enum,
+        "msprof_tx": False,
+        "l2_cache": False,
+        "op_attr": False,
+        "data_simplification": bool(lite),
+        "record_op_args": False,
+        "gc_detect_threshold": None,
+    }
     if hasattr(p, "ExportType"):
         cand_exp["export_type"] = [p.ExportType.Text]
-    if level_attr in ("Level0", "Level_none") and hasattr(p, "AiCMetrics") and hasattr(p.AiCMetrics, "AiCoreNone"):
-        cand_exp["aic_metrics"] = p.AiCMetrics.AiCoreNone
-    if not with_stack:
-        cand_exp.update(
-            data_simplification=True,
-            record_op_args=False,
-            op_attr=False,
-            l2_cache=False,
-        )
-    exp_kwargs = {k: v for k, v in cand_exp.items() if k in exp_sig.parameters}
+    if hasattr(p, "AiCMetrics"):
+        if level_attr in ("Level0", "Level_none") and hasattr(p.AiCMetrics, "AiCoreNone"):
+            cand_exp["aic_metrics"] = p.AiCMetrics.AiCoreNone
+        elif hasattr(p.AiCMetrics, "PipeUtilization"):
+            cand_exp["aic_metrics"] = p.AiCMetrics.PipeUtilization
+    exp_kwargs = _filter_sig_kwargs(p._ExperimentalConfig, cand_exp)
 
     # Scheduler workers in Engine are daemon=True and cannot spawn msprof child
     # processes during stop(); defer analyse() to the non-daemon parent process.
-    handler_sig = inspect.signature(p.tensorboard_trace_handler)
-    handler_kwargs = {"analyse_flag": False} if "analyse_flag" in handler_sig.parameters else {}
+    handler_kwargs = _filter_sig_kwargs(
+        p.tensorboard_trace_handler, {"analyse_flag": False}
+    )
 
-    prof_sig = inspect.signature(p.profile)
     cand_prof: dict[str, Any] = {
         "activities": acts,
         "record_shapes": record_shapes,
@@ -199,7 +267,13 @@ def build_npu_profiler(output_dir: Path):
         "experimental_config": p._ExperimentalConfig(**exp_kwargs),
         "on_trace_ready": p.tensorboard_trace_handler(str(output_dir), **handler_kwargs),
     }
-    prof_kwargs = {k: v for k, v in cand_prof.items() if k in prof_sig.parameters}
+    prof_kwargs = _filter_sig_kwargs(p.profile, cand_prof)
+    tag = f"DP{dp_rank}" if dp_rank is not None else "NPU"
+    print(
+        f"[Profile {tag}] start capture: activities={act_names}, "
+        f"level={level_attr}, with_stack={with_stack}, record_shapes={record_shapes}",
+        flush=True,
+    )
     return p.profile(**prof_kwargs)
 
 
@@ -212,8 +286,15 @@ def finalize_npu_profiles(profile_root: Path) -> list[str]:
     except Exception:
         analyse = None
 
-    with_stack = (not _env_bool("PROFILE_LITE", False)) and _env_bool("PROFILE_WITH_STACK", False)
+    with_stack = (not _env_bool("PROFILE_LITE", False)) and _resolve_env_bool(
+        "SGLANG_PROFILE_WITH_STACK", "PROFILE_WITH_STACK", default=False
+    )
     rank_dirs = sorted(d for d in profile_root.iterdir() if d.is_dir() and d.name.startswith("dp"))
+    if len(rank_dirs) > 1 and analyse is not None:
+        try:
+            analyse(str(profile_root), max_process_number=min(8, len(rank_dirs)))
+        except Exception:
+            pass
     for rank_dir in rank_dirs:
         if not list(rank_dir.rglob("trace_view.json")) and analyse is not None:
             try:
@@ -268,6 +349,137 @@ def _parse_profile_ranks(raw: str, dp: int) -> set[int]:
     return {int(x) for x in val.split(",") if x.strip()}
 
 
+def install_staging_hooks(scheduler_cls: Any, folder: Path, bench_target: int) -> None:
+    """Install passive readiness observers on Scheduler's native pause/GC hooks.
+
+    Does not alter any scheduling decision, batch formation, KV allocation, or
+    overlap execution; only writes one-shot marker files while paused so the
+    driver knows when every DP rank has queued its requests and frozen GC.
+    """
+    from sglang.srt.runtime_context import get_parallel
+
+    orig_pause_gen = scheduler_cls.pause_generation
+    orig_paused_state = scheduler_cls._record_scheduler_state_for_paused_engine
+    orig_freeze_gc = scheduler_cls.handle_freeze_gc
+
+    pause_epoch = 0
+    gc_epoch = 0
+    seed_ready_written = False
+    bench_ready_written = False
+
+    def _is_dp_leader() -> bool:
+        par = get_parallel()
+        return par.pp_rank == 0 and par.attn_tp_rank == 0 and par.attn_cp_rank == 0
+
+    def observe_pause_generation(self, recv_req):
+        nonlocal pause_epoch
+        res = orig_pause_gen(self, recv_req)
+        pause_epoch += 1
+        if _is_dp_leader():
+            dp_rank = get_parallel().attn_dp_rank
+            (folder / f"paused-{pause_epoch}-dp{dp_rank}.ready").touch()
+        return res
+
+    def observe_paused_state(self) -> None:
+        nonlocal seed_ready_written, bench_ready_written
+        orig_paused_state(self)
+        if _is_dp_leader():
+            dp_rank = get_parallel().attn_dp_rank
+            if not seed_ready_written and any(
+                getattr(r, "rid", "").startswith("seed-") for r in self.waiting_queue
+            ):
+                (folder / f"seed-staged-dp{dp_rank}.ready").touch()
+                seed_ready_written = True
+            if not bench_ready_written and len(self.waiting_queue) >= bench_target:
+                bench_queued = sum(
+                    1
+                    for r in self.waiting_queue
+                    if getattr(r, "rid", "").startswith("bench-")
+                )
+                if bench_queued >= bench_target:
+                    (folder / f"bench-staged-dp{dp_rank}.ready").touch()
+                    bench_ready_written = True
+        # Yield CPU briefly while paused so TokenizerManager & DataParallelController
+        # can pickle/dispatch requests across ranks without 8x Gloo spin contention.
+        time.sleep(0.0005)
+
+    def observe_freeze_gc(self, recv_req):
+        nonlocal gc_epoch
+        res = orig_freeze_gc(self, recv_req)
+        gc_epoch += 1
+        if _is_dp_leader():
+            dp_rank = get_parallel().attn_dp_rank
+            (folder / f"gc-frozen-{gc_epoch}-dp{dp_rank}.ready").touch()
+        return res
+
+    scheduler_cls.pause_generation = observe_pause_generation
+    scheduler_cls._record_scheduler_state_for_paused_engine = observe_paused_state
+    scheduler_cls.handle_freeze_gc = observe_freeze_gc
+
+
+async def wait_for_rank_markers(
+    folder: Path,
+    name_fn: Callable[[int], str],
+    dp: int,
+    *,
+    timeout_s: float,
+    desc: str,
+    tasks: list[asyncio.Task[Any]] | None = None,
+) -> None:
+    paths = [folder / name_fn(rank) for rank in range(dp)]
+    deadline = time.monotonic() + timeout_s
+    while missing := [p.name for p in paths if not p.is_file()]:
+        if tasks:
+            for t in tasks:
+                if t.done() and not t.cancelled() and (exc := t.exception()) is not None:
+                    raise exc
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out after {timeout_s:.0f}s waiting for {desc}: missing {missing}"
+            )
+        await asyncio.sleep(0.005)
+
+
+async def pause_schedulers_in_place(
+    engine: Any, folder: Path, dp: int, pause_epoch: int, *, timeout_s: float = 60.0
+) -> None:
+    """Pause only Scheduler inference loops in-place while keeping TokenizerManager dispatch open."""
+    from sglang.srt.managers.io_struct import PauseGenerationReqInput
+
+    await engine.tokenizer_manager._async_dispatch_to_scheduler(
+        PauseGenerationReqInput(mode="in_place")
+    )
+    await wait_for_rank_markers(
+        folder,
+        lambda r: f"paused-{pause_epoch}-dp{r}.ready",
+        dp,
+        timeout_s=timeout_s,
+        desc=f"scheduler pause #{pause_epoch}",
+    )
+
+
+async def resume_schedulers(engine: Any) -> None:
+    from sglang.srt.managers.io_struct import ContinueGenerationReqInput
+
+    await engine.tokenizer_manager._async_dispatch_to_scheduler(
+        ContinueGenerationReqInput(torch_empty_cache=False)
+    )
+
+
+async def freeze_engine_gc(
+    engine: Any, folder: Path, dp: int, gc_epoch: int = 1, *, timeout_s: float = 60.0
+) -> None:
+    await engine.tokenizer_manager.freeze_gc()
+    await wait_for_rank_markers(
+        folder,
+        lambda r: f"gc-frozen-{gc_epoch}-dp{r}.ready",
+        dp,
+        timeout_s=timeout_s,
+        desc="scheduler freeze_gc",
+    )
+    await asyncio.sleep(0.01)
+
+
 def measured_scheduler(*args, **kwargs):
     """Install the passive observer inside benchmark worker processes only."""
     if raw_bisheng := os.environ.get("BENCH_BISHENG_ENV_JSON"):
@@ -287,6 +499,8 @@ def measured_scheduler(*args, **kwargs):
     profile_skip = int(os.environ.get("DSV41_BENCH_PROFILE_SKIP", str(PREFILL_TOTAL_CHUNKS)))
     raw_ranks = os.environ.get("DSV41_BENCH_PROFILE_RANKS", "0")
 
+    install_staging_hooks(Scheduler, folder, target)
+
     original = Scheduler._on_step_processed
     run_batch = Scheduler.run_batch
     samples: list[list[Any]] = []
@@ -304,6 +518,10 @@ def measured_scheduler(*args, **kwargs):
     profiler_done = False
     profile_start_iter: int | None = None
 
+    def _is_dp_leader() -> bool:
+        par = get_parallel()
+        return par.pp_rank == 0 and par.attn_tp_rank == 0 and par.attn_cp_rank == 0
+
     def _stop_profiler_cleanly(dp_rank: int) -> None:
         nonlocal profiler, profiler_active, profiler_done
         if not profiler_active or profiler is None:
@@ -314,7 +532,8 @@ def measured_scheduler(*args, **kwargs):
         profiler.stop()
         profiler_active = False
         profiler_done = True
-        (folder / f"profile-dp{dp_rank}.done").write_text(str(captured), encoding="utf-8")
+        if _is_dp_leader():
+            (folder / f"profile-dp{dp_rank}.done").write_text(str(captured), encoding="utf-8")
 
     def profile_batch(self, batch, *b_args, **b_kwargs):
         nonlocal launches, captured, profiler, profiler_active, profile_start_iter
@@ -322,7 +541,7 @@ def measured_scheduler(*args, **kwargs):
         dp_rank = get_parallel().attn_dp_rank
         target_ranks = _parse_profile_ranks(raw_ranks, dp_size)
 
-        if profiler_done or dp_rank not in target_ranks:
+        if profiler_done or dp_rank not in target_ranks or not _is_dp_leader():
             return run_batch(self, batch, *b_args, **b_kwargs)
 
         # Once `profile_steps` full overlap iterations have completed (including
@@ -362,7 +581,7 @@ def measured_scheduler(*args, **kwargs):
             # Next forward_iter will be self.forward_ct + 1 inside run_batch
             profile_start_iter = int(getattr(self, "forward_ct", 0)) + 1
             torch_npu.npu.synchronize()
-            profiler = build_npu_profiler(output)
+            profiler = build_npu_profiler(output, dp_rank=dp_rank)
             profiler.start()
             profiler_active = True
 
@@ -398,20 +617,21 @@ def measured_scheduler(*args, **kwargs):
             rank = get_parallel().attn_dp_rank
             if profiler_active and captured >= profile_steps:
                 _stop_profiler_cleanly(rank)
-            path = folder / f"rank-{rank}.json"
-            pending = path.with_suffix(".partial")
-            pending.write_text(
-                json.dumps(
-                    {
-                        "samples": samples,
-                        "histogram": histogram,
-                        "ttft_pairs": ttft_pairs,
-                        "profile_start_iter": profile_start_iter,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            pending.replace(path)
+            if _is_dp_leader():
+                path = folder / f"rank-{rank}.json"
+                pending = path.with_suffix(".partial")
+                pending.write_text(
+                    json.dumps(
+                        {
+                            "samples": samples,
+                            "histogram": histogram,
+                            "ttft_pairs": ttft_pairs,
+                            "profile_start_iter": profile_start_iter,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                pending.replace(path)
             written = True
 
     Scheduler._on_step_processed = observe
@@ -425,53 +645,92 @@ def summarize(
     ttft_pairs: list[list[float]],
     devices_per_rank: int,
     *,
+    target_chunk: int = 0,
+    warmup_steps: int = DEFAULT_PREFILL_WARMUP_STEPS,
+    measure_steps: int | None = None,
     cutoff_iter: int | None = None,
 ) -> dict[str, Any]:
-    steps, tokens, spans = [], [], []
-    step_ms_rank0: list[float] = []
+    filtered_traces: list[list[list[Any]]] = []
     for index, raw_trace in enumerate(traces):
         trace = (
             [row for row in raw_trace if int(row[0]) < cutoff_iter]
             if cutoff_iter is not None
-            else raw_trace
+            else list(raw_trace)
         )
+        # Drop any trailing partial drain chunk when full steady chunks precede it.
+        if target_chunk > 0:
+            while len(trace) > 2 and int(trace[-1][3]) < target_chunk - 128:
+                trace.pop()
         if not trace:
             raise ValueError(f"No prefill steps observed on DP rank {index}")
-        first = trace[0]
-        if first[1] is None:
-            start, rows = first[2], trace[1:]
+        filtered_traces.append(trace)
+
+    min_len = min(len(t) for t in filtered_traces)
+    if min_len < 2:
+        raise ValueError(
+            f"Need at least 2 prefill steps per DP rank for steady timing, got {[len(t) for t in filtered_traces]}"
+        )
+    eff_warmup = min(max(0, warmup_steps), min_len - 2)
+
+    steps, tokens, spans = [], [], []
+    step_ms_rank0: list[float] = []
+    for index, trace in enumerate(filtered_traces):
+        if eff_warmup > 0:
+            # Under Overlap Schedule, chunk `w` launches while chunk `w-1` is still
+            # executing on NPU. Measuring completion[w-1] -> completion[last] captures
+            # the exact duration of `len(rows)` overlapped chunks without boundary bias.
+            start = float(trace[eff_warmup - 1][2])
+            rows = trace[eff_warmup:]
         else:
-            start, rows = first[1], trace
+            first = trace[0]
+            if first[1] is None:
+                start, rows = float(first[2]), trace[1:]
+            else:
+                start, rows = float(first[1]), trace
+
+        if measure_steps is not None and measure_steps > 0:
+            rows = rows[:measure_steps]
         if not rows:
-            raise ValueError(f"Only one prefill step on DP rank {index}")
-        span = rows[-1][2] - start
+            raise ValueError(f"No measured prefill steps after warmup on DP rank {index}")
+
+        span = float(rows[-1][2]) - start
         if span <= 0:
             raise ValueError(f"Non-increasing timestamps on DP rank {index}")
         steps.append(len(rows))
-        tokens.append(sum(row[3] for row in rows))
+        tokens.append(sum(int(row[3]) for row in rows))
         spans.append(span)
+
         if index == 0:
             prev_end = start
             for r in rows:
-                t_start = r[1] if (r[1] is not None and r[1] >= prev_end) else prev_end
-                step_ms_rank0.append(max(0.0, (r[2] - t_start) * 1000.0))
-                prev_end = r[2]
+                t_start = float(r[1]) if (r[1] is not None and float(r[1]) >= prev_end) else prev_end
+                step_ms_rank0.append(max(0.0, (float(r[2]) - t_start) * 1000.0))
+                prev_end = float(r[2])
 
     per_rank = [token / span for token, span in zip(tokens, spans)]
     avg_step_ms = max(span / step * 1000.0 for span, step in zip(spans, steps))
     per_device_tps = min(per_rank) / devices_per_rank
 
-    ttfts_ms = [
+    warmup_end_iter = int(filtered_traces[0][eff_warmup - 1][0]) if eff_warmup > 0 else -1
+    steady_ttfts_ms = [
         float(ms)
         for it, ms in ttft_pairs
-        if (cutoff_iter is None or int(it) < cutoff_iter)
+        if int(it) > warmup_end_iter and (cutoff_iter is None or int(it) < cutoff_iter)
     ]
+    if not steady_ttfts_ms:
+        steady_ttfts_ms = [
+            float(ms)
+            for it, ms in ttft_pairs
+            if (cutoff_iter is None or int(it) < cutoff_iter)
+        ]
 
     out: dict[str, Any] = {
+        "prefill_warmup_steps": eff_warmup,
         "prefill_steps_per_rank": steps,
         "prefill_tokens_per_rank": tokens,
         "prefill_seconds_per_rank": spans,
         "prefill_avg_step_ms": avg_step_ms,
+        "prefill_step_min_ms": min(step_ms_rank0) if step_ms_rank0 else avg_step_ms,
         "prefill_step_p50_ms": _percentile(step_ms_rank0, 0.50) if step_ms_rank0 else avg_step_ms,
         "prefill_step_max_ms": max(step_ms_rank0) if step_ms_rank0 else avg_step_ms,
         "prefill_tokens_per_s_per_rank": per_rank,
@@ -479,26 +738,39 @@ def summarize(
         "prefill_tokens_per_s_per_device": per_device_tps,
         "prefill_tokens_per_s_per_gpu": per_device_tps,
     }
-    if ttfts_ms:
+    if steady_ttfts_ms:
         out.update(
-            prefill_ttft_count=len(ttfts_ms),
-            prefill_ttft_avg_ms=sum(ttfts_ms) / len(ttfts_ms),
-            prefill_ttft_p50_ms=_percentile(ttfts_ms, 0.50),
-            prefill_ttft_p99_ms=_percentile(ttfts_ms, 0.99),
-            prefill_ttft_max_ms=max(ttfts_ms),
+            prefill_ttft_count=len(steady_ttfts_ms),
+            prefill_ttft_avg_ms=sum(steady_ttfts_ms) / len(steady_ttfts_ms),
+            prefill_ttft_p50_ms=_percentile(steady_ttfts_ms, 0.50),
+            prefill_ttft_p99_ms=_percentile(steady_ttfts_ms, 0.99),
+            prefill_ttft_max_ms=max(steady_ttfts_ms),
         )
     return out
 
 
-async def workload(engine, args, dp: int, requests_per_rank: int, vocabulary: list[int]):
+async def workload(
+    engine,
+    args,
+    folder: Path,
+    dp: int,
+    requests_per_rank: int,
+    vocabulary: list[int],
+):
     prefix_len = args.input_len - args.suffix_len
     sampling = dict(temperature=0.3, top_p=0.95, top_k=1024, ignore_eos=True)
 
-    async def seed_rank(rank: int):
-        rng = random.Random(args.bench_seed + rank)
-        prefix = rng.choices(vocabulary, k=prefix_len) if prefix_len else []
+    # Pre-generate deterministic prefixes in RAM before touching the Engine so
+    # Python RNG / list construction never interleaves with NPU execution.
+    rngs = [random.Random(args.bench_seed + rank) for rank in range(dp)]
+    prefixes = [
+        rngs[rank].choices(vocabulary, k=prefix_len) if prefix_len else []
+        for rank in range(dp)
+    ]
+
+    async def seed_rank(rank: int, prefix: list[int]):
         if not prefix:
-            return rng, prefix
+            return
         output = await engine.async_generate(
             input_ids=prefix,
             routed_dp_rank=rank,
@@ -510,13 +782,8 @@ async def workload(engine, args, dp: int, requests_per_rank: int, vocabulary: li
             raise RuntimeError(
                 f"Prefix seed failed on DP rank {rank}: {meta['finish_reason']}"
             )
-        return rng, prefix
 
-    async def run_rank(rank: int, rng: random.Random, prefix: list[int]):
-        requests = [
-            prefix + rng.choices(vocabulary, k=args.suffix_len)
-            for _ in range(requests_per_rank)
-        ]
+    async def run_rank(rank: int, requests: list[list[int]]):
         outputs = await engine.async_generate(
             input_ids=requests,
             routed_dp_rank=rank,
@@ -540,10 +807,69 @@ async def workload(engine, args, dp: int, requests_per_rank: int, vocabulary: li
                     f"!= input_len={args.input_len}"
                 )
 
-    seeds = await asyncio.gather(*(seed_rank(rank) for rank in range(dp)))
-    await asyncio.gather(
-        *(run_rank(rank, *seed) for rank, seed in enumerate(seeds))
-    )
+    pause_epoch = 0
+    if prefix_len > 0:
+        if args.stage_requests:
+            pause_epoch += 1
+            await pause_schedulers_in_place(engine, folder, dp, pause_epoch)
+            seed_tasks = [
+                asyncio.create_task(seed_rank(rank, prefixes[rank]))
+                for rank in range(dp)
+            ]
+            await wait_for_rank_markers(
+                folder,
+                lambda r: f"seed-staged-dp{r}.ready",
+                dp,
+                timeout_s=120.0,
+                desc="seed request staging",
+                tasks=seed_tasks,
+            )
+            await resume_schedulers(engine)
+            await asyncio.gather(*seed_tasks)
+        else:
+            await asyncio.gather(*(seed_rank(rank, prefixes[rank]) for rank in range(dp)))
+
+    # Build all benchmark requests in RAM while all schedulers are completely idle.
+    t_stage0 = time.monotonic()
+    requests_by_rank = [
+        [
+            prefixes[rank] + rngs[rank].choices(vocabulary, k=args.suffix_len)
+            for _ in range(requests_per_rank)
+        ]
+        for rank in range(dp)
+    ]
+
+    if args.stage_requests:
+        pause_epoch += 1
+        await pause_schedulers_in_place(engine, folder, dp, pause_epoch)
+        bench_tasks = [
+            asyncio.create_task(run_rank(rank, requests_by_rank[rank]))
+            for rank in range(dp)
+        ]
+        await wait_for_rank_markers(
+            folder,
+            lambda r: f"bench-staged-dp{r}.ready",
+            dp,
+            timeout_s=180.0,
+            desc=f"benchmark request staging ({requests_per_rank}/DP)",
+            tasks=bench_tasks,
+        )
+        # All Req objects are now in waiting_queue; collect & freeze GC before resume
+        # so zero cyclic GC pauses occur during timed NPU prefill steps.
+        await freeze_engine_gc(engine, folder, dp, gc_epoch=1)
+        print(
+            f"steady-prefill: staged {dp}x{requests_per_rank} requests and froze GC "
+            f"across {dp} DP ranks in {time.monotonic() - t_stage0:.2f}s; "
+            "starting lockstep prefill.",
+            flush=True,
+        )
+        await resume_schedulers(engine)
+        await asyncio.gather(*bench_tasks)
+    else:
+        await freeze_engine_gc(engine, folder, dp, gc_epoch=1)
+        await asyncio.gather(
+            *(run_rank(rank, requests_by_rank[rank]) for rank in range(dp))
+        )
 
 
 def main(argv=None):
@@ -563,14 +889,50 @@ def main(argv=None):
     parser.add_argument("--input-len", type=int, default=131072)
     parser.add_argument("--suffix-len", type=int, default=4096)
     parser.add_argument(
+        "--prefill-num-requests",
+        "--num-requests",
+        dest="prefill_num_requests",
+        type=int,
+        default=None,
+        help="Explicit number of benchmark requests per DP rank (overrides automatic "
+        "max(ceil(total_chunks * chunk / suffix_len), decode_num_requests) sizing).",
+    )
+    parser.add_argument(
         "--decode-num-requests",
         type=int,
         default=64,
-        help="Minimum requests per DP rank (floor for max(prefill_num_requests, "
-        "decode_num_requests), 0 defaults to 64); every request uses "
-        "max_new_tokens=1 so no decode steps occur.",
+        help="Minimum requests per DP rank when --prefill-num-requests is not set "
+        "(floor for max(auto_requests, decode_num_requests), 0 defaults to 64); "
+        "every request uses max_new_tokens=1 so no decode steps occur.",
     )
-    parser.add_argument("--bench-profile-steps", type=int, default=None)
+    parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=DEFAULT_PREFILL_WARMUP_STEPS,
+        help=f"Initial prefill chunks per DP rank to skip before steady timing "
+        f"(default: {DEFAULT_PREFILL_WARMUP_STEPS}; set 0 to measure from step 0).",
+    )
+    parser.add_argument(
+        "--measure-steps",
+        type=int,
+        default=None,
+        help="Optional number of steady prefill chunks per DP rank to measure after "
+        "--warmup-steps (default: all remaining full chunks before profiler/end).",
+    )
+    parser.add_argument(
+        "--stage-requests",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stage all DP requests into waiting_queue under native in-place pause "
+        "and freeze GC before starting timed steps (default: True).",
+    )
+    parser.add_argument(
+        "--bench-profile-steps",
+        "--profile-steps",
+        dest="bench_profile_steps",
+        type=int,
+        default=None,
+    )
     parser.add_argument("--bench-profile-dp-rank", type=int, default=0)
     parser.add_argument("--bench-profile-ranks", type=str, default=None)
     add_profile_cli_args(parser)
@@ -589,9 +951,15 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     if not 0 < args.suffix_len <= args.input_len:
-        parser.error("Invalid workload")
+        parser.error("Invalid workload: require 0 < --suffix-len <= --input-len")
     if args.decode_num_requests < 0:
         parser.error("--decode-num-requests must be non-negative")
+    if args.prefill_num_requests is not None and args.prefill_num_requests <= 0:
+        parser.error("--prefill-num-requests / --num-requests must be positive")
+    if args.warmup_steps < 0:
+        parser.error("--warmup-steps must be non-negative")
+    if args.measure_steps is not None and args.measure_steps <= 0:
+        parser.error("--measure-steps must be positive when specified")
     decode_floor = args.decode_num_requests if args.decode_num_requests > 0 else 64
 
     sync_profile_cli_to_env(args)
@@ -603,6 +971,8 @@ def main(argv=None):
     )
 
     server = ServerArgs.from_cli_args(args)
+    if server.gc_threshold is None:
+        server.gc_threshold = list(DEFAULT_GC_THRESHOLD)
     if args.prefill_batch_size is not None:
         if args.prefill_batch_size <= 0:
             parser.error("--prefill-batch-size must be positive")
@@ -652,24 +1022,47 @@ def main(argv=None):
     if bench_profile_steps < 0 or not 0 <= args.bench_profile_dp_rank < dp:
         parser.error("Invalid benchmark profile step count or DP rank")
 
-    total_chunks = PREFILL_TOTAL_CHUNKS + (bench_profile_steps + 8 if bench_profile_steps > 0 else 0)
-    prefill_num_requests = min(
+    steady_target_chunks = max(
+        PREFILL_TOTAL_CHUNKS,
+        args.warmup_steps + (args.measure_steps if args.measure_steps is not None else 26),
+    )
+    total_chunks = steady_target_chunks + (
+        bench_profile_steps + 8 if bench_profile_steps > 0 else 0
+    )
+    auto_prefill_requests = min(
         max(
             1,
             (total_chunks * chunk + args.suffix_len - 1) // args.suffix_len,
         ),
         MAX_PREFILL_REQUESTS,
     )
-    requests_per_rank = max(prefill_num_requests, decode_floor)
+    if args.prefill_num_requests is not None:
+        requests_per_rank = args.prefill_num_requests
+    else:
+        requests_per_rank = max(auto_prefill_requests, decode_floor)
+
+    min_reqs_two_chunks = max(1, (2 * chunk + args.suffix_len - 1) // args.suffix_len)
     actual_full_chunks = (requests_per_rank * args.suffix_len) // chunk
-    if bench_profile_steps > 0 and actual_full_chunks < bench_profile_steps + 4:
+    if actual_full_chunks < 2:
+        parser.error(
+            f"requests_per_dp={requests_per_rank} x suffix_len={args.suffix_len} "
+            f"only fills {actual_full_chunks} full chunk(s) of {chunk}; pass at least "
+            f"--prefill-num-requests {min_reqs_two_chunks} (or reduce chunk size)"
+        )
+    if bench_profile_steps > 0 and actual_full_chunks < bench_profile_steps + 5:
+        min_prof_reqs = ((bench_profile_steps + 5) * chunk + args.suffix_len - 1) // args.suffix_len
         parser.error(
             f"Total non-cached tokens per DP rank ({requests_per_rank * args.suffix_len}) "
             f"only fill {actual_full_chunks} chunks of {chunk}, need at least "
-            f"{bench_profile_steps + 4} for profiling; increase --suffix-len or reduce chunk size"
+            f"{bench_profile_steps + 5} for steady timing + profiling; pass at least "
+            f"--prefill-num-requests {min_prof_reqs} or reduce chunk size"
         )
-    profile_skip = min(PREFILL_TOTAL_CHUNKS, max(2, actual_full_chunks - bench_profile_steps - 3))
-    profile_ranks_str = args.bench_profile_ranks or os.environ.get("PROFILE_RANKS") or str(args.bench_profile_dp_rank)
+    profile_skip = min(steady_target_chunks, max(3, actual_full_chunks - bench_profile_steps - 3))
+    profile_ranks_str = (
+        args.bench_profile_ranks
+        or os.environ.get("PROFILE_RANKS")
+        or str(args.bench_profile_dp_rank)
+    )
     expected_prof_ranks = sorted(_parse_profile_ranks(profile_ranks_str, dp))
 
     folder = args.run_dir.resolve()
@@ -686,7 +1079,9 @@ def main(argv=None):
     print(
         f"steady-prefill: input_len={args.input_len}, suffix_len={args.suffix_len}, "
         f"dp={dp}, devices_per_rank={devices_per_rank}, chunk={chunk}, "
-        f"requests_per_dp={requests_per_rank}, "
+        f"requests_per_dp={requests_per_rank} (total={dp * requests_per_rank}), "
+        f"warmup_steps={args.warmup_steps}, measure_steps={args.measure_steps}, "
+        f"stage_requests={args.stage_requests}, "
         f"overlap={not cfg.disable_overlap_schedule}, "
         f"profile_steps={bench_profile_steps}, "
         f"spec={cfg.speculative_algorithm}",
@@ -704,7 +1099,7 @@ def main(argv=None):
         excluded = set(tokenizer.all_special_ids) | set(tokenizer.added_tokens_decoder)
         vocabulary = sorted(set(tokenizer.get_vocab().values()) - excluded)
         engine.loop.run_until_complete(
-            workload(engine, args, dp, requests_per_rank, vocabulary)
+            workload(engine, args, folder, dp, requests_per_rank, vocabulary)
         )
         if bench_profile_steps > 0:
             missing_prof = [
@@ -754,7 +1149,15 @@ def main(argv=None):
     cutoff_iter = min(start_iters) if start_iters else None
     ttft_pairs = payloads[0].get("ttft_pairs", [])
 
-    data = summarize(traces, ttft_pairs, devices_per_rank, cutoff_iter=cutoff_iter)
+    data = summarize(
+        traces,
+        ttft_pairs,
+        devices_per_rank,
+        target_chunk=chunk,
+        warmup_steps=args.warmup_steps,
+        measure_steps=args.measure_steps,
+        cutoff_iter=cutoff_iter,
+    )
     observed_total_tokens = sum(tok * cnt for tok, cnt in histogram.items())
     mean_tokens = observed_total_tokens / (dp * requests_per_rank)
     if not (args.suffix_len - 1 <= mean_tokens <= args.suffix_len + 1024):
@@ -775,8 +1178,11 @@ def main(argv=None):
         dp_size=dp,
         devices_per_rank=devices_per_rank,
         requests_per_dp=requests_per_rank,
-        prefill_num_requests=prefill_num_requests,
+        total_requests=dp * requests_per_rank,
+        prefill_num_requests=requests_per_rank,
+        auto_prefill_num_requests=auto_prefill_requests,
         decode_num_requests=args.decode_num_requests,
+        stage_requests=args.stage_requests,
         chunked_prefill_size=cfg.chunked_prefill_size,
         chunked_prefill_size_per_dp=chunk,
         prefill_batch_size=chunk,

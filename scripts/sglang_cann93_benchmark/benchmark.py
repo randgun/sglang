@@ -28,6 +28,14 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on", "y")
 
 
+def _resolve_env_bool(*names: str, default: bool = False) -> bool:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            return raw.strip().lower() in ("1", "true", "yes", "on", "y")
+    return default
+
+
 def _normalize_profiler_level(raw: str) -> str:
     val = raw.strip().lower()
     mapping = {
@@ -50,20 +58,24 @@ def _normalize_profiler_level(raw: str) -> str:
     return mapping[val]
 
 
-def _parse_profile_activities(raw: str) -> list[str]:
+def _parse_profile_activities(raw: list[str] | tuple[str, ...] | str) -> list[str]:
+    items = [raw] if isinstance(raw, str) else list(raw)
     acts: list[str] = []
-    for part in raw.split(","):
-        tok = part.strip().lower()
-        if not tok:
-            continue
-        if tok in ("gpu", "cuda", "npu"):
-            tok = "npu"
-        elif tok != "cpu":
-            raise ValueError(f"Unsupported --profile-activities item {part!r}; expected 'cpu' and/or 'npu'")
-        if tok not in acts:
-            acts.append(tok)
+    for item in items:
+        for part in str(item).split(","):
+            tok = part.strip().lower()
+            if not tok:
+                continue
+            if tok in ("gpu", "cuda", "npu"):
+                tok = "npu"
+            elif tok != "cpu":
+                raise ValueError(
+                    f"Unsupported --profile-activities item {part!r}; choose from CPU, GPU, NPU"
+                )
+            if tok not in acts:
+                acts.append(tok)
     if not acts:
-        raise ValueError("--profile-activities requires at least one of 'cpu', 'npu'")
+        raise ValueError("--profile-activities requires at least one of CPU, GPU, NPU")
     return acts
 
 
@@ -106,13 +118,47 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--num_requests",
+        "--num-requests",
+        "--prefill_num_requests",
+        "--prefill-num-requests",
+        dest="num_requests",
+        default=None,
+        type=int,
+        help="Explicit requests per DP rank (prefill: maps to --prefill-num-requests; decode: fallback for --decode_num_requests; offline: --gsp-prompts-per-group)",
+    )
+    parser.add_argument(
         "--decode_num_requests",
         "--decode-num-requests",
         "--decode-batch-size-per-dp",
         dest="decode_num_requests",
         default=None,
         type=int,
-        help="In decode mode: decode batch size per DP rank; in prefill mode: floor on requests per DP rank (0 means pure prefill with PR #47 default floor=64)",
+        help="In decode mode: decode batch size per DP rank; in prefill mode: floor on requests per DP rank when --num_requests is unset (0 uses default floor=64)",
+    )
+    parser.add_argument(
+        "--warmup_steps",
+        "--warmup-steps",
+        dest="warmup_steps",
+        default=None,
+        type=int,
+        help="Warmup steps per DP rank to skip before steady measurement (default: 5 in prefill, 110 in decode)",
+    )
+    parser.add_argument(
+        "--measure_steps",
+        "--measure-steps",
+        dest="measure_steps",
+        default=None,
+        type=int,
+        help="Steady steps per DP rank to measure after warmup (default: all remaining full chunks in prefill, 60 in decode)",
+    )
+    parser.add_argument(
+        "--stage_requests",
+        "--stage-requests",
+        dest="stage_requests",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stage all DP requests into waiting_queue under native in-place pause and freeze GC before timing (default: True)",
     )
     parser.add_argument("--context_length", "--input-len", dest="context_length", default=131072, type=int)
     parser.add_argument("--cached_tokens", default=None, type=int)
@@ -186,7 +232,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--affinity", default="local12" if os.environ.get("P8_CPU_LAYOUT") else "default", choices=["default", "local12"])
 
     parser.add_argument("--profile", action="store_true", help="Enable NPU profiling (equivalent to PROFILE=1)")
-    parser.add_argument("--profile_steps", "--bench-profile-steps", dest="profile_steps", default=None, type=int)
+    parser.add_argument(
+        "--profile_steps",
+        "--profile-steps",
+        "--bench-profile-steps",
+        dest="profile_steps",
+        default=None,
+        type=int,
+    )
     parser.add_argument(
         "--profile_ranks",
         "--profile-ranks",
@@ -199,15 +252,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile-stack",
         dest="profile_with_stack",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("PROFILE_WITH_STACK", False),
-        help="Capture Python/Module call stacks in trace_view.json (default: False; toggle via --profile-stack / --no-profile-stack or PROFILE_WITH_STACK=0|1)",
+        default=_resolve_env_bool("SGLANG_PROFILE_WITH_STACK", "PROFILE_WITH_STACK", default=False),
+        help="Capture Python source call stacks when CPU activity is active (aligned with SGLANG_PROFILE_WITH_STACK=0|1; default: False)",
     )
     parser.add_argument(
         "--profile_record_shapes",
         "--profile-record-shapes",
         dest="profile_record_shapes",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("PROFILE_RECORD_SHAPES", False),
+        default=_resolve_env_bool("SGLANG_PROFILE_RECORD_SHAPES", "PROFILE_RECORD_SHAPES", default=False),
+        help="Capture operator input shapes when CPU activity is active (aligned with SGLANG_PROFILE_RECORD_SHAPES=0|1; default: False)",
     )
     parser.add_argument(
         "--profile_npu_only",
@@ -215,7 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="profile_npu_only",
         action=argparse.BooleanOptionalAction,
         default=_env_bool("PROFILE_NPU_ONLY", False),
-        help="Collect NPU device stream only (omits ProfilerActivity.CPU Host/Python call-stack tracks; also reads PROFILE_NPU_ONLY=1)",
+        help="Shortcut for '--profile-activities GPU' (NPU device stream only, completely omitting Host Python & PyTorch aten::* stacks)",
     )
     parser.add_argument(
         "--profile_lite",
@@ -223,13 +277,15 @@ def build_parser() -> argparse.ArgumentParser:
         dest="profile_lite",
         action=argparse.BooleanOptionalAction,
         default=_env_bool("PROFILE_LITE", False),
-        help="Pure NPU hardware kernel timeline preset: activities=npu + profiler_level=level0 + with_stack=False (also reads PROFILE_LITE=1)",
+        help="Pure NPU hardware kernel timeline preset: activities=NPU + profiler_level=level0 + with_stack=False (also reads PROFILE_LITE=1)",
     )
     parser.add_argument(
         "--profile_activities",
         "--profile-activities",
         dest="profile_activities",
-        default=os.environ.get("PROFILE_ACTIVITIES", "cpu,npu"),
+        nargs="+",
+        default=os.environ.get("PROFILE_ACTIVITIES", "CPU,GPU").replace(",", " ").split(),
+        help="Profiler activities aligned with sglang.benchmark: pass '--profile-activities GPU' (or 'NPU') to omit all Host/PyTorch call stacks; '--profile-activities CPU GPU' for Host+Device",
     )
     parser.add_argument(
         "--profiler_level",
@@ -319,6 +375,7 @@ def _print_summary(
         total_tps = per_npu * ep_size
         ctx_scale = total_len / non_cached_tokens
         avg_step_ms = float(raw_result["prefill_avg_step_ms"])
+        min_step_ms = float(raw_result.get("prefill_step_min_ms", avg_step_ms))
         p50_step_ms = float(raw_result.get("prefill_step_p50_ms", avg_step_ms))
         max_step_ms = float(raw_result.get("prefill_step_max_ms", avg_step_ms))
         enriched.update(
@@ -330,9 +387,11 @@ def _print_summary(
             prefill_step_avg_ms=avg_step_ms,
         )
         steps_desc = raw_result.get("prefill_steps_per_rank", [])
+        reqs_per_dp = raw_result.get("requests_per_dp", "auto")
+        warmup_used = raw_result.get("prefill_warmup_steps", 0)
         lines += [
             "-" * 78,
-            f" [SGLang Native Steady-Prefill 结果] (steps/rank={steps_desc})",
+            f" [SGLang Native Steady-Prefill 结果] (reqs/DP={reqs_per_dp}, warmup={warmup_used}, steps/rank={steps_desc})",
             f"   ★ 输入吞吐 (未命中 {non_cached_tokens // 1024}K 实算口径, PR #47 最慢卡保守口径):",
             f"     - 单卡输入吞吐 (Per NPU)   : {per_npu:10.1f} tokens/s/NPU",
             f"     - {ep_size}卡总输入吞吐 (Total)    : {total_tps:10.1f} tokens/s",
@@ -348,7 +407,7 @@ def _print_summary(
             ]
         lines += [
             "   Step 单步耗时:",
-            f"     - Step Avg / P50 / Max     : {avg_step_ms:10.2f} ms / {p50_step_ms:.2f} ms / {max_step_ms:.2f} ms",
+            f"     - Min / Avg / P50 / Max    : {min_step_ms:7.2f} / {avg_step_ms:.2f} / {p50_step_ms:.2f} / {max_step_ms:.2f} ms",
         ]
 
     if "decode_tokens_per_s_per_device" in raw_result:
@@ -386,7 +445,7 @@ def _print_summary(
             f"   - 采集模式           : activities={'+'.join(profile_activities)}, "
             f"level={profiler_level}, with_stack={profile_with_stack}, record_shapes={profile_record_shapes}",
             *(
-                [f"   - trace_view.json    : {p}" for p in json_files[:4]]
+                [f"   - trace_view.json    : {p}" for p in json_files[:8]]
                 if json_files
                 else ["   - 原始采集目录已生成（可用 msprof / MindStudio Insight 打开）"]
             ),
@@ -420,6 +479,11 @@ def main() -> None:
                 "[Profile] NOTE: --profile-npu-only / activities=npu omits CPU activity; forcing with_stack=False.",
                 flush=True,
             )
+        if args.profile_record_shapes and "cpu" not in profile_activities:
+            print(
+                "[Profile] NOTE: --profile-record-shapes requires CPU activity (--profile-activities CPU GPU); forcing record_shapes=False.",
+                flush=True,
+            )
 
     os.environ.setdefault("RANK", "0")
     os.environ.setdefault("WORLD_SIZE", "1")
@@ -441,16 +505,24 @@ def main() -> None:
         f"ep_size={ep_size} 必须能被 attn_dp_size({dp_size}) × cp({cp_size}) 整除"
     )
 
+    if args.num_requests is not None:
+        assert args.num_requests > 0, "--num_requests 必须 > 0"
+    if args.warmup_steps is not None:
+        assert args.warmup_steps >= 0, "--warmup_steps 必须 >= 0"
+    if args.measure_steps is not None:
+        assert args.measure_steps > 0, "--measure_steps 必须 > 0"
+
     if args.mode == "auto":
         mode = "decode" if (args.decode_num_requests is not None and args.decode_num_requests > 0) else "prefill"
     else:
         mode = args.mode
 
-    decode_num_requests = (
-        (64 if mode == "decode" else 0)
-        if args.decode_num_requests is None
-        else args.decode_num_requests
-    )
+    if args.decode_num_requests is not None:
+        decode_num_requests = args.decode_num_requests
+    elif mode == "decode" and args.num_requests is not None:
+        decode_num_requests = args.num_requests
+    else:
+        decode_num_requests = 64 if mode == "decode" else 0
 
     assert 2 <= args.non_cached_tokens <= args.context_length
     if args.cached_tokens is not None:
@@ -490,18 +562,18 @@ def main() -> None:
         profile_memory=args.profile_memory,
     )
 
-    yoco_tag = "off0" if args.yoco_clip == 0 else f"compact{args.yoco_clip}"
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    stem = (
-        f"{mode}-ep{ep_size}-dp{dp_size}-cp{cp_size}-{effective_moe_provider}"
-        f"-chunk{chunksize}-input{args.context_length}-suffix{args.non_cached_tokens}"
-        f"-bs{decode_num_requests}-yoco-{yoco_tag}-{stamp}"
-    )
+    stamp = os.environ.get("RUN_TIMESTAMP") or datetime.now().strftime("%Y%m%d-%H%M%S")
 
     if args.run_dir is not None:
         run_dir_ctx = nullcontext(args.run_dir.resolve())
     elif profiling_enabled:
-        run_dir_ctx = nullcontext((args.tracing_path / stem).resolve())
+        cand_dir = (args.tracing_path / stamp).resolve()
+        if cand_dir.exists() and int(os.environ.get("WORLD_SIZE", "1")) == 1:
+            suffix_idx = 1
+            while (args.tracing_path / f"{stamp}-{suffix_idx}").resolve().exists():
+                suffix_idx += 1
+            cand_dir = (args.tracing_path / f"{stamp}-{suffix_idx}").resolve()
+        run_dir_ctx = nullcontext(cand_dir)
     else:
         run_dir_ctx = tempfile.TemporaryDirectory(prefix=f"sgl-{mode}-")
 
@@ -521,6 +593,10 @@ def main() -> None:
             context_length=args.context_length,
             non_cached_tokens=args.non_cached_tokens,
             decode_num_requests=decode_num_requests,
+            num_requests=args.num_requests,
+            warmup_steps=args.warmup_steps,
+            measure_steps=args.measure_steps,
+            stage_requests=args.stage_requests,
             mem_fraction_static=args.mem_fraction_static,
             max_total_tokens=args.max_total_tokens,
             max_model_len=args.max_model_len,
@@ -539,6 +615,7 @@ def main() -> None:
             profile_steps=profile_steps,
             profile_dp_rank=first_prof_rank,
             profile_ranks_str=args.profile_ranks,
+            profile_activities=profile_activities,
             bench_seed=args.bench_seed,
             extra_argv=extra_argv,
         )
@@ -604,6 +681,11 @@ def main() -> None:
             profile_record_shapes=profile_record_shapes,
             run_dir=run_dir,
         )
+
+        if profiling_enabled or args.run_dir is not None:
+            (run_dir / "result.json").write_text(
+                json.dumps(enriched, indent=2, default=str), encoding="utf-8"
+            )
 
         if args.result_jsonl is not None:
             args.result_jsonl.parent.mkdir(parents=True, exist_ok=True)

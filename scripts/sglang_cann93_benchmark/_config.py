@@ -427,6 +427,10 @@ def build_offline_throughput_argv(
     context_length: int,
     non_cached_tokens: int,
     decode_num_requests: int,
+    num_requests: int | None = None,
+    warmup_steps: int | None = None,
+    measure_steps: int | None = None,
+    stage_requests: bool = True,
     mem_fraction_static: float = 0.85,
     max_total_tokens: int | None = None,
     max_model_len: int | None = None,
@@ -445,6 +449,7 @@ def build_offline_throughput_argv(
     profile_steps: int = 0,
     profile_dp_rank: int = 0,
     profile_ranks_str: str = "0",
+    profile_activities: list[str] | None = None,
     bench_seed: int = 42,
     extra_argv: list[str] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
@@ -534,6 +539,7 @@ def build_offline_throughput_argv(
         "--ep-num-redundant-experts", str(num_extra_experts),
         "--init-expert-location", "trivial",
         "--swa-prefix-tails", "32",
+        "--gc-threshold", "100000", "1000", "1000",
         "--enable-cache-report",
         "--disable-prefill-cuda-graph",
     ]
@@ -599,7 +605,7 @@ def build_offline_throughput_argv(
 
     if mode == "prefill":
         # PR #47 steady-prefill：由 --prefill-batch-size 自动乘 attn-dp-size 推导 --chunked-prefill-size
-        prefill_floor = max(64, decode_num_requests)
+        prefill_floor = decode_num_requests if decode_num_requests > 0 else 64
         argv = [
             "steady-prefill",
             *common_server_argv,
@@ -610,12 +616,22 @@ def build_offline_throughput_argv(
             "--bench-seed", str(bench_seed),
             "--run-dir", str(run_dir.resolve()),
         ]
+        if num_requests is not None:
+            argv += ["--prefill-num-requests", str(num_requests)]
+        if warmup_steps is not None:
+            argv += ["--warmup-steps", str(warmup_steps)]
+        if measure_steps is not None:
+            argv += ["--measure-steps", str(measure_steps)]
+        if not stage_requests:
+            argv.append("--no-stage-requests")
         if profile_steps > 0:
             argv += [
                 "--bench-profile-steps", str(profile_steps),
                 "--bench-profile-dp-rank", str(profile_dp_rank),
                 "--bench-profile-ranks", profile_ranks_str,
             ]
+            if profile_activities:
+                argv += ["--profile-activities", *(a.upper() for a in profile_activities)]
     elif mode == "decode":
         # PR #42 steady-decode：SGLang 原生 Engine + Scheduler 稳态 Decode
         if decode_num_requests <= 0:
@@ -631,15 +647,28 @@ def build_offline_throughput_argv(
             "--bench-seed", str(bench_seed),
             "--run-dir", str(run_dir.resolve()),
         ]
+        if warmup_steps is not None:
+            argv += ["--warmup-steps", str(warmup_steps)]
+        if measure_steps is not None:
+            argv += ["--measure-steps", str(measure_steps)]
+        if not stage_requests:
+            argv.append("--no-stage-requests")
         if profile_steps > 0:
             argv += [
                 "--bench-profile-steps", str(profile_steps),
                 "--bench-profile-dp-rank", str(profile_dp_rank),
+                "--bench-profile-ranks", profile_ranks_str,
             ]
+            if profile_activities:
+                argv += ["--profile-activities", *(a.upper() for a in profile_activities)]
     elif mode == "offline":
         # 通用标准 offline_throughput 模式
         cached_len = max(0, context_length - non_cached_tokens)
-        prompts_per_dp = max(16, decode_num_requests if decode_num_requests > 0 else 64)
+        prompts_per_dp = (
+            num_requests
+            if num_requests is not None
+            else max(16, decode_num_requests if decode_num_requests > 0 else 64)
+        )
         out_len = 64 if decode_num_requests > 0 else 1
         argv = [
             *common_server_argv,
@@ -653,7 +682,9 @@ def build_offline_throughput_argv(
             "--result-filename", str((run_dir / "offline_result.jsonl").resolve()),
         ]
         if profile_steps > 0:
-            argv += ["--profile", "--profile-steps", str(profile_steps)]
+            os.environ.setdefault("SGLANG_TORCH_PROFILER_DIR", str((run_dir / "profile").resolve()))
+            sgl_acts = ["GPU" if a == "npu" else "CPU" for a in (profile_activities or ["cpu", "npu"])]
+            argv += ["--profile", "--profile-steps", str(profile_steps), "--profile-activities", *sgl_acts]
     else:
         raise ValueError(f"Unsupported benchmark mode: {mode!r}")
 
