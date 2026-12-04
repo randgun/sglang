@@ -3528,7 +3528,7 @@ class DeepseekV4AscendAttnBackend(
                     f"(got {self._dsv4_q_head_num}): check num_attention_heads and "
                     "the attention TP size."
                 )
-                self._dsv41_flashmla_failfast()
+                _dsv41_flashmla_failfast()
             else:
                 try:
                     _dsv41_a3_ops()
