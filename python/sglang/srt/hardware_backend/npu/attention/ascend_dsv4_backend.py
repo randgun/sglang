@@ -54,6 +54,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
@@ -1848,7 +1849,7 @@ class LowRatioCompressAscendBackendMixin:
             storage_mode=0,
         )
 
-    def _dsv41_index_q(self, layer, x, q_lora, pos):
+    def _dsv41_index_q(self, layer, x, q_lora, pos, forward_mode: ForwardMode):
         """Packed MXFP4 Q, its E8M0 scales and the head weights, for both
         indexers (QLI and QSLI share the same Q side).
         """
@@ -1867,6 +1868,26 @@ class LowRatioCompressAscendBackendMixin:
         table = Dsv4NpuRoPE.for_freqs(
             layer.freqs_cis, getattr(layer, "rotary_emb", None)
         )
+        if (
+            envs.SGLANG_NPU_DSV41_FUSED_INDEX_Q.get()
+            and is_npu_arch35()
+            and forward_mode == ForwardMode.EXTEND
+            and not get_is_capture_mode()
+            and q.dtype == torch.bfloat16
+            and indexer.n_heads == 32
+            and indexer.index_head_dim == 128
+            and indexer.rope_head_dim == 64
+            and q.stride()[1:] == (128, 1)
+            and pos.shape == (t,)
+            and pos.dtype in (torch.int32, torch.int64)
+            and pos.is_contiguous()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.index_q import index_q_rope_mxfp4
+
+            cos, sin = table.ensure_tables(torch.bfloat16, allow_build=False)
+            q_packed, descale_q = index_q_rope_mxfp4(q, cos, sin, pos)
+            w = indexer.head_weights(x).view(-1, indexer.n_heads).float()
+            return q_packed, descale_q, w
         cos, sin = table.get_cos_sin(
             pos,
             torch.bfloat16,
@@ -1906,7 +1927,9 @@ class LowRatioCompressAscendBackendMixin:
         pool = self.token_to_kv_pool
         t = int(q_lora.shape[0])
         packed_dim = indexer.index_head_dim // 2
-        q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
+        q_packed, descale_q, w = self._dsv41_index_q(
+            layer, x, q_lora, pos, forward_batch.forward_mode
+        )
 
         k = pool.get_index_k(layer.layer_id)
         if not is_npu_arch35():
@@ -2031,7 +2054,9 @@ class LowRatioCompressAscendBackendMixin:
                 "DeepSeek-V4.1 QSLI candidate blocks are stale: "
                 f"{candidate_indices.shape[0]} rows published, {t} needed."
             )
-        q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
+        q_packed, descale_q, w = self._dsv41_index_q(
+            layer, x, q_lora, pos, forward_batch.forward_mode
+        )
         if not is_npu_arch35():
             indices, _ = _dsv41_a3_ops().sparse_indexer(
                 q_packed,
@@ -5275,7 +5300,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.

@@ -1324,6 +1324,8 @@ class Envs:
     # DeepGEMM experimental.v41f_wv_o_proj kernel when the geometry, FP8
     # weights and 32-core budget all match. Set to 0 to keep the two-step path.
     SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
+    # Opt-in TileLang RoPE and MXFP4 packing for the A5 DSV4.1 prefill indexer.
+    SGLANG_NPU_DSV41_FUSED_INDEX_Q = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
