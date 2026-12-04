@@ -1,4 +1,4 @@
-"""SGLang V4.1 benchmark & profile driver via `sglang.benchmark.offline_throughput`.
+"""SGLang V4.1 benchmark & profile driver for the bundled prefill script.
 
 通过 `steady-prefill` 测量纯 Prefill 性能，使用 SGLang 原生 `Engine` 与
 `Scheduler.run_event_loop()`（含原生 Overlap Schedule）。
@@ -81,7 +81,7 @@ def _parse_profile_activities(raw: list[str] | tuple[str, ...] | str) -> list[st
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="SGLang V4.1 benchmark driver over `python -m sglang.benchmark.offline_throughput`"
+        description="SGLang V4.1 prefill benchmark driver using the selected SGLang runtime"
     )
 
     parser.add_argument(
@@ -158,7 +158,15 @@ def build_parser() -> argparse.ArgumentParser:
         dest="stage_requests",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Stage all DP requests into waiting_queue under native in-place pause and freeze GC before timing (default: True)",
+        help="Stage all DP requests into waiting_queue under native in-place pause before timing (default: True)",
+    )
+    parser.add_argument(
+        "--freeze_gc",
+        "--freeze-gc",
+        dest="freeze_gc",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Collect and freeze Python GC before benchmark execution (default: False)",
     )
     parser.add_argument("--context_length", "--input-len", dest="context_length", default=131072, type=int)
     parser.add_argument("--cached_tokens", default=None, type=int)
@@ -390,9 +398,9 @@ def _print_summary(
         lines += [
             "-" * 78,
             f" [SGLang Native Steady-Prefill 结果] (reqs/DP={reqs_per_dp}, warmup={warmup_used}, steps/rank={steps_desc})",
-            f"   ★ 输入吞吐 (未命中 {non_cached_tokens // 1024}K 实算口径, PR #47 最慢卡保守口径):",
+            f"   ★ 输入吞吐 (未命中 {non_cached_tokens // 1024}K 实算口径, DP rank 0 稳态窗口):",
             f"     - 单卡输入吞吐 (Per NPU)   : {per_npu:10.1f} tokens/s/NPU",
-            f"     - {ep_size}卡总输入吞吐 (Total)    : {total_tps:10.1f} tokens/s",
+            f"     - {ep_size}卡总输入吞吐 (rank 0 外推) : {total_tps:10.1f} tokens/s",
             f"   ☆ 等效全长吞吐 (含 {cached_tokens // 1024}K 缓存命中, 共 {total_len // 1024}K/req):",
             f"     - 单卡等效吞吐 (Per NPU)   : {per_npu * ctx_scale:10.1f} tokens/s/NPU",
             f"     - {ep_size}卡总等效吞吐 (Total)    : {total_tps * ctx_scale:10.1f} tokens/s",
@@ -404,7 +412,7 @@ def _print_summary(
                 f"     - P99 / Max                : {raw_result['prefill_ttft_p99_ms']:10.2f} ms / {raw_result['prefill_ttft_max_ms']:.2f} ms",
             ]
         lines += [
-            "   Step 单步耗时:",
+            "   DP rank 0 Step 完成间隔:",
             f"     - Min / Avg / P50 / Max    : {min_step_ms:7.2f} / {avg_step_ms:.2f} / {p50_step_ms:.2f} / {max_step_ms:.2f} ms",
         ]
 
@@ -557,6 +565,7 @@ def main() -> None:
             warmup_steps=args.warmup_steps,
             measure_steps=args.measure_steps,
             stage_requests=args.stage_requests,
+            freeze_gc=args.freeze_gc,
             mem_fraction_static=args.mem_fraction_static,
             max_total_tokens=args.max_total_tokens,
             max_model_len=args.max_model_len,
@@ -597,7 +606,7 @@ def main() -> None:
             else "False"
         )
         print(
-            f"sglang offline_throughput ({mode}, sglang={meta['sglang_file']}): "
+            f"sglang benchmark ({mode}, sglang={meta['sglang_file']}): "
             f"ep={ep_size}, attn_dp={dp_size}, cp={cp_size}, "
             f"moe={effective_moe_provider}({meta['moe_prefill_mode']}, deepmegamoe={meta['effective_deepmegamoe']}), "
             f"eplb={meta['effective_eplb']}(redundant={args.num_redundant_experts}), "

@@ -429,6 +429,7 @@ def build_offline_throughput_argv(
     warmup_steps: int | None = None,
     measure_steps: int | None = None,
     stage_requests: bool = True,
+    freeze_gc: bool = False,
     mem_fraction_static: float = 0.85,
     max_total_tokens: int | None = None,
     max_model_len: int | None = None,
@@ -448,7 +449,7 @@ def build_offline_throughput_argv(
     bench_seed: int = 42,
     extra_argv: list[str] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
-    """构造传递给 `python -m sglang.benchmark.offline_throughput` 的标准命令行参数。"""
+    """构造离线 Prefill 测试参数，由启动器选择本套件的执行入口。"""
     model_path = resolve_model_path(model_name)
     hf_cfg = json.loads((Path(model_path) / "config.json").read_text(encoding="utf-8"))
     has_engram = hf_cfg.get("model_type") == "deepseek_v41"
@@ -598,6 +599,8 @@ def build_offline_throughput_argv(
         argv += ["--measure-steps", str(measure_steps)]
     if not stage_requests:
         argv.append("--no-stage-requests")
+    if freeze_gc:
+        argv.append("--freeze-gc")
     if profile_steps > 0:
         argv += [
             "--bench-profile-steps", str(profile_steps),
