@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# SGLang (CANN 9.3 / Ascend 950) 原生 `sglang.benchmark.offline_throughput` 压测与 Pareto 扫点脚本
+# SGLang (CANN 9.3 / Ascend 950) Prefill 压测与 Pareto 扫点脚本
 # 使用 steady-prefill 测量纯 Prefill 性能，保持 SGLang 原生调度逻辑。
 #
-#   source run_sweep.sh env                                                             # 激活 CANN 9.3 环境，随后可直接 python3 -m sglang.benchmark.offline_throughput ...
+#   source run_sweep.sh env                                                             # 激活 CANN 9.3 环境
 #   bash run_sweep.sh prepare                                                           # 可选：首次构建 .work-cann930 (adapter + DeepGEMM-Ascend)
-#   bash run_sweep.sh single  [benchmark.py 参数...]                                    # 单点压测 (底层调用 sglang.benchmark.offline_throughput)
+#   bash run_sweep.sh single  [benchmark.py 参数...]                                    # 单点压测 (调用同仓库的 steady_prefill.py)
 #   bash run_sweep.sh prefill <tag> <context_length> --sweep_values N... [参数...]      # Prefill Pareto 扫描 (steady-prefill)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -176,7 +176,7 @@ prepare_cann93() {
         env -u CPLUS_INCLUDE_PATH CC="${CC_HOST:-gcc-13}" CXX="${CXX_HOST:-g++-13}" MAX_JOBS="${MAX_JOBS:-4}" bash develop.sh)
 }
 
-# 支持 `source run_sweep.sh env` 直接在当前终端激活环境后运行 `python3 -m sglang.benchmark.offline_throughput ...`
+# 支持 `source run_sweep.sh env` 在当前终端激活环境
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     setup_cann93_env
     return 0
@@ -224,7 +224,7 @@ while [[ "$#" -gt 0 && "$1" != --* ]]; do
 done
 [[ "${#SWEEP_VALUES[@]}" -gt 0 ]] || { echo "--sweep_values requires at least one point" >&2; exit 2; }
 
-echo "=== sweep mode=${MODE} (sglang.benchmark.offline_throughput steady-${MODE}) tag=${TAG} context=${CONTEXT} -> ${OUT}"
+echo "=== sweep mode=${MODE} tag=${TAG} context=${CONTEXT} -> ${OUT}"
 FAILED=0
 for IDX in "${!SWEEP_VALUES[@]}"; do
     VALUE="${SWEEP_VALUES[IDX]}"
