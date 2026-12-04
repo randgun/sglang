@@ -194,7 +194,7 @@ class NonCudaDecoderMixin:
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x
-            return mhc.run_attn_post(
+            _st = mhc.run_attn_post(
                 self.attn_hc,
                 y,
                 residual,
@@ -202,7 +202,26 @@ class NonCudaDecoderMixin:
                 next=local_boundary,
                 world_size=world_size,
                 precomputed=precomputed,
+                layer_id=self.layer_id,
             )
+            # FMDBG(dsv41, temporary): the post's output streams. wob identical +
+            # tri identical + ssum different => torch.ops.cann_ops_transformer
+            # .mhc_post is the non-deterministic kernel.
+            if forward_batch.forward_mode.is_extend():
+                from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                    fmdbg_active,
+                    fmdbg_sum,
+                    logger as fmdbg_logger,
+                )
+
+                if fmdbg_active("rpost", budget=2500):
+                    fmdbg_logger.info(
+                        "FMDBG rpost L=%d t=%d ssum=%.6e",
+                        self.layer_id,
+                        int(_st.residual.shape[0]),
+                        fmdbg_sum(_st.residual),
+                    )
+            return _st
 
         def run_ffn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.ffn_hc is not None

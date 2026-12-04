@@ -21,6 +21,15 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 _FMDBG_TAG_COUNTS: dict = {}
+_FMDBG_ONCE: set = set()
+
+
+def fmdbg_once(tag: str, msg: str) -> None:
+    """Log a one-time path marker (which kernel variant is live)."""
+    if not envs.SGLANG_DSV41_FM_DEBUG.get() or tag in _FMDBG_ONCE:
+        return
+    _FMDBG_ONCE.add(tag)
+    logger.info("FMDBG once %s: %s", tag, msg)
 
 
 def fmdbg_active(tag: str, budget: int = 512, every: int = 0) -> bool:

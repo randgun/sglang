@@ -3401,7 +3401,21 @@ class MQALayer(MqaAttentionBase):
                 int(o.shape[0]),
                 fmdbg_sum(o),
             )
-        return self._project_wo_b(o, defer_all_reduce)
+        y = self._project_wo_b(o, defer_all_reduce)
+        _aret = y.partial if isinstance(y, mhc.AttnOutput) else y
+        if (
+            _aret is not None
+            and _aret.shape[0] > 0
+            and forward_batch.forward_mode.is_extend()
+            and fmdbg_active("wob", budget=2500)
+        ):
+            fmdbg_logger.info(
+                "FMDBG wob L=%d t=%d bsum=%.6e",
+                self.layer_id,
+                int(_aret.shape[0]),
+                fmdbg_sum(_aret),
+            )
+        return y
 
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
         if wo_a_quant_freqs is not None:

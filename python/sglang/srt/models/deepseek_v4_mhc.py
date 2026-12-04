@@ -584,6 +584,10 @@ def _npu_combine_premix(
         apply_pre[:, 0] = 1.0
     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 
+    impl = _mhc_pre_impl()
+    from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import fmdbg_once
+
+    fmdbg_once("mhcpre", "mhc_pre_dpskv4 impl=" + impl)
     y, post_mix, comb, pre = mhc_pre_dpskv4(
         x,
         hc.fn,
@@ -595,7 +599,7 @@ def _npu_combine_premix(
         cfg.rms_eps,
         pre_mix=apply_pre,
         return_pre=True,
-        impl=_mhc_pre_impl(),
+        impl=impl,
     )
     state.stats = (pre, post_mix, comb)
     return hc.norm(y)
@@ -686,6 +690,11 @@ def post(
             # V4.1 (A5) CANN mhc_post(x, hRes, hOut, hPost): the residual is
             # the base stream, comb its res-mixing matrix, x the sublayer
             # output and post its post-mix.
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_once,
+            )
+
+            fmdbg_once("mhmpost", "arch35 torch.ops.cann_ops_transformer.mhc_post")
             return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post_mix)
         # DSV4: the sgl_kernel_npu wrapper owns the pre-950 / Ascend 950
         # (batched) npu_hc_post dispatch.
@@ -993,6 +1002,26 @@ def _post_fusion(
     return HcState(post(cfg, y, residual, post_mix, comb), pre)
 
 
+def _fmdbg_tri(layer_id: int, t: int, br: str, pre, post_mix, comb) -> None:
+    """FMDBG(dsv41, temporary): the triplet fed to the post, per branch."""
+    from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+        fmdbg_active,
+        fmdbg_sum,
+        logger as fmdbg_logger,
+    )
+
+    if t >= 2 and fmdbg_active("tri", budget=2500):
+        fmdbg_logger.info(
+            "FMDBG tri L=%d t=%d br=%s pre=%.6e post=%.6e comb=%.6e",
+            layer_id,
+            t,
+            br,
+            fmdbg_sum(pre),
+            fmdbg_sum(post_mix),
+            fmdbg_sum(comb),
+        )
+
+
 def run_attn_post(
     hc: HcSubLayer,
     out: Union[torch.Tensor, AttnOutput],
@@ -1002,6 +1031,7 @@ def run_attn_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    layer_id: int = -1,
 ) -> HcState:
     """The attention post. An `AttnOutput` rides the collective kernel (which also
     folds ``next``'s norm); the attention may decline the handover even when asked,
@@ -1013,6 +1043,7 @@ def run_attn_post(
 
         assert next is not None
         pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
+        _fmdbg_tri(layer_id, residual.shape[0], "A", pre, post_mix, comb)
         _, updated, normalized = all_reduce_mhc_post_combine_norm(
             out.partial,
             residual,
@@ -1025,6 +1056,7 @@ def run_attn_post(
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
+    _fmdbg_tri(layer_id, residual.shape[0], "T", *coefficients)
     return _post_fusion(hc, out, residual, coefficients, next)
 
 
