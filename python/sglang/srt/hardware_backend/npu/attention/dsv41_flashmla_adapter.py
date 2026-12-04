@@ -172,6 +172,13 @@ def segments_from_sorted(selected: torch.Tensor, page_size: int) -> torch.Tensor
     A segment cannot cross a page boundary, so runs break at page changes and
     at slot discontinuities. Each int32 row is [block, begin, end, dst] with
     dst addressing the compact destination list in ``selected`` order.
+
+    Boundary compaction uses fixed-shape cumsum + scatter, not
+    ``torch.nonzero``: on NPU the data-dependent op resolves to
+    ``aclnnNonzeroV2``, which aborts graph capture and has also raised
+    vector core exceptions in eager prefill. Non-boundary lanes scatter 0
+    into sink position 0, which the preset ``starts[0] = 0`` reserves
+    (real boundary positions carry ``seg >= 1`` and never collide with it).
     """
     n = int(selected.numel())
     device = selected.device
@@ -180,12 +187,18 @@ def segments_from_sorted(selected: torch.Tensor, page_size: int) -> torch.Tensor
     boundary = (selected[1:] != selected[:-1] + 1) | (
         selected[1:] // page_size != selected[:-1] // page_size
     )
-    starts = torch.cat(
-        (
-            torch.zeros(1, dtype=torch.int64, device=device),
-            torch.nonzero(boundary, as_tuple=False).flatten() + 1,
+    if boundary.numel():
+        seg = torch.cumsum(boundary.to(torch.int64), dim=0)
+        count = int(seg[-1].item()) + 1
+        element = torch.arange(1, n, dtype=torch.int64, device=device)
+        starts = torch.zeros(count, dtype=torch.int64, device=device)
+        starts.scatter_(
+            0,
+            torch.where(boundary, seg, torch.zeros_like(seg)),
+            torch.where(boundary, element, torch.zeros_like(element)),
         )
-    )
+    else:
+        starts = torch.zeros(1, dtype=torch.int64, device=device)
     ends = torch.cat((starts[1:], torch.full((1,), n, dtype=torch.int64, device=device)))
     source = selected[starts]
     offset = source % page_size
@@ -205,12 +218,33 @@ def dedup_slots(
     a pool-wide mark buffer instead of a full sort of the selected entries;
     ``scratch`` is a persistent int32 zeroed buffer sized to the pool, and is
     returned zeroed.
+
+    The compaction is fixed-shape cumsum + scatter, not ``torch.nonzero`` /
+    boolean advanced indexing: on NPU those resolve to ``aclnnNonzeroV2``,
+    which aborts graph capture and has also raised vector core exceptions in
+    eager prefill. Holes clamp onto slot 0 and would spuriously mark it, so a
+    scalar fixup restores slot 0's mark to "some entry legitimately targets
+    it"; the observable contract matches the previous boolean-index version.
     """
     valid = indices >= 0
-    flat = indices[valid]
-    scratch[flat] = 1
-    unique_slots = torch.nonzero(scratch, as_tuple=False).flatten()
-    scratch[unique_slots] = 0
-    remapped = torch.full_like(indices, -1)
-    remapped[valid] = torch.searchsorted(unique_slots, flat).to(torch.int32)
+    flat = indices.clamp_min(0).flatten().to(torch.int64)
+    scratch.scatter_(0, flat, torch.ones(flat.shape, dtype=torch.int32, device=scratch.device))
+    # Duplicate-index scatter lanes are order-undefined, so slot 0's mark is
+    # settled by a scalar write instead of mixing 0/1 sources above.
+    scratch[0] = (valid & (indices == 0)).any().to(torch.int32)
+    rank = torch.cumsum(scratch, dim=0) - scratch
+    count = int(scratch.sum().item())
+    numel = scratch.numel()
+    dst = torch.where(
+        scratch != 0,
+        rank.to(torch.int64),
+        torch.full((numel,), numel - 1, dtype=torch.int64, device=scratch.device),
+    )
+    compact = torch.empty(numel, dtype=torch.int64, device=scratch.device)
+    compact.scatter_(0, dst, torch.arange(numel, dtype=torch.int64, device=scratch.device))
+    unique_slots = compact[:count]
+    scratch.zero_()
+    remapped = torch.where(
+        valid, rank[flat].reshape(indices.shape), torch.full_like(indices, -1)
+    )
     return unique_slots, remapped
