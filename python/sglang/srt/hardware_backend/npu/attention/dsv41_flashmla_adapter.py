@@ -246,5 +246,5 @@ def dedup_slots(
     scratch.zero_()
     remapped = torch.where(
         valid, rank[flat].reshape(indices.shape), torch.full_like(indices, -1)
-    )
+    ).to(torch.int32)
     return unique_slots, remapped
