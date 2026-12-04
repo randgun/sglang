@@ -82,7 +82,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.runtime_context import (
     get_context,
-    get_disagg,
     get_exec,
     get_model,
     get_parallel,
@@ -1880,7 +1879,6 @@ def engram_gate(
         )
     if (
         x.device.type == "npu"
-        and get_disagg().disaggregation_mode == "decode"
         and gate_basis is None
         and forward_batch is not None
         and (
