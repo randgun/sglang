@@ -1194,7 +1194,16 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         exponents = (words.to(torch.int32) >> 7).to(torch.uint8)
         compact = torch.cat((raw[:, :512], exponents), dim=1)
         flat = buf.view(torch.uint8).view(-1, buf.shape[-1])
-        flat[slots[valid]] = compact[valid]
+        # Fixed-shape scatter, mirroring _write_dsv41_bf16_rows: page zero is
+        # reserved for padding, never live KV. Boolean-mask indexing resolves
+        # through aclnnNonzeroV2, which aborts aclgraph capture ("stream is
+        # captured"), so clamp and zero instead. Sink-parked dead rows share
+        # one don't-care destination, so duplicate writers are harmless.
+        flat.index_copy_(
+            0,
+            slots.clamp_min(0),
+            torch.where(valid[:, None], compact, torch.zeros_like(compact)),
+        )
 
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,
