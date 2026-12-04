@@ -2935,15 +2935,28 @@ class LowRatioCompressAscendBackendMixin:
                 tk_sum,
                 ded_sum,
             )
+        sinks = self._dsv41_attention_sinks(
+            attn_sink, q.device, int(self._dsv4_q_head_num)
+        )
         out = dsv41_flashmla_sparse_prefill(
             attention_q,
             kv,
             kv_index,
-            sinks=self._dsv41_attention_sinks(
-                attn_sink, q.device, int(self._dsv4_q_head_num)
-            ),
+            sinks=sinks,
             softmax_scale=layer.scaling,
         )
+        out2 = None
+        if dump is not None:
+            # FMDBG(dsv41, temporary): red-handed double call with identical
+            # args. o1 (tksum slot) != o2 => nondeterministic execution inside
+            # the kernel window (internal race or a concurrent writer).
+            out2 = dsv41_flashmla_sparse_prefill(
+                attention_q,
+                kv,
+                kv_index,
+                sinks=sinks,
+                softmax_scale=layer.scaling,
+            )
         # Dead rows (zero window length and no compressed side) read an empty
         # softmax; zero them like the decode path.
         dead = fm.dsv41_win_topk_length[:t].reshape(-1) == 0
@@ -2956,10 +2969,13 @@ class LowRatioCompressAscendBackendMixin:
             logger.info(
                 "FMDBG pf L=%d r=%d t=%d bs=%d win=%d cmp=%d neg1=%d wisum=%.6e "
                 "wlen=%s clen=%s qsum=%.6e wkv=%.6e ckv=%.6e outsum=%.6e dead=%d "
-                "tksum=%s dedsum=%.6e",
+                "tksum=%s dedsum=%.6e kvi=%d snk=%.6e o2=%.6e",
                 *dump,
                 fmdbg_sum(out),
                 int(dead.sum().item()),
+                int(kv_index.to(torch.int64).sum().item()),
+                fmdbg_sum(sinks),
+                fmdbg_sum(out2) if out2 is not None else -1.0,
             )
         return out.masked_fill(dead[:, None, None], 0)
 

@@ -691,10 +691,35 @@ def post(
             # the base stream, comb its res-mixing matrix, x the sublayer
             # output and post its post-mix.
             from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_active,
+                fmdbg_is_extend,
                 fmdbg_once,
+                fmdbg_sum,
+                logger as fmdbg_logger,
             )
 
             fmdbg_once("mhmpost", "arch35 torch.ops.cann_ops_transformer.mhc_post")
+            if fmdbg_is_extend() and fmdbg_active("mpst", budget=2500):
+                # FMDBG(dsv41, temporary): red-handed probe. Checksum the four
+                # inputs immediately before the op, call the vendor kernel twice
+                # back-to-back with identical args, checksum both outputs.
+                # o1 != o2 => nondeterministic execution (kernel-internal or a
+                # concurrent writer landing inside the call window).
+                _mhc_post_op = torch.ops.cann_ops_transformer.mhc_post
+                out1 = _mhc_post_op(residual, comb, x, post_mix)
+                out2 = _mhc_post_op(residual, comb, x, post_mix)
+                fmdbg_logger.info(
+                    "FMDBG mpst t=%d rsum=%.6e csum=%.6e xsum=%.6e psum=%.6e "
+                    "o1=%.6e o2=%.6e",
+                    int(residual.shape[0]),
+                    fmdbg_sum(residual),
+                    fmdbg_sum(comb),
+                    fmdbg_sum(x),
+                    fmdbg_sum(post_mix),
+                    fmdbg_sum(out1),
+                    fmdbg_sum(out2),
+                )
+                return out1
             return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post_mix)
         # DSV4: the sgl_kernel_npu wrapper owns the pre-950 / Ascend 950
         # (batched) npu_hc_post dispatch.

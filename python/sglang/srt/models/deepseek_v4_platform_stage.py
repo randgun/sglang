@@ -162,6 +162,11 @@ class NonCudaDecoderMixin:
     ) -> mhc.HcState:
         """The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix."""
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_set_extend,
+        )
+
+        fmdbg_set_extend(forward_batch.forward_mode.is_extend())
         self._init_boundaries()
         local_boundary, next_boundary = (
             self._extend_boundaries
@@ -296,6 +301,11 @@ class NonCudaDecoderMixin:
         Optional[torch.Tensor],
     ]:
         use_fused = self.use_fused_mhc_post_pre
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_set_extend,
+        )
+
+        fmdbg_set_extend(forward_batch.forward_mode.is_extend())
 
         fused = None
         if prev_residual is not None and use_fused:
@@ -616,6 +626,11 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         forward_batch: ForwardBatch,
         prev_pre: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_set_extend,
+        )
+
+        fmdbg_set_extend(forward_batch.forward_mode.is_extend())
         if self.hc_pre_from_prev_sublayer:
             return self._forward_hc_pre_from_prev(
                 positions, hidden_states, forward_batch, prev_pre
@@ -720,6 +735,11 @@ def forward_layer_fused_boundary(
     """Layer i through the fused mHC boundary. Its FFN hc_post stays pending for the next
     layer's boundary launch unless that layer reads the residual stream first (Engram gate,
     DSpark capture) or there is none; hidden_states is None while a post is pending."""
+    from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+        fmdbg_set_extend,
+    )
+
+    fmdbg_set_extend(forward_batch.forward_mode.is_extend())
     nxt = i + 1
     defer_post = (
         nxt < model.end_layer
@@ -783,6 +803,11 @@ def forward_hc_pre_from_prev_fused_boundary(
     """ROCm fused attention and FFN hyper-connections.
     pending_post is the previous layer's unapplied FFN hc_post (x, residual, post,
     comb); with defer_post this layer's is returned the same way and hidden_states is None."""
+    from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+        fmdbg_set_extend,
+    )
+
+    fmdbg_set_extend(forward_batch.forward_mode.is_extend())
     if pending_post is None:
         pending_post = (None, hidden_states, None, None)
     residual, x, attn_coefficients = make_amd_hc_boundary(

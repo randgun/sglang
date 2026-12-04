@@ -24,6 +24,20 @@ _FMDBG_TAG_COUNTS: dict = {}
 _FMDBG_ONCE: set = set()
 
 
+_FMDBG_EXTEND: bool = False
+
+
+def fmdbg_set_extend(v: bool) -> None:
+    """FMDBG(dsv41, temporary): record the current forward mode so probes that
+    live below call sites without a ForwardBatch (e.g. mhc.post) can gate."""
+    global _FMDBG_EXTEND
+    _FMDBG_EXTEND = bool(v)
+
+
+def fmdbg_is_extend() -> bool:
+    return _FMDBG_EXTEND
+
+
 def fmdbg_once(tag: str, msg: str) -> None:
     """Log a one-time path marker (which kernel variant is live)."""
     if not envs.SGLANG_DSV41_FM_DEBUG.get() or tag in _FMDBG_ONCE:
