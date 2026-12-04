@@ -39,6 +39,13 @@ def mega_gate_supported(moe) -> bool:
         or get_exec().deterministic.enable_deterministic_inference
     ):
         return False
+    if _is_npu:
+        try:
+            import deep_gemm
+        except ImportError:
+            return False
+        if not callable(getattr(deep_gemm, "bf16_mega_gate", None)):
+            return False
     weight = moe.gate.weight
     num_experts, hidden = weight.shape
     top_k = moe.config.num_experts_per_tok

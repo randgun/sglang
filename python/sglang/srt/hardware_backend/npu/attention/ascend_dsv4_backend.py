@@ -4947,17 +4947,42 @@ class DeepseekV4AscendAttnBackend(
         out_cache_loc: torch.Tensor,
         tail_lens_cpu: list[int],
         tail_start_lens: list[int],
+        whole_extend: Optional[list[bool]] = None,
     ) -> ForwardBatch:
         view = copy.copy(forward_batch)
         view.positions = positions
         view.out_cache_loc = out_cache_loc
-        view.extend_seq_lens = torch.tensor(
-            tail_lens_cpu, dtype=torch.int32, device=positions.device
-        )
+        dev = positions.device
+        bs = len(tail_lens_cpu)
+        if bs == 1:
+            view.extend_seq_lens = torch.full(
+                (1,), tail_lens_cpu[0], dtype=torch.int32, device=dev
+            )
+            view.extend_prefix_lens = torch.full(
+                (1,), tail_start_lens[0], dtype=torch.int64, device=dev
+            )
+        elif (
+            (not whole_extend or not any(whole_extend))
+            and forward_batch.extend_seq_lens is not None
+            and forward_batch.seq_lens is not None
+        ):
+            tail_lens_dev = (
+                forward_batch.extend_seq_lens[:bs].clamp(max=SWA_WINDOW).to(torch.int32)
+            )
+            view.extend_seq_lens = tail_lens_dev
+            view.extend_prefix_lens = (
+                forward_batch.seq_lens[:bs].to(torch.int64)
+                - tail_lens_dev.to(torch.int64)
+            )
+        else:
+            pin_lens = torch.tensor(tail_lens_cpu, dtype=torch.int32, pin_memory=True)
+            pin_starts = torch.tensor(
+                tail_start_lens, dtype=torch.int64, pin_memory=True
+            )
+            view._pinned_host_refs = (pin_lens, pin_starts)
+            view.extend_seq_lens = pin_lens.to(dev, non_blocking=True)
+            view.extend_prefix_lens = pin_starts.to(dev, non_blocking=True)
         view.extend_seq_lens_cpu = list(tail_lens_cpu)
-        view.extend_prefix_lens = torch.tensor(
-            tail_start_lens, dtype=torch.int64, device=positions.device
-        )
         view.extend_prefix_lens_cpu = list(tail_start_lens)
         return view
 
@@ -4979,14 +5004,15 @@ class DeepseekV4AscendAttnBackend(
             f"{self._dsv4_sliding_window_size}"
         )
         device = forward_batch.out_cache_loc.device
+        whole_extend_flags = late_layer_whole_extend(
+            forward_batch, dspark=self._is_dspark_algorithm
+        )
         token_indices, tail_lens_cpu, swa_replay_start = late_layer_tail_layout(
             extend_lens_cpu=extend_lens_cpu,
             seq_lens_cpu=seq_lens_cpu,
             tail_len=SWA_WINDOW,
             device=device,
-            whole_extend=late_layer_whole_extend(
-                forward_batch, dspark=self._is_dspark_algorithm
-            ),
+            whole_extend=whole_extend_flags,
         )
         row_floor = forward_batch.encoder_swa_row_floor
         if row_floor is not None:
@@ -5016,6 +5042,7 @@ class DeepseekV4AscendAttnBackend(
             out_cache_loc=out_cache_loc,
             tail_lens_cpu=tail_lens_cpu,
             tail_start_lens=tail_start_lens,
+            whole_extend=whole_extend_flags,
         )
         # Tail rows may read only from swa_replay_start (decoder + fold floor);
         # without this floor the layout stages never-written ring rows.
@@ -5186,7 +5213,21 @@ class DeepseekV4AscendAttnBackend(
             else:
                 seq_lens_cpu = seq_lens_cpu.int()
             actual_q_cpu = torch.cumsum(seq_lens_cpu, dim=0).int()
-            actual_q = actual_q_cpu.to(device)
+            if (
+                forward_batch.extend_seq_lens is not None
+                and forward_batch.extend_seq_lens.device == device
+            ):
+                actual_q = torch.cumsum(
+                    forward_batch.extend_seq_lens, dim=0, dtype=torch.int32
+                )
+            elif actual_q_cpu.numel() == 1:
+                actual_q = torch.full(
+                    (1,), int(actual_q_cpu[0]), dtype=torch.int32, device=device
+                )
+            else:
+                pin_q = actual_q_cpu.pin_memory()
+                fm._pinned_actual_q = pin_q
+                actual_q = pin_q.to(device, non_blocking=True)
             fm.actual_seq_lengths_q = actual_q
             fm.actual_seq_lengths_q_pa = torch.cat(
                 [torch.zeros(1, dtype=torch.int32, device=device), actual_q],
