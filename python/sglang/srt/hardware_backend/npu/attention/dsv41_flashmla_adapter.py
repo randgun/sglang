@@ -146,6 +146,12 @@ def dsv41_flashmla_decode(
         extra_indices_in_kvcache=extra_indices,
         extra_topk_length=extra_topk_length,
     )
+    from sglang.srt.environ import envs as _envs
+
+    if _envs.SGLANG_DSV41_FM_DEBUG.get():
+        # FMDBG(dsv41, temporary): same device-wide drain as the sparse-prefill
+        # path -- see the comment there.
+        torch.npu.synchronize()
     out = output[:, 0]
     if dump is not None:
         logger.info(
@@ -214,6 +220,14 @@ def dsv41_flashmla_sparse_prefill(
         attn_sink=sinks,
         topk_length=None,
     )
+    from sglang.srt.environ import envs as _envs
+
+    if _envs.SGLANG_DSV41_FM_DEBUG.get():
+        # FMDBG(dsv41, temporary): the wheel runs AscendC AIV sections on a
+        # private stream behind an event handshake. Drain the whole device so
+        # any still-in-flight internal-stream work lands before the caller
+        # frees / recycles tensor storage it may still address.
+        torch.npu.synchronize()
     if dump is not None:
         logger.info(
             "FMDBG spre t=%d width=%d neg1=%d rows_with=%d/%d kvsum=%.6e "
