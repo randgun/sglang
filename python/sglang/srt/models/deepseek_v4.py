@@ -3355,6 +3355,26 @@ class MQALayer(MqaAttentionBase):
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                 )
             o = o[:, tp_slice, :]
+        # FMDBG(dsv41, temporary): backend output as the caller sees it. pf.outsum
+        # is dumped inside the backend right before return; osum differing from
+        # outsum would mean a corruptor between the dump and here.
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_active,
+            fmdbg_sum,
+            logger as fmdbg_logger,
+        )
+
+        if (
+            o.shape[0] > 0
+            and forward_batch.forward_mode.is_extend()
+            and fmdbg_active("bko", budget=2500)
+        ):
+            fmdbg_logger.info(
+                "FMDBG bko L=%d t=%d osum=%.6e",
+                self.layer_id,
+                int(o.shape[0]),
+                fmdbg_sum(o),
+            )
         if self._can_use_v41f_wv_o_proj(
             o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
         ):
@@ -3370,6 +3390,17 @@ class MQALayer(MqaAttentionBase):
             inv_rope=inv_rope,
             wo_a_quant_freqs=wo_a_quant_freqs,
         )
+        if (
+            o.shape[0] > 0
+            and forward_batch.forward_mode.is_extend()
+            and fmdbg_active("woa", budget=2500)
+        ):
+            fmdbg_logger.info(
+                "FMDBG woa L=%d t=%d asum=%.6e",
+                self.layer_id,
+                int(o.shape[0]),
+                fmdbg_sum(o),
+            )
         return self._project_wo_b(o, defer_all_reduce)
 
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):

@@ -51,6 +51,27 @@ _is_gfx1250_supported = is_gfx1250_supported()
 
 def _prepare_ffn_input(layer, hidden_states, residual, post, comb, forward_batch):
     """Close attention and prepare the FFN with the platform's mHC policy."""
+    # FMDBG(dsv41, temporary): carried-state probe. asum (attention return)
+    # identical but hsum/rsum different => the HcState carried between layers
+    # was corrupted outside the attention block.
+    from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+        fmdbg_active,
+        fmdbg_sum,
+        logger as fmdbg_logger,
+    )
+
+    if forward_batch.forward_mode.is_extend() and fmdbg_active("pfi", budget=2500):
+        _hs = (
+            hidden_states.partial
+            if isinstance(hidden_states, AttnOutput)
+            else hidden_states
+        )
+        fmdbg_logger.info(
+            "FMDBG pfi L=%d hsum=%.6e rsum=%.6e",
+            layer.layer_id,
+            fmdbg_sum(_hs) if _hs is not None else 0.0,
+            fmdbg_sum(residual) if residual is not None else 0.0,
+        )
     if layer.use_fused_mhc_post_pre:
         post_attn_norm_weight = (
             layer._post_attention_layernorm_weight_bf16
@@ -314,6 +335,33 @@ class NonCudaDecoderMixin:
                 positions=positions,
                 forward_batch=forward_batch,
                 x_quant=x_quant,
+            )
+
+        # FMDBG(dsv41, temporary): attention-module return (post wo_a/wo_b).
+        # bko identical but asum different => the flip is in the wo_a (inverse
+        # RoPE inplace + mx quant + GEMM) / wo_b segment.
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_active,
+            fmdbg_sum,
+            logger as fmdbg_logger,
+        )
+
+        _aret = (
+            hidden_states.partial
+            if isinstance(hidden_states, AttnOutput)
+            else hidden_states
+        )
+        if (
+            _aret is not None
+            and _aret.shape[0] > 0
+            and forward_batch.forward_mode.is_extend()
+            and fmdbg_active("aret", budget=2500)
+        ):
+            fmdbg_logger.info(
+                "FMDBG aret L=%d t=%d asum=%.6e",
+                self.layer_id,
+                int(_aret.shape[0]),
+                fmdbg_sum(_aret),
             )
 
         del fused
