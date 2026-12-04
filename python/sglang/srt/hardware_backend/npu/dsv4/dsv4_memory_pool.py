@@ -1146,11 +1146,34 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         32 scale bytes in one kernel; the FlashMLA attention kernels consume
         these bytes directly. -1 slots are skipped by the kernel.
         """
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_active,
+            fmdbg_sum,
+            logger as fmdbg_logger,
+        )
         from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
             store_flashmla_kv,
         )
 
+        dump = None
+        if cache_2d.shape[0] >= 5 and fmdbg_active("w4", budget=3000):
+            slots64 = slot_mapping.to(torch.int64)
+            dump = (
+                int(cache_2d.shape[0]),
+                int((slots64 < 0).sum().item()),
+                int(slots64.max().item()) if slots64.numel() else -1,
+                fmdbg_sum(cache_2d),
+            )
         store_flashmla_kv(cache_2d, buf, slot_mapping)
+        if dump is not None:
+            flat8 = buf.view(torch.uint8).view(-1, buf.shape[-1])
+            fmdbg_logger.info(
+                "FMDBG w4 rows=%d neg=%d slotmax=%d cin=%.6e rback=%.6e",
+                *dump,
+                fmdbg_sum(
+                    flat8.index_select(0, slot_mapping.to(torch.int64).clamp_min(0))
+                ),
+            )
 
     def _write_dsv41_e8m0_kv(
         self,
@@ -1175,6 +1198,20 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         # scatter the compacted rows to their real slots.
         slots = slot_mapping.reshape(-1).to(torch.int64)
         valid = slots >= 0
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_active,
+            fmdbg_sum,
+            logger as fmdbg_logger,
+        )
+
+        dump = None
+        if rows >= 5 and fmdbg_active("w8", budget=2000):
+            dump = (
+                int(rows),
+                int((~valid).sum().item()),
+                int(slots.max().item()) if slots.numel() else -1,
+                fmdbg_sum(cache_2d),
+            )
         local = torch.where(
             valid,
             torch.arange(rows, dtype=slots.dtype, device=slots.device),
@@ -1193,6 +1230,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         words = raw[:, 512:544].contiguous().view(torch.uint16)
         exponents = (words.to(torch.int32) >> 7).to(torch.uint8)
         compact = torch.cat((raw[:, :512], exponents), dim=1)
+        expo_sum = fmdbg_sum(exponents) if dump is not None else None
         flat = buf.view(torch.uint8).view(-1, buf.shape[-1])
         # Fixed-shape scatter, mirroring _write_dsv41_bf16_rows: page zero is
         # reserved for padding, never live KV. Boolean-mask indexing resolves
@@ -1204,6 +1242,15 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             slots.clamp_min(0),
             torch.where(valid[:, None], compact, torch.zeros_like(compact)),
         )
+        if dump is not None:
+            fmdbg_logger.info(
+                "FMDBG w8 rows=%d neg=%d slotmax=%d cin=%.6e expo=%.0f "
+                "wrote=%.6e rback=%.6e",
+                *dump,
+                expo_sum,
+                fmdbg_sum(compact),
+                fmdbg_sum(flat.index_select(0, slots.clamp_min(0))),
+            )
 
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,

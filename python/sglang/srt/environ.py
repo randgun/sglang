@@ -1330,6 +1330,10 @@ class Envs:
     # row and a full 32-core Ascend 950; layers that own an indexer keep the
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
+    # Temporary FlashMLA accuracy debugging: dump per-forward FMDBG checksums
+    # of the A5 sparse-attention pipeline. Host-syncing; enable only on the
+    # no-graph debug stack. TODO(dsv41): remove before merge.
+    SGLANG_DSV41_FM_DEBUG = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.

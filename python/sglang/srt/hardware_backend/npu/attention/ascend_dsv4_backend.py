@@ -1856,7 +1856,29 @@ class LowRatioCompressAscendBackendMixin:
             )
             tables = page_table.index_select(0, req_rows).contiguous()
             idx = topk.view(t, 1, width)
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_active,
+            fmdbg_sum,
+        )
+
+        dump_phys = fmdbg_active("phys", budget=600)
+        pre_sum = fmdbg_sum(topk) if dump_phys else None
         convert_kv_index(idx, int(self.page_size) // ratio, lengths, tables)
+        if dump_phys:
+            logger.info(
+                "FMDBG phys r=%d t=%d bs=%d width=%d blk=%d pre=%.6e post=%.6e "
+                "neg1=%d len(s,max)=%d,%d",
+                ratio,
+                t,
+                bs,
+                width,
+                int(self.page_size) // ratio,
+                pre_sum,
+                fmdbg_sum(topk),
+                int((topk == -1).sum().item()),
+                int(lengths.sum().item()),
+                int(lengths.max().item()),
+            )
 
     def _dsv41_index_k_store(self, layer, latent) -> None:
         """Project, norm, RoPE and quantize the index K into the split index
@@ -2870,6 +2892,38 @@ class LowRatioCompressAscendBackendMixin:
             ).contiguous()
         else:
             kv_index = win_index.reshape(t, -1).contiguous()
+        from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+            fmdbg_active,
+            fmdbg_sum,
+        )
+
+        dump = None
+        if fmdbg_active("pf", budget=1500):
+            wl = fm.dsv41_win_topk_length[:t].reshape(-1)
+            cl = (
+                getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}")[:t].reshape(-1)
+                if compress_ratio > 0
+                else None
+            )
+            dump = (
+                int(layer.layer_id),
+                int(compress_ratio),
+                t,
+                int(forward_batch.batch_size),
+                int(win_size),
+                int(cmp_size),
+                int((kv_index == -1).sum().item()),
+                fmdbg_sum(fm.dsv41_win_sparse_indices[:t]),
+                (int(wl.sum().item()), int(wl.min().item()), int(wl.max().item())),
+                (
+                    (int(cl.sum().item()), int(cl.min().item()), int(cl.max().item()))
+                    if cl is not None
+                    else None
+                ),
+                fmdbg_sum(attention_q),
+                fmdbg_sum(kv[:win_size]),
+                fmdbg_sum(kv[win_size:]) if cmp_size else 0.0,
+            )
         out = dsv41_flashmla_sparse_prefill(
             attention_q,
             kv,
@@ -2886,6 +2940,14 @@ class LowRatioCompressAscendBackendMixin:
             dead = dead & (
                 getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}")[:t].reshape(-1)
                 == 0
+            )
+        if dump is not None:
+            logger.info(
+                "FMDBG pf L=%d r=%d t=%d bs=%d win=%d cmp=%d neg1=%d wisum=%.6e "
+                "wlen=%s clen=%s qsum=%.6e wkv=%.6e ckv=%.6e outsum=%.6e dead=%d",
+                *dump,
+                fmdbg_sum(out),
+                int(dead.sum().item()),
             )
         return out.masked_fill(dead[:, None, None], 0)
 

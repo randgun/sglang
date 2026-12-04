@@ -101,6 +101,32 @@ def dsv41_flashmla_decode(
     """
     module, FlashMLASchedMeta = _flash_mla()
     q, sinks, num_heads = _pad_attention_heads(q, 1, sinks)
+    from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+        fmdbg_active,
+        fmdbg_sum,
+    )
+
+    dump = None
+    if fmdbg_active("sdec", budget=240, every=61):
+        dump = (
+            int(q.shape[0]),
+            int(indices.shape[-1]),
+            int((indices == -1).sum().item()),
+            float(topk_length.to(torch.int64).sum().item()),
+            int(topk_length.min().item()),
+            int(topk_length.max().item()),
+            fmdbg_sum(k_cache),
+            (
+                int((extra_indices == -1).sum().item())
+                if extra_indices is not None
+                else -1
+            ),
+            (
+                float(extra_topk_length.to(torch.int64).sum().item())
+                if extra_topk_length is not None
+                else -1.0
+            ),
+        )
     output, _ = module.flash_mla_with_kvcache(
         q=q[:, None].contiguous(),
         k_cache=k_cache,
@@ -121,6 +147,13 @@ def dsv41_flashmla_decode(
         extra_topk_length=extra_topk_length,
     )
     out = output[:, 0]
+    if dump is not None:
+        logger.info(
+            "FMDBG sdec t=%d width=%d win_neg1=%d wlen(s,min,max)=%.0f,%d,%d "
+            "kcachesum=%.6e ex_neg1=%d ex_len=%.0f outsum=%.6e",
+            *dump,
+            fmdbg_sum(out),
+        )
     # A row with no live KV on either side has an undefined softmax; zero it
     # so padded / idle rows never leak NaNs into the projection. The mask
     # stays a device op (no host sync) so aclgraph can capture the call.
@@ -159,6 +192,20 @@ def dsv41_flashmla_sparse_prefill(
     padding = (-kv_index.shape[1]) % 128
     if padding:
         kv_index = torch.nn.functional.pad(kv_index, (0, padding), value=-1)
+    from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+        fmdbg_active,
+        fmdbg_sum,
+    )
+
+    dump = None
+    if fmdbg_active("spre", budget=1500):
+        dump = (
+            int(kv_index.shape[0]),
+            int(kv_index.shape[1]),
+            int((kv_index == -1).sum().item()),
+            int((kv_index == -1).any(-1).sum().item()),
+            fmdbg_sum(kv),
+        )
     output, _, _ = module.flash_mla_sparse_fwd(
         q,
         kv,
@@ -167,6 +214,14 @@ def dsv41_flashmla_sparse_prefill(
         attn_sink=sinks,
         topk_length=None,
     )
+    if dump is not None:
+        logger.info(
+            "FMDBG spre t=%d width=%d neg1=%d rows_with=%d/%d kvsum=%.6e "
+            "outsum=%.6e outabsmax=%.6e",
+            *dump,
+            fmdbg_sum(output),
+            float(output.to(torch.float32).abs().max().item()),
+        )
     return output[:, :num_heads]
 
 
