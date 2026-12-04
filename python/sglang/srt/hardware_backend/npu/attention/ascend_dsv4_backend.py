@@ -2989,6 +2989,22 @@ class LowRatioCompressAscendBackendMixin:
                 == 0
             )
         if dump is not None:
+            # FMDBG(dsv41, temporary): pfbar -- an ACL device barrier right
+            # after the vendored sparse-prefill calls. pre != post => a pending
+            # write was still in flight after the whole call window and only
+            # the ACL barrier releases it (torch's drain did not).
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_acl_barrier,
+            )
+
+            _pfbar = fmdbg_acl_barrier()
+            logger.info(
+                "FMDBG pfbar L=%d t=%d pre=%.6e post=%.6e",
+                layer_id,
+                t,
+                _pfbar[0],
+                _pfbar[1],
+            )
             logger.info(
                 "FMDBG pf L=%d r=%d t=%d bs=%d win=%d cmp=%d neg1=%d wisum=%.6e "
                 "wlen=%s clen=%s qsum=%.6e wkv=%.6e ckv=%.6e outsum=%.6e dead=%d "

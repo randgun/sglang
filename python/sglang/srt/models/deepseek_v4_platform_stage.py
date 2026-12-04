@@ -205,6 +205,25 @@ class NonCudaDecoderMixin:
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
+            # FMDBG(dsv41, temporary): bar1 -- land any work the NPU combine
+            # deferred (private stream) BEFORE the attention window; pre != post
+            # names the combine as the pending writer.
+            if forward_batch.forward_mode.is_extend():
+                from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                    fmdbg_acl_barrier,
+                    fmdbg_active,
+                    logger as _fmdbg_logger,
+                )
+
+                if fmdbg_active("rbar", budget=3000):
+                    _b1 = fmdbg_acl_barrier()
+                    _fmdbg_logger.info(
+                        "FMDBG bar1 L=%d t=%d pre=%.6e post=%.6e",
+                        self.layer_id,
+                        int(residual.shape[0]),
+                        _b1[0],
+                        _b1[1],
+                    )
             precomputed = state.stats
             state.release()
             del state
@@ -224,22 +243,29 @@ class NonCudaDecoderMixin:
             _fmdbg_t3 = None
             if forward_batch.forward_mode.is_extend():
                 from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                    fmdbg_acl_barrier,
                     fmdbg_active,
                     fmdbg_sum,
                     logger as _fmdbg_logger,
                 )
 
                 if fmdbg_active("rstack", budget=3000):
-                    # FMDBG(dsv41, temporary): T3 -- after the attention, right
-                    # before the post consumes the stack. A change vs T2
-                    # implicates the attention segment; a change here vs the
-                    # mpst rsum implicates the post prelude itself.
+                    # FMDBG(dsv41, temporary): T3/bar2 -- after the attention,
+                    # right before the post consumes the stack. The ACL barrier
+                    # lands any pending write here; pre != post means the write
+                    # was still in flight after the whole attention window and
+                    # only the ACL barrier releases it. Landing it BEFORE the
+                    # post consumes the stack is also the fix candidate.
                     _fmdbg_t3 = fmdbg_sum(residual)
+                    _b2 = fmdbg_acl_barrier()
                     _fmdbg_logger.info(
-                        "FMDBG rstack P=T3 L=%d t=%d ssum=%.6e",
+                        "FMDBG rstack P=T3 L=%d t=%d ssum=%.6e bar_pre=%.6e "
+                        "bar_post=%.6e",
                         self.layer_id,
                         int(residual.shape[0]),
                         _fmdbg_t3,
+                        _b2[0],
+                        _b2[1],
                     )
             _st = mhc.run_attn_post(
                 self.attn_hc,
@@ -289,6 +315,27 @@ class NonCudaDecoderMixin:
                 return_moe_output=fuse_all_reduce_mhc,
             )
             del x
+            # FMDBG(dsv41, temporary): bar3 -- land any pending write BEFORE the
+            # ffn post consumes this sublayer's stack; the handle must be
+            # re-published since run_attn_post returned a NEW residual tensor.
+            if forward_batch.forward_mode.is_extend():
+                from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                    fmdbg_acl_barrier,
+                    fmdbg_active,
+                    fmdbg_set_stack,
+                    logger as _fmdbg_logger,
+                )
+
+                if fmdbg_active("rbar", budget=3000):
+                    fmdbg_set_stack(residual)
+                    _b3 = fmdbg_acl_barrier()
+                    _fmdbg_logger.info(
+                        "FMDBG bar3 L=%d t=%d pre=%.6e post=%.6e",
+                        self.layer_id,
+                        int(residual.shape[0]),
+                        _b3[0],
+                        _b3[1],
+                    )
             _st = mhc.run_moe_post(
                 self.ffn_hc,
                 y,

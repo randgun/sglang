@@ -149,3 +149,29 @@ def fmdbg_stack_sum() -> float:
         return fmdbg_sum(_FMDBG_STACK[0])
     except Exception:
         return float("nan")
+
+
+_FMDBG_BARRIER_OK: list = []
+
+
+def fmdbg_acl_barrier() -> tuple:
+    """FMDBG(dsv41, temporary): sample the published stack, run an ACL device
+    barrier that torch's synchronize may not cover (the flash_mla wheel ships
+    AIV sections on a private stream), then sample again.
+
+    Returns (pre, post); (nan, nan) when FMDBG is disabled. pre != post names a
+    pending write that only the ACL barrier releases -- the red-handed catch
+    and, if placed before the post consumes the stack, the fix candidate."""
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_DSV41_FM_DEBUG.get() or not _FMDBG_STACK:
+        return (float("nan"), float("nan"))
+    pre = fmdbg_stack_sum()
+    try:
+        import acl
+
+        acl.rt.synchronize_device()
+    except Exception:
+        torch.npu.synchronize()
+    post = fmdbg_stack_sum()
+    return (pre, post)
