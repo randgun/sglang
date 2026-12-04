@@ -1791,13 +1791,20 @@ class LowRatioCompressAscendBackendMixin:
         if is_npu_arch35():
             # FlashMLA consumes physical pool slots: rewrite in place right
             # where QLI produced them, inheriting the capture topology.
-            self._dsv41_physicalize_cmp_indices(topk, ratio, forward_batch)
+            self._dsv41_physicalize_cmp_indices(
+                topk, ratio, forward_batch, layer_id=layer.layer_id
+            )
         setattr(fm, f"c{ratio}_topk_indices", topk)
         # No indexer-topk capture: the capturer is sized from ratio-4 layers,
         # which V4.1 has none of, and compress_layer_id collides across ratios.
 
     def _dsv41_physicalize_cmp_indices(
-        self, topk: torch.Tensor, ratio: int, forward_batch: ForwardBatch
+        self,
+        topk: torch.Tensor,
+        ratio: int,
+        forward_batch: ForwardBatch,
+        *,
+        layer_id: int = -1,
     ) -> None:
         """Rewrite QLI's compressed logical indices into physical pool slots.
 
@@ -1866,8 +1873,9 @@ class LowRatioCompressAscendBackendMixin:
         convert_kv_index(idx, int(self.page_size) // ratio, lengths, tables)
         if dump_phys:
             logger.info(
-                "FMDBG phys r=%d t=%d bs=%d width=%d blk=%d pre=%.6e post=%.6e "
+                "FMDBG phys L=%d r=%d t=%d bs=%d width=%d blk=%d pre=%.6e post=%.6e "
                 "neg1=%d len(s,max)=%d,%d",
+                layer_id,
                 ratio,
                 t,
                 bs,
@@ -2899,6 +2907,11 @@ class LowRatioCompressAscendBackendMixin:
 
         dump = None
         if fmdbg_active("pf", budget=1500):
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_canary_safe,
+            )
+
+            fmdbg_canary_safe("pf")
             wl = fm.dsv41_win_topk_length[:t].reshape(-1)
             cl = (
                 getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}")[:t].reshape(-1)

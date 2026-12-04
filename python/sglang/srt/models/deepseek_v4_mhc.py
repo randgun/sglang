@@ -695,6 +695,7 @@ def post(
                 fmdbg_is_extend,
                 fmdbg_once,
                 fmdbg_sum,
+                fmdbg_canary_safe,
                 logger as fmdbg_logger,
             )
 
@@ -706,6 +707,7 @@ def post(
                 # o1 != o2 => nondeterministic execution (kernel-internal or a
                 # concurrent writer landing inside the call window).
                 _mhc_post_op = torch.ops.cann_ops_transformer.mhc_post
+                fmdbg_canary_safe("mpst")
                 out1 = _mhc_post_op(residual, comb, x, post_mix)
                 out2 = _mhc_post_op(residual, comb, x, post_mix)
                 fmdbg_logger.info(

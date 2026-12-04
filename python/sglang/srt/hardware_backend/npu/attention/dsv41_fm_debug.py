@@ -71,3 +71,59 @@ def fmdbg_sum(t: torch.Tensor) -> float:
     if t.dtype.is_floating_point:
         return float(t.to(torch.float32).sum().item())
     return float(t.to(torch.int64).sum().item())
+
+
+_FMDBG_CANARIES: list = []
+
+
+def fmdbg_canary(tag: str) -> None:
+    """FMDBG(dsv41, temporary): wild-write canary.
+
+    Lazily allocates 8 x 256MB int32 sentinels that no legitimate code ever
+    touches, then re-verifies their exact sums at every probe call. A flip
+    proves something in this process wrote through a wild / garbage-offset
+    device address landing in a large live allocation; no flip while the
+    stomps continue means the writer used valid-but-stale or aliased
+    pointers (allocator-reuse race) instead. Call only from probe sites
+    (same host-sync cost class as the checksum dumps themselves).
+    """
+    global _FMDBG_CANARIES
+    if not _FMDBG_CANARIES:
+        try:
+            for i in range(8):
+                t = torch.empty(
+                    64 * 1024 * 1024, dtype=torch.int32, device="npu"
+                )
+                t.fill_(i + 1)
+                _FMDBG_CANARIES.append((i, t, i + 1))
+            torch.npu.synchronize()
+            logger.info("FMDBG canary init: 8 x 256MB int32 sentinels live")
+        except Exception as e:  # out of memory: disable quietly
+            logger.info("FMDBG canary init failed, disabled: %r", e)
+            _FMDBG_CANARIES = []
+            return
+    for i, t, magic in _FMDBG_CANARIES:
+        got = int(t.sum().item())
+        want = magic * t.numel()
+        if got != want:
+            logger.error(
+                "FMDBG canary FLIP tag=%s idx=%d want=%d got=%d delta=%d",
+                tag, i, want, got, got - want,
+            )
+            t.fill_(magic)  # re-arm so the next probe sees a clean slate
+    torch.npu.synchronize()
+
+
+_FMDBG_CANARY_BROKEN: set = set()
+
+
+def fmdbg_canary_safe(tag: str) -> None:
+    """fmdbg_canary with one-shot failure isolation for probe sites that must
+    never break serving."""
+    if tag in _FMDBG_CANARY_BROKEN:
+        return
+    try:
+        fmdbg_canary(tag)
+    except Exception as e:
+        _FMDBG_CANARY_BROKEN.add(tag)
+        logger.info("FMDBG canary %s disabled after: %r", tag, e)
