@@ -8,7 +8,7 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
 
 def prepare_c2_projection(compressor):
-    if not is_npu_arch35() or compressor.use_fused_gate:
+    if compressor is None or not is_npu_arch35() or compressor.use_fused_gate:
         return
     gate, kv = compressor.wgate.weight, compressor.wkv.weight
     if (
