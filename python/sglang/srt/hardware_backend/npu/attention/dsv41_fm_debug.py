@@ -73,6 +73,28 @@ def fmdbg_sum(t: torch.Tensor) -> float:
     return float(t.to(torch.int64).sum().item())
 
 
+def fmdbg_stat(t: torch.Tensor) -> tuple:
+    """FMDBG(dsv41, temporary): (sum, absmax, min) content stats.
+
+    A plain sum can mask localized corruption through sign cancellation, so
+    every cross-version diff site also records absmax (hard-zero stomps show
+    absmax == 0) and min. Host-syncing, debug only.
+    """
+    if t.dtype.is_floating_point:
+        f = t.to(torch.float32)
+        return (
+            float(f.sum().item()),
+            float(f.abs().max().item()),
+            float(f.min().item()),
+        )
+    i = t.to(torch.int64)
+    return (
+        float(i.sum().item()),
+        float(i.abs().max().item()),
+        float(i.min().item()),
+    )
+
+
 _FMDBG_CANARIES: list = []
 
 
@@ -164,7 +186,7 @@ def fmdbg_acl_barrier() -> tuple:
     and, if placed before the post consumes the stack, the fix candidate."""
     from sglang.srt.environ import envs
 
-    if not envs.SGLANG_DSV41_FM_DEBUG.get() or not _FMDBG_STACK:
+    if not envs.SGLANG_DSV41_FM_DEBUG.get():
         return (float("nan"), float("nan"))
     pre = fmdbg_stack_sum()
     try:

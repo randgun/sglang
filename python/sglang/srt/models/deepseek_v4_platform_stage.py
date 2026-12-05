@@ -190,7 +190,7 @@ class NonCudaDecoderMixin:
                     logger as _fmdbg_logger,
                 )
 
-                if fmdbg_active("rstack", budget=3000):
+                if fmdbg_active("rstack", budget=4500):
                     from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
                         fmdbg_set_stack,
                     )
@@ -212,17 +212,27 @@ class NonCudaDecoderMixin:
                 from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
                     fmdbg_acl_barrier,
                     fmdbg_active,
+                    fmdbg_sum,
                     logger as _fmdbg_logger,
                 )
 
                 if fmdbg_active("rbar", budget=3000):
                     _b1 = fmdbg_acl_barrier()
+                    # FMDBG(dsv41, temporary): pm1 -- post_mix checksum right
+                    # after the combine (state.stats[1]). vs mpst psum brackets
+                    # the post_mix zeroing to inside the attention window.
+                    _pm1 = (
+                        fmdbg_sum(state.stats[1])
+                        if state.stats is not None
+                        else float("nan")
+                    )
                     _fmdbg_logger.info(
-                        "FMDBG bar1 L=%d t=%d pre=%.6e post=%.6e",
+                        "FMDBG bar1 L=%d t=%d pre=%.6e post=%.6e pm1=%.6e",
                         self.layer_id,
                         int(residual.shape[0]),
                         _b1[0],
                         _b1[1],
+                        _pm1,
                     )
             precomputed = state.stats
             state.release()
@@ -249,23 +259,27 @@ class NonCudaDecoderMixin:
                     logger as _fmdbg_logger,
                 )
 
-                if fmdbg_active("rstack", budget=3000):
+                if fmdbg_active("rstack", budget=4500):
                     # FMDBG(dsv41, temporary): T3/bar2 -- after the attention,
-                    # right before the post consumes the stack. The ACL barrier
-                    # lands any pending write here; pre != post means the write
-                    # was still in flight after the whole attention window and
-                    # only the ACL barrier releases it. Landing it BEFORE the
-                    # post consumes the stack is also the fix candidate.
+                    # right before the post consumes the stack. Two ACL
+                    # barriers back-to-back: if the pending write enqueues
+                    # while the first barrier drains (phase1 completion
+                    # triggers the enqueue), the second barrier catches it
+                    # red-handed. Then T4 (after the post returns) tells
+                    # whether the write landed before the post's read.
                     _fmdbg_t3 = fmdbg_sum(residual)
                     _b2 = fmdbg_acl_barrier()
+                    _b2b = fmdbg_acl_barrier()
                     _fmdbg_logger.info(
                         "FMDBG rstack P=T3 L=%d t=%d ssum=%.6e bar_pre=%.6e "
-                        "bar_post=%.6e",
+                        "bar_post=%.6e bar2_pre=%.6e bar2_post=%.6e",
                         self.layer_id,
                         int(residual.shape[0]),
                         _fmdbg_t3,
                         _b2[0],
                         _b2[1],
+                        _b2b[0],
+                        _b2b[1],
                     )
             _st = mhc.run_attn_post(
                 self.attn_hc,
@@ -277,6 +291,25 @@ class NonCudaDecoderMixin:
                 precomputed=precomputed,
                 layer_id=self.layer_id,
             )
+            if forward_batch.forward_mode.is_extend():
+                from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                    fmdbg_active,
+                    fmdbg_stack_sum,
+                    logger as _fmdbg_logger,
+                )
+
+                if fmdbg_active("rstack", budget=4500):
+                    # FMDBG(dsv41, temporary): T4 -- the SAME stack handle right
+                    # after the post returned. T3/bar2 old + T4 new => the
+                    # rewrite landed inside the post window (between the last
+                    # barrier and the post's read); T4 old => the post consumed
+                    # the raw stack (bad-text signature in earlier runs).
+                    _fmdbg_logger.info(
+                        "FMDBG rstack P=T4 L=%d t=%d ssum=%.6e",
+                        self.layer_id,
+                        int(residual.shape[0]),
+                        fmdbg_stack_sum(),
+                    )
             # FMDBG(dsv41, temporary): the post's output streams. wob identical +
             # tri identical + ssum different => torch.ops.cann_ops_transformer
             # .mhc_post is the non-deterministic kernel.
@@ -323,18 +356,22 @@ class NonCudaDecoderMixin:
                     fmdbg_acl_barrier,
                     fmdbg_active,
                     fmdbg_set_stack,
+                    fmdbg_sum,
                     logger as _fmdbg_logger,
                 )
 
                 if fmdbg_active("rbar", budget=3000):
                     fmdbg_set_stack(residual)
                     _b3 = fmdbg_acl_barrier()
+                    # FMDBG(dsv41, temporary): pm3 -- the ffn segment's
+                    # post_mix (precomputed[1]) right before moe_post.
                     _fmdbg_logger.info(
-                        "FMDBG bar3 L=%d t=%d pre=%.6e post=%.6e",
+                        "FMDBG bar3 L=%d t=%d pre=%.6e post=%.6e pm3=%.6e",
                         self.layer_id,
                         int(residual.shape[0]),
                         _b3[0],
                         _b3[1],
+                        fmdbg_sum(precomputed[1]),
                     )
             _st = mhc.run_moe_post(
                 self.ffn_hc,
@@ -547,7 +584,11 @@ class NonCudaDecoderMixin:
             and forward_batch.forward_mode.is_extend()
             and fmdbg_active("moe", budget=2500)
         ):
-            fmdbg_in = (int(hidden_states.shape[0]), fmdbg_sum(hidden_states))
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_stat,
+            )
+
+            fmdbg_in = (int(hidden_states.shape[0]),) + fmdbg_stat(hidden_states)
         prepared = MoeRowTransport(
             self.mlp,
             hidden_states,
@@ -573,12 +614,22 @@ class NonCudaDecoderMixin:
             )
         prepared.input = None
         if fmdbg_in is not None and isinstance(hidden_states, torch.Tensor):
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_stat,
+            )
+
+            _os, _oa, _on = fmdbg_stat(hidden_states)
             fmdbg_logger.info(
-                "FMDBG moe L=%d t=%d insum=%.6e outsum=%.6e",
+                "FMDBG moe L=%d t=%d insum=%.6e inabs=%.6e inmin=%.6e"
+                " outsum=%.6e outabs=%.6e outmin=%.6e",
                 self.layer_id,
                 fmdbg_in[0],
                 fmdbg_in[1],
-                fmdbg_sum(hidden_states),
+                fmdbg_in[2],
+                fmdbg_in[3],
+                _os,
+                _oa,
+                _on,
             )
         return prepared.return_output(hidden_states)
 

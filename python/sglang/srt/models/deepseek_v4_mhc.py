@@ -602,6 +602,25 @@ def _npu_combine_premix(
         impl=impl,
     )
     state.stats = (pre, post_mix, comb)
+    # FMDBG(dsv41, temporary): pm0 -- the freshest possible post_mix checksum,
+    # immediately at the pre op's return. Compared against bar1's pm1 and the
+    # post's psum to bracket when the post_mix zeros appear.
+    from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+        fmdbg_active,
+        fmdbg_is_extend,
+        fmdbg_sum,
+        logger as _fmdbg_logger,
+    )
+
+    if fmdbg_is_extend() and fmdbg_active("mpre", budget=4000):
+        _fmdbg_logger.info(
+            "FMDBG mpre t=%d ysum=%.6e pm0=%.6e cb0=%.6e pr0=%.6e",
+            int(x.shape[0]),
+            fmdbg_sum(y),
+            fmdbg_sum(post_mix),
+            fmdbg_sum(comb),
+            fmdbg_sum(pre),
+        )
     return hc.norm(y)
 
 
@@ -700,6 +719,21 @@ def post(
             )
 
             fmdbg_once("mhmpost", "arch35 torch.ops.cann_ops_transformer.mhc_post")
+            # FMDBG(dsv41, temporary): full-device drain immediately before the
+            # post consumes comb/post_mix. The flashmla wheel runs AscendC AIV
+            # sections on a private stream behind an event handshake, so the
+            # drains at the flashmla call sites can fire while that work is
+            # still event-gated; the comb/pre zero-stomps only ever appear in
+            # the attention segment. A drain here fences everything whose
+            # event fired inside the attention window: deaths vanishing with
+            # postbar (but not qsbar) pins the writer to deferred private-
+            # stream work rather than QSLI.
+            from sglang.srt.hardware_backend.npu.attention.dsv41_fm_debug import (
+                fmdbg_active as _fmdbg_active,
+            )
+
+            if fmdbg_is_extend() and _fmdbg_active("postbar", budget=2500):
+                torch.npu.synchronize()
             if fmdbg_is_extend() and fmdbg_active("mpst", budget=2500):
                 # FMDBG(dsv41, temporary): red-handed probe. Checksum the four
                 # inputs immediately before the op, call the vendor kernel twice
@@ -719,9 +753,13 @@ def post(
                 _o3 = fmdbg_sum(out1)
                 _r2 = fmdbg_sum(residual)
                 _x2 = fmdbg_sum(x)
+                # FMDBG(dsv41, temporary): pm2 -- post_mix re-read AFTER the op.
+                # psum=0 but pm2!=0 => the post_mix write landed DURING the post
+                # window (too late for this call, in time for the next).
+                _pm2 = fmdbg_sum(post_mix)
                 fmdbg_logger.info(
                     "FMDBG mpst t=%d rsum=%.6e csum=%.6e xsum=%.6e psum=%.6e "
-                    "o1=%.6e o2=%.6e o3=%.6e r2=%.6e x2=%.6e",
+                    "o1=%.6e o2=%.6e o3=%.6e r2=%.6e x2=%.6e pm2=%.6e",
                     int(residual.shape[0]),
                     fmdbg_sum(residual),
                     fmdbg_sum(comb),
@@ -732,6 +770,7 @@ def post(
                     _o3,
                     _r2,
                     _x2,
+                    _pm2,
                 )
                 return out1
             return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post_mix)
