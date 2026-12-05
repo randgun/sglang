@@ -2,7 +2,7 @@ import logging
 
 import torch
 
-from sglang.srt.hardware_backend.npu.tilelang_dispatch import get_sglang_tilelang_op
+from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import get_sglang_tilelang_op
 
 logger = logging.getLogger(__name__)
 
