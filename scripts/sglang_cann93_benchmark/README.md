@@ -64,6 +64,40 @@ bash run_sweep.sh single \
 
 单机 NPU 跑分时，设置 `P8_CPU_LAYOUT` 会默认选择 `--affinity local12`。按本机 NPU 的逻辑顺序填写每个 worker 的 12 个连续 CPU 编号，用分号分隔。各组必须互斥，且在启动进程的 CPU 掩码内。worker 启动日志中的 `steady-prefill: NPU ... PID ... CPUs ...` 会打印实际继承的掩码。用 `--affinity default` 可以关闭这项配置。
 
+### 8K 单块 DeepGEMM 的同步与精度回归
+
+在单机 DP8/EP8/CP1、每 rank 8,192 个新算 token、Overlap Schedule 开启的 Prefill 对照中，`--coarse-war-barrier` 为这次 worker 启动设置 `SGLANG_ENABLE_WAR_BARRIER=1` 和 `SGLANG_FORCE_COARSE_WAR_BARRIER=1`。调度流在设备端等待前向流，防止下一批写入时上一批仍在读取共享数据。已有分块容量、模型配置和是否使用独立专家布局由调用方设置。对照时固定模型、专家布局、软件版本和其他性能开关。
+
+从仓库根目录执行。事先设置本机的 `MODEL_PATH`、`P8_CPU_LAYOUT`，并装好 DeepGEMM 和 CANN 9.3。如果两臂使用定制专家分布，用相同的 `-- --init-expert-location <file>` 放在各自命令末尾。
+
+```bash
+source scripts/sglang_cann93_benchmark/run_sweep.sh env
+unset PROFILE SGLANG_ENABLE_WAR_BARRIER SGLANG_FORCE_COARSE_WAR_BARRIER
+export SGLANG_ZERO_OVERHEAD_SCHEDULING=1
+
+bench=(
+  python3 scripts/sglang_cann93_benchmark/benchmark.py
+  --model-path "$MODEL_PATH" --ep 8 --attn-dp-size 8 --cp 1
+  --context_length 131072 --cached_tokens 126976 --non_cached_tokens 4096
+  --chunksize 8192 --moe-provider deepgemm --force_load_balance
+  --ep-num-redundant-experts 32 --no-enable-eplb --affinity local12
+  --mem-fraction-static 0.87 --max-total-tokens 196608 --yoco_clip 140
+)
+
+# 确认原生参数和两个 WAR 变量后再启动设备。
+"${bench[@]}" --coarse-war-barrier --check
+"${bench[@]}" --coarse-war-barrier --num-requests 128 --warmup-steps 5 \
+  --measure-steps 10 --run-dir runs/war8k-throughput
+
+# 分开两次启动做精度对照。参考应使用同版本的已验证实现。
+# 若参考用本分支的两块 4096 运行，替换其 MoE 分块配置，保留同一批输入。
+"${bench[@]}" --coarse-war-barrier --first-token-audit --num-requests 24 \
+  --run-dir runs/war8k-audit
+cmp runs/reference-audit/first-token-audit.json runs/war8k-audit/first-token-audit.json
+```
+
+`--first-token-audit` 使用相同的稳态请求生成和前缀预热逻辑，并改为 greedy 采样。每条请求写入输入哈希、首 token 和有序 Top-5 logprob。请求缺失、重复、cache 长度不符或 Top-5 不完整时会报错。两份文件只有在所有请求记录一致时才通过 `cmp`，审计运行不产生吞吐汇总。
+
 - **Profiling 调用栈控制（100% 对齐 `sglang.benchmark` 行为）**：
   - **完全不带任何调用栈（去掉 Python 栈 + 去掉 PyTorch `aten::*` 栈，仅保留 NPU Stream + CANN）**：传 `--profile --profile-activities GPU`（或 `NPU`，简写 `--profile-npu-only`；叠加 `--profiler-level level0` 或 `--profile-lite` 则连 CANN 层也最精简）。
   - **不带 Python 源码栈、仅保留 PyTorch 算子下发与 `torch_to_npu` 连线**：传 `SGLANG_PROFILE_WITH_STACK=0` + `--profile --profile-activities CPU GPU`（或 `--no-profile-with-stack`）。

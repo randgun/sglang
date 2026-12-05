@@ -19,6 +19,7 @@ from _config import DEFAULT_MODEL_NAME, build_offline_throughput_argv, setup_com
 from _launch import format_offline_cmd, run_offline_throughput
 
 PAGE_SIZE = 128
+WAR_ENV = ("SGLANG_ENABLE_WAR_BARRIER", "SGLANG_FORCE_COARSE_WAR_BARRIER")
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -297,6 +298,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tracing_path", default=Path("tracing"), type=Path, metavar="DIR")
     parser.add_argument("--result_jsonl", "--result-jsonl", dest="result_jsonl", default=None, type=Path, metavar="FILE")
     parser.add_argument("--bench_seed", "--bench-seed", dest="bench_seed", default=42, type=int)
+    parser.add_argument(
+        "--coarse-war-barrier",
+        action="store_true",
+        help="Use the forward-stream WAR barrier in the 8K Ascend DeepGEMM Prefill benchmark",
+    )
+    parser.add_argument(
+        "--first-token-audit",
+        action="store_true",
+        help="Run greedy first-token regression and save first-token-audit.json in --run-dir",
+    )
     parser.add_argument("--check", action="store_true", help="Dry-run command & config resolution without starting NPU workers")
     parser.add_argument("extra_argv", nargs=argparse.REMAINDER)
     return parser
@@ -428,7 +439,8 @@ def _print_summary(
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
     extra_argv = args.extra_argv[1:] if args.extra_argv[:1] == ["--"] else args.extra_argv
     profiling_enabled = args.profile or _env_bool("PROFILE", False) or bool(args.profile_steps)
 
@@ -503,6 +515,21 @@ def main() -> None:
 
     disable_overlap = not _env_bool("SGLANG_ZERO_OVERHEAD_SCHEDULING", _env_bool("DEEPINFER_ZERO_OVERHEAD_SCHEDULING", True))
     effective_moe_provider = "deepmegamoe" if args.enable_deepmegamoe else args.moe_provider
+    if args.coarse_war_barrier and (
+        disable_overlap
+        or "--disable-overlap-schedule" in extra_argv
+        or effective_moe_provider not in ("deepgemm", "deepmegamoe")
+        or (num_nodes, ep_size, dp_size, cp_size, chunksize) != (1, 8, 8, 1, 8192)
+    ):
+        parser.error(
+            "--coarse-war-barrier requires single-node 8K DP8/EP8/CP1 DeepGEMM with overlap"
+        )
+    if args.first_token_audit:
+        if args.run_dir is None or profiling_enabled or args.result_jsonl is not None:
+            parser.error(
+                "--first-token-audit requires --run-dir and a standalone unprofiled run"
+            )
+        extra_argv = [*extra_argv, "--first-token-audit"]
 
     profile_steps = (
         args.profile_steps
@@ -522,6 +549,12 @@ def main() -> None:
         profiler_level=profiler_level,
         profile_memory=args.profile_memory,
     )
+    if args.coarse_war_barrier:
+        # The scheduler reads these in the worker subprocess. Set both before
+        # printing --check so the displayed values match what workers inherit.
+        for name in WAR_ENV:
+            os.environ[name] = "1"
+    war_env = {name: os.environ[name] for name in WAR_ENV if name in os.environ}
 
     stamp = os.environ.get("RUN_TIMESTAMP") or datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -585,6 +618,7 @@ def main() -> None:
                         "mode": mode,
                         "command": format_offline_cmd(offline_argv),
                         "offline_argv": offline_argv,
+                        "war_env": war_env,
                     },
                     indent=2,
                 )
@@ -607,8 +641,13 @@ def main() -> None:
             f"force_lb={args.force_load_balance}, profile={prof_desc}",
             flush=True,
         )
+        if war_env:
+            print(f"Worker WAR environment: {json.dumps(war_env)}", flush=True)
 
         run_offline_throughput(offline_argv)
+        if args.first_token_audit:
+            print(f"Greedy first-token audit: {run_dir / 'first-token-audit.json'}", flush=True)
+            return
 
         res_path = run_dir / "result.json"
         raw_result = json.loads(res_path.read_text(encoding="utf-8"))
