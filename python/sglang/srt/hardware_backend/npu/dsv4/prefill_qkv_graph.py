@@ -83,10 +83,13 @@ class PrefillQueryGraph:
         ):
             return None
         stream = torch.npu.current_stream(x.device)
+        # All layer graphs for this row count write the same output buffers.
+        # A different stream could replay before the previous consumer finishes.
         if self.main_stream is not None and stream != self.main_stream:
             return None
         if self.main_stream is None:
             self.main_stream = stream
+        # Let this layer initialize its eager kernels before capturing their launches.
         if layer_id not in self.warmed:
             self.warmed.add(layer_id)
             return None
@@ -94,8 +97,7 @@ class PrefillQueryGraph:
             forward_batch, positions, x.dtype, inverse=False
         )
         if self.static_x is None:
-            # The first eligible call warms eager kernels on the forward stream.
-            # Only provision graph resources when a layer returns for capture.
+            # Allocate once per row count. Each layer captures its own weights.
             self.side_stream = torch.npu.Stream(device=x.device)
             self.pool = torch.npu.graph_pool_handle()
             self.static_x = torch.empty_like(x)
