@@ -2303,6 +2303,9 @@ class LowRatioCompressAscendBackendMixin:
             kv_lens=kv_lens,
             positions=forward_batch.positions.reshape(-1),
             batch_size=int(forward_batch.batch_size),
+            needs_candidate_metadata=self._dsv41_needs_candidate_metadata(
+                forward_batch
+            ),
         )
         kept: dict = {}
         for key, value in out.items():
@@ -2321,6 +2324,7 @@ class LowRatioCompressAscendBackendMixin:
         kv_lens: torch.Tensor,
         positions: torch.Tensor,
         batch_size: int,
+        needs_candidate_metadata: bool = True,
     ) -> dict:
         """Build the QLI/QSLI/candidate dispatch tables from explicit tensors.
 
@@ -2331,7 +2335,7 @@ class LowRatioCompressAscendBackendMixin:
         """
         ds41 = _ds41_ops()
         out: dict = {}
-        for ratio in self._dsv41_low_ratios():
+        for ratio in self._dsv41_plain_qli_ratios():
             cmp_lens = (kv_lens // ratio).to(torch.int32)
             out[f"c{ratio}a_qli_metadata"] = ds41.quant_lightning_indexer_metadata_dsl(
                 cu_seqlens_q=cu_seqlens_q,
@@ -2351,6 +2355,10 @@ class LowRatioCompressAscendBackendMixin:
                 layout_q="TND",
                 layout_k="PA_BBND",
             )
+        if not needs_candidate_metadata:
+            # The full prefill chunk only runs the layers before the candidate
+            # source; its candidate/QSLI tables would be pure dead compute.
+            return out
         candidate_ratio = self._dsv41_candidate_ratio()
         if candidate_ratio is None:
             return out
@@ -2858,7 +2866,11 @@ class LowRatioCompressAscendBackendMixin:
             return attn_out
         if not self.use_dsv41_flashmla:
             return self._dsv41_mqsmla_attention(
-                q, layer, forward_batch, attn_sink, compress_ratio,
+                q,
+                layer,
+                forward_batch,
+                attn_sink,
+                compress_ratio,
                 **({"out": out} if out is not None else {}),
             )
         # A5 FlashMLA: decode/verify flatten the query rows into the paged
@@ -3295,6 +3307,46 @@ class LowRatioCompressAscendBackendMixin:
         if topk is None:
             topk = getattr(fm, f"c{ratio}_topk_indices", None)
         return topk
+
+    def _dsv41_plain_qli_ratios(self) -> list:
+        """Ratios whose QLI source layer consumes the plain per-ratio table.
+
+        The candidate source publishes candidate blocks (its own table) and the
+        source layers after it rescore through QSLI, so neither reads
+        ``c{ratio}a_qli_metadata``. Building it per low ratio regardless is dead
+        device work on every step (an AI-Core metadata kernel each).
+        """
+        index_sources = getattr(self, "_dsv41_index_source_layers", ())
+        if not index_sources:
+            return self._dsv41_low_ratios()
+        candidate_source = self._dsv41_candidate_source_layer
+        ratios: list = []
+        for layer_id in index_sources:
+            if candidate_source >= 0 and layer_id >= candidate_source:
+                continue
+            if not (0 <= layer_id < len(self._dsv4_compress_ratios)):
+                continue
+            ratio = self._dsv4_compress_ratios[layer_id]
+            if ratio in (1, 2) and ratio not in ratios:
+                ratios.append(ratio)
+        return ratios
+
+    def _dsv41_needs_candidate_metadata(self, forward_batch: ForwardBatch) -> bool:
+        """Whether this build serves a layer that reads the candidate/QSLI tables.
+
+        Decode and target verify always can (the candidate source and its
+        rescorers are in every batch). For prefill, the tail metadata is the
+        build that reaches the candidate source, so the full chunk may skip
+        those tables -- unless this step has no tail at all and the full
+        metadata has to serve the late layers itself.
+        """
+        mode = forward_batch.forward_mode
+        if mode.is_decode() or mode.is_target_verify():
+            return True
+        if getattr(self.forward_metadata, "dsv41_win_floor", None) is not None:
+            # This is the tail build; it always serves the candidate source.
+            return True
+        return getattr(self, "tail_forward_metadata", None) is None
 
     def _dsv41_candidate_ratio(self) -> Optional[int]:
         """The compression ratio of the layer that publishes candidate blocks."""
@@ -5709,14 +5761,14 @@ class DeepseekV4AscendAttnBackend(
     def _init_extend_and_tail_metadata(
         self, forward_batch: ForwardBatch, *, for_prefill_graph_refresh: bool = False
     ) -> None:
-        self.forward_metadata = self._build_npu_forward_metadata(
-            forward_batch, for_prefill_graph_refresh=for_prefill_graph_refresh
-        )
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
             and forward_batch.forward_mode.is_extend_without_speculative()
             else None
+        )
+        self.forward_metadata = self._build_npu_forward_metadata(
+            forward_batch, for_prefill_graph_refresh=for_prefill_graph_refresh
         )
         # Building the tail metadata activates its request-window layout as a
         # side effect; rebind the full one before any layer's SWA prewrite.

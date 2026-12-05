@@ -1331,6 +1331,11 @@ class Envs:
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
+    # kernel was validated on decode/verify shapes and tiles rows, so a prefill
+    # chunk up to this many tokens runs it too. Larger chunks keep the unfused
+    # reference path.
+    SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS = EnvInt(4096)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
