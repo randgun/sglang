@@ -643,8 +643,6 @@ class Scheduler(
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
             time.sleep(t)
 
-        self.maybe_init_hccl_dp_prewarm()
-
         # Init cache and memory pool
         self.init_kv_event_lora_names()
         result = kv_cache_builder.build_kv_cache(
@@ -1230,6 +1228,8 @@ class Scheduler(
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
         self.init_all_attention_backends()
+        # HCCL must initialize before graph warmup first runs custom AiCPU metadata.
+        self.maybe_init_hccl_dp_prewarm()
         self.init_all_cuda_graphs()
 
         model_runner = self.tp_worker.model_runner

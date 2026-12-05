@@ -387,9 +387,13 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             effective_n_per_batch=effective_n,
         )
 
-    def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
-        super().init_forward_metadata(forward_batch)
+    def init_forward_metadata(
+        self, forward_batch: ForwardBatch, *, publish_read_done: bool = True
+    ) -> None:
+        super().init_forward_metadata(forward_batch, publish_read_done=False)
         self._initialize_dsa_metadata(forward_batch)
+        if self.shared_read_enabled and publish_read_done:
+            self._publish_eager_shared_read_done(forward_batch)
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False

@@ -18,6 +18,7 @@ from sgl_kernel_npu.operators import mem_cache as npu_cache_ops
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
+from sglang.srt.configs.model_config import is_deepseek_v4
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
@@ -38,6 +39,7 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_row_loc,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     LateLayerTail,
@@ -55,7 +57,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
     read_ragged_verify_mode,
@@ -4065,6 +4067,43 @@ class DeepseekV4AscendAttnBackend(
                 "and attention stay at eager breaks."
             )
 
+    def _supports_shared_read(self, model_runner: ModelRunner) -> bool:
+        return (
+            self._supports_shared_read_metadata(model_runner)
+            and envs.SGLANG_ENABLE_WAR_BARRIER.get()
+            and not get_schedule().disable_overlap_schedule
+        )
+
+    def _supports_shared_read_metadata(self, model_runner: ModelRunner) -> bool:
+        # V4.1 is not classified as DSA by ``is_deepseek_dsa``; its low-ratio
+        # metadata is refreshed before/inside replay, so it still qualifies.
+        if model_runner.req_to_token_pool.holds_state_slots:
+            return False
+        if not model_runner.spec_algorithm.is_dspark():
+            return True
+        if model_runner.is_draft_worker or not is_deepseek_v4(
+            model_runner.spec_aux_config.draft_model_config.hf_config
+        ):
+            return False
+        # The target event also covers the draft inject's precomputed addresses.
+        # Deferred KV stores carry reads into the next round and keep the old barrier.
+        return not envs.SGLANG_DSPARK_DEFER_CONTEXT_KV.get()
+
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        # The DSpark draft worker only reads shared data for prefill and verify.
+        if self._is_dspark_algorithm and not (
+            fm == ForwardMode.EXTEND or fm.is_target_verify()
+        ):
+            return SharedReadEnds.UNKNOWN
+        end = super().shared_read_ends(fm)
+        if end is SharedReadEnds.PRE_REPLAY and (
+            fm.is_decode() or fm.is_target_verify() or fm.is_draft_extend_v2()
+        ):
+            # The in-graph metadata prep (low-ratio rows, page tables, kernel
+            # metadata) completes before the recorded read-done marker.
+            return SharedReadEnds.IN_REPLAY
+        return end
+
     def _supports_dsv4_prefill_graph_capture(self) -> bool:
         if not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
             return False
@@ -5657,8 +5696,12 @@ class DeepseekV4AscendAttnBackend(
             self._build_seq_metadata_verify(forward_batch)
         self._build_low_ratio_compress_metadata(forward_batch)
 
-    def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+    def init_forward_metadata(
+        self, forward_batch: ForwardBatch, *, publish_read_done: bool = True
+    ) -> None:
         self._init_extend_and_tail_metadata(forward_batch)
+        if self.shared_read_enabled and publish_read_done:
+            self._publish_eager_shared_read_done(forward_batch)
 
     def _init_extend_and_tail_metadata(
         self, forward_batch: ForwardBatch, *, for_prefill_graph_refresh: bool = False
@@ -5977,7 +6020,7 @@ class DeepseekV4AscendAttnBackend(
         win_floor=None,
         for_prefill_graph_refresh: bool = False,
     ) -> ForwardMetadata:
-        super().init_forward_metadata(forward_batch)
+        super().init_forward_metadata(forward_batch, publish_read_done=False)
         fm = self.forward_metadata
 
         # V4 only: route the base class's fresh CPU mirror through the
