@@ -55,6 +55,7 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 )
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import can_use_ascend_tilelang
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
@@ -531,6 +532,43 @@ class EngramHasher(nn.Module):
         num_tokens = input_ids.shape[0]
         device = input_ids.device
         input_ids = input_ids.to(torch.int64)
+        if (
+            kmode == MODE_EXTEND
+            and num_real == num_tokens
+            and num_real > 0
+            and n == 4
+            and row is not None
+            and starts is not None
+            and not is_in_breakable_cuda_graph()
+            and can_use_ascend_tilelang(device)
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.engram_prefill_tl import (
+                prepare_engram_prefill_tl,
+            )
+
+            tokens = input_ids.new_empty((num_real, n))
+            blocked = input_ids.new_empty((num_real, n), dtype=torch.int8)
+            kernel = prepare_engram_prefill_tl(
+                n, self.image_token_id, MM_PAD_SHIFT_VALUE
+            )
+            kernel(
+                input_ids.contiguous(),
+                history.to(torch.int64).contiguous(),
+                row.to(torch.int64).contiguous(),
+                starts.to(torch.int64).contiguous(),
+                positions.to(torch.int64).contiguous(),
+                tokens,
+                blocked,
+            )
+            return compute_engram_hash_ids(
+                tokens,
+                blocked.view(torch.bool),
+                self.pad_id,
+                self.token_map,
+                self.multipliers,
+                self.primes,
+                self.offsets,
+            ), tokens
         shifts = torch.arange(n, device=device)
         if kmode == MODE_DECODE:
             tokens = torch.cat(
