@@ -600,6 +600,39 @@ class EngramHasher(nn.Module):
             )
             return
         n1 = self.max_ngram_size - 1
+        if (
+            self.history.device.type == "npu"
+            and 0 < n1 <= 8
+            and req_pool_indices.numel()
+            and self.history.dtype == torch.int32
+            and self.history.is_contiguous()
+            and verify_ids_2d.stride(1) == 1
+            and req_pool_indices.is_contiguous()
+            and commit_lens.is_contiguous()
+            and all(
+                t.dtype in (torch.int32, torch.int64)
+                for t in (verify_ids_2d, req_pool_indices, commit_lens)
+            )
+        ):
+            from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+                get_sglang_tilelang_op,
+            )
+
+            op = get_sglang_tilelang_op(
+                self.history.device,
+                "dsv41_engram_commit",
+                "engram_commit_after_verify_history_tl",
+            )
+            if op is not None:
+                dtype_names = {torch.int32: "int32", torch.int64: "int64"}
+                kernel = op(
+                    n1,
+                    dtype_names[verify_ids_2d.dtype],
+                    dtype_names[req_pool_indices.dtype],
+                    dtype_names[commit_lens.dtype],
+                )
+                kernel(self.history, verify_ids_2d, req_pool_indices, commit_lens)
+                return
         req = req_pool_indices.to(torch.int64)
         window = torch.cat(
             [self.history[req], verify_ids_2d.to(self.history.dtype)], dim=1
