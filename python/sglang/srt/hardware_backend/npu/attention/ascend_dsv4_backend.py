@@ -1713,9 +1713,7 @@ class LowRatioCompressAscendBackendMixin:
             and kv.is_contiguous()
             and layer.freqs_cis.shape[1] == 32
             and slot is not None
-            and slot.numel() == kv.shape[0]
-            and compressed_positions.shape == slot.shape
-            and compressed_positions.ndim == 1
+            and compressed_positions.shape == slot.shape == (kv.shape[0],)
             and compressed_positions.is_contiguous()
             and compressed_positions.dtype in (torch.int32, torch.int64)
         ):
@@ -1747,7 +1745,7 @@ class LowRatioCompressAscendBackendMixin:
         table = Dsv4NpuRoPE.for_freqs(freqs_cis, getattr(layer, "rotary_emb", None))
         rope_dim = freqs_cis.shape[-1] * 2
         cos, sin = table.get_cos_sin(
-            getattr(fm, f"positions_cmp_padding_c{ratio}"),
+            compressed_positions,
             kv.dtype,
             view_4d=True,
             # the fp32 table is built at model init; never build one inside
@@ -1763,7 +1761,6 @@ class LowRatioCompressAscendBackendMixin:
             qk_nope_dim=out_dim - rope_dim,
         )
 
-        slot = getattr(fm, f"c{ratio}_loc", None)
         if slot is None:
             raise RuntimeError(
                 f"DeepSeek-V4.1 ratio {ratio} has no c-pool slot metadata: "
