@@ -358,25 +358,26 @@ class TailReaderGraph:
         return key, live
 
     def agree_on_replay(self, blocks, key, state):
-        """Vote once when every block is ready for this input signature."""
-        ready = key is not None
-        if ready:
-            state_specs = _tensor_specs(_state_tensors(state))
+        """Vote once on whether all reader blocks can replay this forward."""
+        locally_ready = key is not None
+        if locally_ready:
+            input_state_specs = _tensor_specs(_state_tensors(state))
             for index, (_, runner, _) in enumerate(blocks.values()):
-                graph = runner.captures.get(key)
-                if graph is None or graph.comparisons < runner.checks:
-                    ready = False
+                capture = runner.captures.get(key)
+                if capture is None or capture.comparisons < runner.checks:
+                    locally_ready = False
                     break
-                # Each intermediate output becomes the input of the next graph.
-                # The final output has no downstream reader graph to satisfy.
+                # Downstream blocks were captured for this same input signature.
+                # Intermediate outputs must therefore match its state specs.
                 if (
                     index + 1 < len(blocks)
-                    and _tensor_specs(graph.output) != state_specs
+                    and _tensor_specs(capture.output) != input_state_specs
                 ):
-                    ready = False
+                    locally_ready = False
                     break
-        # After a rejection each block still coordinates its own capture phase.
-        return self._phase(ready, get_parallel()) == 1
+        # Join even on a local miss. Each block votes separately if any peer
+        # rejects the replay plan for this forward.
+        return self._phase(locally_ready, get_parallel()) == 1
 
     def try_run(
         self,
@@ -408,7 +409,8 @@ class TailReaderGraph:
             )
         )
         if replay_key is not None:
-            # The vote already checked capture and validation for this key.
+            # The vote covered graph readiness. Actual indices and write slots
+            # still come from this block's current inputs and are staged below.
             if key != replay_key:
                 # Switching locally to eager here could reorder EP kernels.
                 raise RuntimeError(
