@@ -2074,10 +2074,36 @@ def engram_gate(
                 image_token_mask=image_mask,
                 inplace=False,
             )[0]
+    weight = q_weight.float() * k_weight.float()
+    if (
+        envs.SGLANG_NPU_PREFILL_ENGRAM_EXACT_WORKSPACE.get()
+        and x.device.type == "npu"
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_extend_without_speculative()
+        and gate_basis is None
+        and x.shape[0] >= 4096
+        and x.shape[1:] == (4, 5120)
+        and kv.shape == (x.shape[0], 5 * 5120)
+        and x.dtype == kv.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and kv.is_contiguous()
+        and weight.is_contiguous()
+        and not is_in_breakable_cuda_graph()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if is_npu_arch35():
+            from sglang.srt.hardware_backend.npu.prefill_engram_exact_points import (
+                prefill_gate,
+            )
+
+            return prefill_gate(
+                x, kv, weight, eps, clamp_value, input_ids, image_token_id
+            )
     hc_mult, dim = x.shape[-2:]
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc_mult, dim))
-    weight = q_weight.float() * k_weight.float()
     residual = x.float()
     # ModelSlim QuaRot exports keep key/gate in the original basis, but
     # already rotate value. Undo the rotation only for the gate's query.
