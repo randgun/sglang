@@ -204,6 +204,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable Ascend DeepMegaMoE for prefill (fused_op + deepgemm; default: False)",
     )
     parser.add_argument(
+        "--deepgemm-prefill-tiling",
+        action="store_true",
+        help="Reuse a 4096-row DeepGEMM workspace for large eager Prefill steps",
+    )
+    parser.add_argument(
         "--num_redundant_experts",
         "--ep-num-redundant-experts",
         dest="num_redundant_experts",
@@ -343,6 +348,7 @@ def _print_summary(
         moe_provider=moe_provider,
         moe_prefill_mode=meta["moe_prefill_mode"],
         enable_deepmegamoe=meta["effective_deepmegamoe"],
+        deepgemm_prefill_tiling=meta["deepgemm_prefill_tiling"],
         enable_eplb=meta["effective_eplb"],
         num_extra_experts=num_extra_experts,
         engram_offload=meta["effective_engram_offload"],
@@ -563,6 +569,7 @@ def main() -> None:
             yoco_clip=args.yoco_clip,
             moe_provider=effective_moe_provider,
             enable_deepmegamoe=args.enable_deepmegamoe,
+            deepgemm_prefill_tiling=args.deepgemm_prefill_tiling,
             num_extra_experts=args.num_redundant_experts,
             enable_eplb=args.enable_eplb,
             engram_offload=args.engram_offload,

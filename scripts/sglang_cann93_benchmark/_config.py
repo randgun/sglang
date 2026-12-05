@@ -435,6 +435,7 @@ def build_offline_throughput_argv(
     yoco_clip: int = 140,
     moe_provider: str = "auto",
     enable_deepmegamoe: bool = False,
+    deepgemm_prefill_tiling: bool = False,
     num_extra_experts: int = 32,
     enable_eplb: bool = True,
     engram_offload: bool = True,
@@ -482,9 +483,24 @@ def build_offline_throughput_argv(
     else:
         raise ValueError(f"Unsupported moe_provider: {moe_provider}")
 
-    moe_cfg: dict[str, str] = {"prefill": prefill_mode, "decode": decode_mode}
+    moe_cfg: dict[str, str | bool] = {"prefill": prefill_mode, "decode": decode_mode}
     if provider != "cann":
         moe_cfg["fused_op_provider"] = provider
+    if deepgemm_prefill_tiling:
+        if provider != "deepgemm" or (ep_size, dp_size, cp_size) != (8, 8, 1):
+            raise ValueError(
+                "--deepgemm-prefill-tiling requires --moe-provider deepgemm "
+                "with EP8/DP8/CP1"
+            )
+        if any(
+            arg.split("=", 1)[0] == "--moe-ascend-ops-config"
+            for arg in (extra_argv or ())
+        ):
+            raise ValueError(
+                "--deepgemm-prefill-tiling cannot be combined with a "
+                "--moe-ascend-ops-config override"
+            )
+        moe_cfg["deepgemm_prefill_tiling"] = True
 
     effective_eplb = False if provider == "deepgemm" else enable_eplb
     effective_deepmegamoe = provider == "deepgemm"
@@ -621,6 +637,7 @@ def build_offline_throughput_argv(
         "effective_eplb": effective_eplb,
         "effective_engram_offload": effective_engram_offload,
         "effective_deepmegamoe": effective_deepmegamoe,
+        "deepgemm_prefill_tiling": deepgemm_prefill_tiling,
         "enable_dp_attention": dp_size > 1,
         "offline_argv": argv,
     }

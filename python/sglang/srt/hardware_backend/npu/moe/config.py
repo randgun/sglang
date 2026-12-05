@@ -13,6 +13,8 @@ from sglang.srt.runtime_context import get_disagg, get_flags, get_platform, get_
 
 logger = logging.getLogger(__name__)
 
+DEEPGEMM_PREFILL_TILE_ROWS = 4096
+
 
 @dataclass(frozen=True)
 class AscendOpsConfig:
@@ -30,6 +32,8 @@ class AscendOpsConfig:
       MC2 dispatch/combine ops of the ``low_latency`` path. The defaults are the
       ones recommended by the operator owners (full-mesh dispatch, default
       combine).
+    - ``deepgemm_prefill_tiling``: reuse a 4096-row symmetric workspace for
+      large eager DeepGEMM Prefill batches on a single EP8 node.
     """
 
     PREFILL_CHOICES = ("allgather", "alltoallv", "fused_op")
@@ -40,8 +44,15 @@ class AscendOpsConfig:
     ll_dispatch_alg: str = "fullmesh_v1"
     ll_combine_alg: str = ""
     fused_op_provider: str = "cann"
+    deepgemm_prefill_tiling: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.deepgemm_prefill_tiling, bool):
+            raise ValueError("deepgemm_prefill_tiling must be a JSON boolean")
+        if self.deepgemm_prefill_tiling and self.fused_op_provider != "deepgemm":
+            raise ValueError(
+                "deepgemm_prefill_tiling requires fused_op_provider=deepgemm"
+            )
         if self.prefill not in self.PREFILL_CHOICES:
             raise ValueError(
                 f"invalid moe-ascend-ops-config prefill mode {self.prefill!r}; "
@@ -278,6 +289,18 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
     )
     if target.fused_op_provider == "deepgemm":
         _validate_deepgemm_prefill(view, decode=target.decode == "fused_op")
+    if has_draft and draft.deepgemm_prefill_tiling:
+        raise ValueError("DeepGEMM Prefill tiling does not support speculative drafts")
+    if target.deepgemm_prefill_tiling and (
+        view.speculative_algorithm is not None
+        or view.disaggregation_mode not in ("null", "prefill")
+        or (view.nnodes, view.pp_size, view.attn_cp_size) != (1, 1, 1)
+        or (view.tp_size, view.attn_dp_size, view.ep_size) != (8, 8, 8)
+    ):
+        raise ValueError(
+            "DeepGEMM Prefill tiling requires single-node TP8/DP8/EP8, "
+            "PP1/CP1 and eager Prefill with speculation disabled"
+        )
     deepgemm_draft = has_draft and draft.fused_op_provider == "deepgemm"
     if deepgemm_draft and not (
         view.speculative_algorithm == "DSPARK"

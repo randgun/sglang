@@ -14,6 +14,7 @@ from sglang.srt.hardware_backend.npu.moe.config import (
     AscendOpsConfig,
     _validate_deepgemm_prefill,
 )
+from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -45,6 +46,9 @@ class TestDeepGemmPrefill(unittest.TestCase):
             prefill="fused_op", decode="fused_op", fused_op_provider="deepgemm"
         )
         self.assertEqual(ops.decode, "fused_op")
+        self.assertFalse(ops.deepgemm_prefill_tiling)
+        with self.assertRaisesRegex(ValueError, "fused_op_provider=deepgemm"):
+            AscendOpsConfig(deepgemm_prefill_tiling=True)
 
     def test_workers_that_can_switch_to_decode_are_rejected(self):
         for mode, switchable in (("null", False), ("prefill", True)):
@@ -127,7 +131,9 @@ class TestDeepGemmPrefill(unittest.TestCase):
         x = torch.ones(2, 64, dtype=torch.bfloat16)
         quant = torch.full_like(x, 3)
         scales = torch.tensor([[[127, 128]], [[130, 131]]], dtype=torch.uint8)
-        state = SimpleNamespace(
+        state = _MegaMoEState(
+            group=None,
+            buffer_capacity=4,
             topk_ids=torch.tensor([[1, 2], [3, 4]]),
             topk_weights=torch.tensor([[0.25, 0.75], [0.125, 0.875]]),
         )
@@ -152,7 +158,7 @@ class TestDeepGemmPrefill(unittest.TestCase):
                 ),
             ),
         ):
-            result = deepgemm_prefill.run_deepgemm_prefill(
+            result = deepgemm_prefill.run_deepgemm_mega_moe(
                 x,
                 SimpleNamespace(
                     hidden_size=64, layer=_checkpoint_layer(), swiglu_limit=10.0
@@ -193,14 +199,94 @@ class TestDeepGemmPrefill(unittest.TestCase):
             "get_deepgemm_ascend",
             return_value=SimpleNamespace(fp8_fp4_mega_moe=run),
         ) as provider:
-            out = deepgemm_prefill.run_deepgemm_prefill(
+            out = deepgemm_prefill.run_deepgemm_mega_moe(
                 torch.empty(0, 64, dtype=torch.bfloat16),
                 SimpleNamespace(hidden_size=64, layer=layer, swiglu_limit=10.0),
-                SimpleNamespace(),
+                _MegaMoEState(
+                    group=None,
+                    buffer_capacity=4,
+                    topk_ids=torch.empty(0, 2, dtype=torch.int32),
+                    topk_weights=torch.empty(0, 2),
+                ),
                 sym_buffer,
             )
         provider.assert_called_once()
         self.assertEqual(out.shape, (0, 64))
+
+    def test_tiles_share_workspace_and_idle_tiles_preserve_live_output(self):
+        rows_per_tile = 3
+        x = torch.arange(5, dtype=torch.bfloat16)[:, None].expand(-1, 64).contiguous()
+        ids = torch.arange(5, dtype=torch.int32)[:, None]
+        host_group = object()
+        state = SimpleNamespace(
+            tile_count=4,
+            tile_cpu_group=host_group,
+            buffer_capacity=rows_per_tile,
+            low_latency=False,
+            topk_ids=ids,
+            topk_weights=torch.ones_like(ids, dtype=torch.float32),
+        )
+        buffer = SimpleNamespace(
+            x=torch.empty(3, 64, dtype=torch.bfloat16),
+            x_sf=torch.empty(3, 1, dtype=torch.int16),
+            topk_idx=torch.empty(3, 1, dtype=torch.int32),
+            topk_weights=torch.empty(3, 1),
+        )
+        events = []
+        idle_outputs = []
+
+        def launch(output, _gate_up, _down, workspace, **_kwargs):
+            self.assertIs(workspace, buffer)
+            count = output.shape[0]
+            events.append(workspace.topk_idx[:count, 0].tolist())
+            if workspace.topk_idx[0, 0] == -1:
+                idle_outputs.append(output.data_ptr())
+                output.fill_(-42)
+            else:
+                output.copy_(workspace.x[:count])
+
+        def barrier(*, group):
+            self.assertIs(group, host_group)
+            events.append("peers done")
+
+        stream = SimpleNamespace(synchronize=lambda: events.append("device done"))
+        with (
+            patch.object(
+                torch.ops.npu,
+                "npu_dynamic_mx_quant",
+                create=True,
+                side_effect=lambda z, **_: (
+                    z,
+                    torch.zeros(len(z), 1, dtype=torch.int16),
+                ),
+            ),
+            patch.object(
+                torch,
+                "npu",
+                SimpleNamespace(current_stream=lambda _: stream),
+                create=True,
+            ),
+            patch.object(deepgemm_prefill.dist, "barrier", side_effect=barrier),
+            patch.object(
+                deepgemm_prefill,
+                "get_deepgemm_ascend",
+                return_value=SimpleNamespace(fp8_fp4_mega_moe=launch),
+            ),
+        ):
+            result = deepgemm_prefill.run_deepgemm_mega_moe(
+                x,
+                SimpleNamespace(
+                    hidden_size=64, layer=_checkpoint_layer(), swiglu_limit=10
+                ),
+                state,
+                buffer,
+            )
+        torch.testing.assert_close(result, x, rtol=0, atol=0)
+        expected = []
+        for tile_ids in ([0, 1, 2], [3, 4], [-1], [-1]):
+            expected.extend((tile_ids, "device done", "peers done"))
+        self.assertEqual(events, expected)
+        self.assertEqual(len(set(idle_outputs)), 1)
 
 
 if __name__ == "__main__":

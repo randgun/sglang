@@ -7,6 +7,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -80,12 +81,8 @@ def prepare_deepgemm_prefill_weights(layer: torch.nn.Module, *, up_first: bool) 
     )
 
 
-def run_deepgemm_prefill(
-    x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState, sym_buffer
-) -> torch.Tensor:
+def _stage_tile(x, topk_ids, topk_weights, sym_buffer) -> None:
     rows = x.shape[0]
-    if x.dtype != torch.bfloat16 or x.shape != (rows, config.hidden_size):
-        raise ValueError("DeepGEMM Prefill requires token-major BF16 activations")
     if rows:
         quant, scales = torch.ops.npu.npu_dynamic_mx_quant(
             x.contiguous(),
@@ -99,10 +96,10 @@ def run_deepgemm_prefill(
         scale_dst = sym_buffer.x_sf[:rows]
         scale_dst.copy_(scales.contiguous().view(scale_dst.dtype).view_as(scale_dst))
         # MegaGate may already have written these rows in place.
-        if state.topk_ids.data_ptr() != sym_buffer.topk_idx.data_ptr():
-            sym_buffer.topk_idx[:rows].copy_(state.topk_ids)
-        if state.topk_weights.data_ptr() != sym_buffer.topk_weights.data_ptr():
-            sym_buffer.topk_weights[:rows].copy_(state.topk_weights)
+        if topk_ids.data_ptr() != sym_buffer.topk_idx.data_ptr():
+            sym_buffer.topk_idx[:rows].copy_(topk_ids)
+        if topk_weights.data_ptr() != sym_buffer.topk_weights.data_ptr():
+            sym_buffer.topk_weights[:rows].copy_(topk_weights)
     else:
         # A rank with no local tokens must still serve remote expert traffic.
         sym_buffer.x[:1].zero_()
@@ -110,13 +107,60 @@ def run_deepgemm_prefill(
         sym_buffer.topk_idx[:1].fill_(-1)
         sym_buffer.topk_weights[:1].zero_()
 
+
+def run_deepgemm_mega_moe(
+    x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState, sym_buffer
+) -> torch.Tensor:
+    rows = x.shape[0]
+    if x.dtype != torch.bfloat16 or x.shape != (rows, config.hidden_size):
+        raise ValueError("DeepGEMM Prefill requires token-major BF16 activations")
     output = x.new_empty((max(rows, 1), config.hidden_size))
-    get_deepgemm_ascend().fp8_fp4_mega_moe(
-        output,
-        _expert_pair(config.layer, "w13"),
-        _expert_pair(config.layer, "w2"),
-        sym_buffer,
-        activation_clamp=config.swiglu_limit,
-        low_latency=getattr(state, "low_latency", False),
-    )
-    return output[:rows]
+    mega_moe = get_deepgemm_ascend().fp8_fp4_mega_moe
+    layer = config.layer
+    gate_up = (layer.w13_weight, layer.w13_weight_scale_inv)
+    down = (layer.w2_weight, layer.w2_weight_scale_inv)
+
+    def run_tile(activations, ids, weights, out, workspace) -> None:
+        _stage_tile(activations, ids, weights, workspace)
+        mega_moe(
+            out,
+            gate_up,
+            down,
+            workspace,
+            activation_clamp=config.swiglu_limit,
+            low_latency=state.low_latency,
+        )
+
+    if state.tile_count == 1:
+        run_tile(x, state.topk_ids, state.topk_weights, output, sym_buffer)
+        return output if rows else output[:0]
+
+    stream = torch.npu.current_stream(x.device)
+    rows_per_tile = state.buffer_capacity
+    idle_output = None
+    for start in range(0, state.tile_count * rows_per_tile, rows_per_tile):
+        if start < rows:
+            part = slice(start, start + rows_per_tile)
+            run_tile(
+                x[part],
+                state.topk_ids[part],
+                state.topk_weights[part],
+                output[part],
+                sym_buffer,
+            )
+        else:
+            # Idle ranks still serve peer experts. Reuse a sentinel output
+            # and an empty activation view for all remaining calls.
+            if idle_output is None:
+                idle_output = (
+                    output if rows == 0 else x.new_empty((1, config.hidden_size))
+                )
+                empty_x = x[:0] if rows else x
+            run_tile(
+                empty_x, state.topk_ids, state.topk_weights, idle_output, sym_buffer
+            )
+        # Peers can still access this workspace after our own launch returns.
+        # Keep the fence at the layer boundary as well as between tiles.
+        stream.synchronize()
+        dist.barrier(group=state.tile_cpu_group)
+    return output if rows else output[:0]

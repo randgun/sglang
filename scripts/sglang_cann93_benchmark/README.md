@@ -13,11 +13,12 @@
 
 ### 方式一：直接运行原生 `sglang.benchmark.offline_throughput`（steady-prefill）
 ```bash
+export MODEL_PATH=/path/to/checkpoint
 source run_sweep.sh env
 
 # 原生 Steady-Prefill (PR #47)
 python3 -m sglang.benchmark.offline_throughput steady-prefill \
-    --model-path /mnt/share/weight/DeepSeek-V4.1-Flash-1017 \
+    --model-path "$MODEL_PATH" \
     --device npu --trust-remote-code --language-model-only \
     --json-model-override-args '{"architectures":["DeepseekV4ForCausalLM"]}' \
     --attention-backend dsv4 --page-size 128 --swa-prefix-tails 32 \
@@ -35,7 +36,7 @@ python3 -m sglang.benchmark.offline_throughput steady-prefill \
 
 ### 方式二：通过 `run_sweep.sh` 自动完成环境预检与多点扫描（底层同样调用 `sglang.benchmark.offline_throughput`）
 ```bash
-export MODEL_PATH=/mnt/share/weight/DeepSeek-V4.1-Flash-1017
+export MODEL_PATH=/path/to/checkpoint
 
 # 1) DeepMegaMoE 128K Prefill Sweep (steady-prefill)
 bash run_sweep.sh prefill npu-prefill-128k-deepmegamoe 131072 \
@@ -59,6 +60,54 @@ bash run_sweep.sh single \
     --profile --profile-steps 2 --profile-activities GPU \
     --tracing_path ./traces
 ```
+
+### DeepGEMM 大 chunk 纯 Prefill
+
+`--deepgemm-prefill-tiling` 让一个 Prefill step 分多次调用 MegaMoE，复用同一块最多容纳 4,096 行的通信工作区。8K、16K、32K 满步分别发射 2、4、8 个 tile。每次调用仍处理对应的真实输入与专家路由。2K 和 4K 满步保持一次调用。
+
+使用单机 8 张 Ascend 950、CANN 9.3、兼容此分支的 DeepGEMM-Ascend 扩展，以及 MXFP4 专家权重。配置要求 TP8/attention DP8/EP8、CP1、静态专家放置、eager Prefill、关闭投机。直接走原生 Engine 时，在 `--moe-ascend-ops-config` 的 JSON 中设置 `"deepgemm_prefill_tiling": true`。benchmark 会生成这个字段，并关闭整段 Prefill 图。
+
+从本目录运行以下命令。按第 3 节根据本机拓扑设置 `P8_CPU_LAYOUT`。可用 `EP8_EXPERT_LAYOUT` 指定静态专家布局文件，否则用 benchmark 的默认布局。
+
+```bash
+export MODEL_PATH=/path/to/checkpoint
+export SGLANG_PATH="$(cd ../.. && pwd)"
+: "${P8_CPU_LAYOUT:?请按本机 NPU 顺序设置 8 组 CPU 绑核掩码}"
+export P8_CPU_LAYOUT
+export WORLD_SIZE=1 RANK=0 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export PROFILE=0 TASK_QUEUE_ENABLE=1 SGLANG_ZERO_OVERHEAD_SCHEDULING=1
+export SGLANG_OPT_DEEPGEMM_MEGA_GATE=1
+source ./run_sweep.sh env
+
+bench=(
+  --ep 8 --attn-dp-size 8 --cp 1 --affinity local12
+  --moe-provider deepgemm
+  --force_load_balance --ep-num-redundant-experts 32 --no-enable-eplb
+  --cached_tokens 126976 --non_cached_tokens 4096
+  --decode_num_requests 0 --num_requests 128 --warmup_steps 5 --measure_steps 10
+  --mem-fraction-static 0.87 --max-total-tokens 196608 --yoco_clip 140
+  --engram-config '{"placement":"gpu","lookup":"all_to_all"}'
+)
+layout=()
+if [[ -n ${EP8_EXPERT_LAYOUT:-} ]]; then
+  layout=(-- --init-expert-location "$EP8_EXPERT_LAYOUT")
+fi
+
+# 核对离线入口收到的参数，确认实际用的源码，以及 MoE JSON 含 tiling=true。
+python3 -u benchmark.py --context_length 131072 --chunksize 8192 \
+  "${bench[@]}" --deepgemm-prefill-tiling --check "${layout[@]}"
+
+# 同一套参数扫五档。每条请求都是真实 124K 命中、4K 新算、输出首 token。
+bash run_sweep.sh prefill deepgemm-tiled-prefill-128k 131072 \
+  --sweep_values 2048 4096 8192 16384 32768 \
+  "${bench[@]}" --deepgemm-prefill-tiling "${layout[@]}"
+
+# 8K 对照，使用同一套参数和独立的结果目录。
+bash run_sweep.sh prefill deepgemm-full-prefill-128k 131072 \
+  --sweep_values 8192 "${bench[@]}" "${layout[@]}"
+```
+
+`--check` 打印交给原生 Engine 的参数，正式运行时由 ServerArgs 和 dispatcher 继续检查拓扑。扫点结果保留 `deepgemm_prefill_tiling` 字段。两轮 A/B 只切这个参数时，使用同一份模型、DeepGEMM 扩展、专家布局和新算 token 计量窗口。
 
 ## 3. CPU 绑核、请求条数、预热窗口、防抖动与 Profiling
 
