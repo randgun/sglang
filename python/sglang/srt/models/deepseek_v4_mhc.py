@@ -546,7 +546,9 @@ def combine(
 
 
 def _mhc_pre_impl() -> str:
-    """Select the mHC backend that supports pre_mix and return_pre."""
+    """Choose the standalone NPU pre-mix kernel when combine() has no
+    normalized rows to reuse from the previous Mega-mHC boundary.
+    """
     override = os.environ.get("SGLANG_MHC_IMPL")
     if override:
         return override
