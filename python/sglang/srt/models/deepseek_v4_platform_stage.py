@@ -138,6 +138,8 @@ class NonCudaDecoderMixin:
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
         input_ids_global: torch.Tensor,
+        *,
+        residual_buffers: Optional[mhc.PrefillResidualBuffers] = None,
     ) -> mhc.HcState:
         """The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix."""
@@ -181,6 +183,7 @@ class NonCudaDecoderMixin:
                 next=local_boundary,
                 world_size=world_size,
                 precomputed=precomputed,
+                residual_buffers=residual_buffers,
             )
 
         def run_ffn_hc(state: mhc.HcState) -> mhc.HcState:
@@ -210,6 +213,7 @@ class NonCudaDecoderMixin:
                 next=next_boundary,
                 world_size=self.mlp.tp_size,
                 precomputed=precomputed,
+                residual_buffers=residual_buffers,
             )
 
         return run_ffn_hc(run_attn_hc(state))

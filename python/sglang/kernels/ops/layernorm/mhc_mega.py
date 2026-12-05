@@ -29,6 +29,8 @@ def mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    *,
+    residual_out=None,
 ):
     """Update the residual, collapse with carried pre, and compute next stats.
 
@@ -37,10 +39,12 @@ def mhc_mega_boundary(
     Used by the opt-in SM10x prefill path. Before CUDA graph capture, warm up
     on the capture stream to initialize DeepGEMM's per-stream barriers.
     ``y_fp8`` / ``y_gemm_sf`` also receive the normed rows as a DeepGEMM MXFP8 pair.
+    The caller may supply a separate, writable ``residual_out`` matching the
+    residual's shape and layout.
     """
     rows, hidden = x.shape
     hc = residual.shape[1]
-    updated = torch.empty_like(residual)
+    updated = torch.empty_like(residual) if residual_out is None else residual_out
     normalized = torch.empty_like(x)
     next_pre = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
     next_post = torch.empty_like(next_pre)

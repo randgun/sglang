@@ -4831,6 +4831,20 @@ class DeepseekV4Model(nn.Module):
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
         state = mhc.HcState(hidden_states)
+        residual_buffers = None
+        if (
+            _is_npu
+            and envs.SGLANG_NPU_DSV41_PREFILL_MHC_RESIDUAL_REUSE.get()
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not capture_dspark
+            and not envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().attn_tp_size == 1
+        ):
+            # hc_broadcast created this residual for the current forward.
+            residual_buffers = mhc.PrefillResidualBuffers.for_forward(
+                hidden_states, self.layers[self.start_layer].hc_cfg
+            )
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
         if _is_cuda:
             residual_batch.start(forward_batch)
@@ -4859,6 +4873,9 @@ class DeepseekV4Model(nn.Module):
                         hidden_states, forward_batch, next=next_boundary
                     )
             if tail is not None and i == self.late_layer_start:
+                # The state owns the live slot. Drop the extra full-row
+                # reference before preparing the smaller replay tensors.
+                residual_buffers = None
                 if self.tail_writes_source_kv:
                     source = self.layers[i]
                     if fused_step and source.hc_boundary_fused:
@@ -4939,6 +4956,7 @@ class DeepseekV4Model(nn.Module):
                     attn_backend.exit_late_layer_tail(saved_full, forward_batch)
                     return residual, pre, tail
             if use_tail_graph and tail is None and i == self.late_layer_start:
+                residual_buffers = None
                 residual, pre, aux = self.decoder_replay_tail.run_idle(
                     state=state,
                     positions=positions,
@@ -5020,6 +5038,7 @@ class DeepseekV4Model(nn.Module):
                         input_ids=input_ids,
                         forward_batch=forward_batch,
                         input_ids_global=input_ids_global,
+                        residual_buffers=residual_buffers,
                     )
         if _is_cuda:
             state = residual_batch.read_output(
