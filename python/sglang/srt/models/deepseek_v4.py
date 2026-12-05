@@ -4581,6 +4581,11 @@ class DeepseekV4Model(nn.Module):
             else None
         )
         reader_block_end = 0
+        reader_plan_start = (
+            next(iter(reader_blocks))
+            if reader_blocks and self._use_reader_replay_plan
+            else None
+        )
         reader_replay_key = None
         state = mhc.HcState(hidden_states)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
@@ -4721,9 +4726,8 @@ class DeepseekV4Model(nn.Module):
                     end, runner, layers = reader_block
                     backend = get_attn_backend()
                     prepared = None
-                    if self._use_reader_replay_plan and i == next(iter(reader_blocks)):
-                        key, live, agreed = runner.agree_on_replay(
-                            reader_blocks,
+                    if i == reader_plan_start:
+                        prepared = runner.prepare_inputs(
                             backend,
                             tail,
                             late_dp_counts,
@@ -4733,8 +4737,8 @@ class DeepseekV4Model(nn.Module):
                             input_ids_global,
                             positions,
                         )
-                        prepared = (key, live)
-                        if agreed:
+                        key, _ = prepared
+                        if runner.agree_on_replay(reader_blocks, key, state):
                             reader_replay_key = key
                     output = runner.try_run(
                         layers,
