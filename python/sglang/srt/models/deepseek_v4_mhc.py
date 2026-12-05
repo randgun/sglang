@@ -575,6 +575,8 @@ def _cann93_premix_impl() -> str:
     except ImportError:
         return "torch_native"
 
+    # The registry retains the cann920_v2 name on 9.3. Look it up for the
+    # active device because the installed wheel may omit that implementation.
     fused_impl = "cann_ops_transformers_cann920_v2"
     try:
         get_impl_by_name("hyper_conn.mhc_pre_dpskv4", fused_impl)
