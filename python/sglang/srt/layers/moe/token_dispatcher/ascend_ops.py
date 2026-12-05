@@ -729,24 +729,22 @@ class AscendOpsDispatcher(BaseDispatcher):
                 f"num_experts / ep_size ({self.num_local_experts} != {local_experts})"
             )
 
-        gathered_counts = torch.empty(
-            ep_size * self.num_experts,
-            dtype=local_counts.dtype,
-            device=local_counts.device,
-        )
         if ep_size == 1:
-            gathered_counts.copy_(local_counts)
+            gathered_counts = local_counts.view(1, self.num_experts)
         else:
+            gathered_counts = local_counts.new_empty(ep_size * self.num_experts)
             dist.all_gather_into_tensor(gathered_counts, local_counts, group=group)
-        gathered_counts = gathered_counts.view(ep_size, self.num_experts)
+            gathered_counts = gathered_counts.view(ep_size, self.num_experts)
         rank = dist.get_rank(group=group)
         local_start = rank * local_experts
         local_end = local_start + local_experts
         recv_counts = gathered_counts[:, local_start:local_end]
         # all_to_all_single needs host splits. Copy both vectors together.
-        input_splits, output_splits = torch.stack(
-            (local_counts.view(ep_size, local_experts).sum(dim=1), recv_counts.sum(dim=1))
-        ).cpu().tolist()
+        rows_to_peer = local_counts.view(ep_size, local_experts).sum(dim=1)
+        rows_from_peer = recv_counts.sum(dim=1)
+        input_splits, output_splits = (
+            torch.stack((rows_to_peer, rows_from_peer)).cpu().tolist()
+        )
         return input_splits, output_splits, recv_counts
 
     def _alltoall_single(
