@@ -66,6 +66,42 @@ class TestReaderGraph(unittest.TestCase):
         self.assertFalse(runner.warm)
         self.assertFalse(runner.captures)
 
+    def test_capture_uses_staged_lengths_instead_of_the_eager_batch_cache(self):
+        from dataclasses import dataclass
+
+        import msgspec
+
+        @dataclass
+        class Context:
+            moe_num_token_non_padded: object = None
+
+        class Tail(msgspec.Struct):
+            positions: object
+            swa_out_cache_loc: object
+
+        lengths = torch.tensor([128])
+        cache = {1: (lengths.clone(), None)}
+        metadata = SimpleNamespace(
+            kernel_metadata={}, late_layer_tail=Tail(None, None),
+            dsv41_prefill_index_lengths=cache,
+        )
+        inputs = {f"batch:{k}": None for k in reader._BATCH_FIELDS}
+        inputs.update({f"reader:{k}": None for k in reader._READER_FIELDS})
+        inputs.update({"batch:seq_lens": lengths, "slots": None, "bound": None})
+        with (
+            patch.object(reader, "get_forward_context", return_value=Context()),
+            patch.object(torch, "npu", SimpleNamespace(NPUGraph=Mock()), create=True),
+        ):
+            graph = reader._GraphInput(SimpleNamespace(), metadata, inputs)
+        graph.stage(inputs)
+        fixed = graph.batch.seq_lens
+        graph.stage({**inputs, "batch:seq_lens": torch.tensor([256])})
+        self.assertIsNone(graph.metadata.dsv41_prefill_index_lengths)
+        self.assertIs(graph.batch.seq_lens, fixed)
+        self.assertEqual(fixed.tolist(), [256])
+        self.assertIs(metadata.dsv41_prefill_index_lengths, cache)
+        self.assertEqual(cache[1][0].tolist(), [128])
+
     def test_shifted_swa_page_fails_validation(self):
         page = torch.arange(8, dtype=torch.uint8)
         reader._expect_equal((page,), (page.clone(),), "SWA")

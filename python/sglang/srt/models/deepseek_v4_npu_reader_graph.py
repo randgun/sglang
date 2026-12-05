@@ -202,6 +202,10 @@ class _GraphInput:
         for field in _BATCH_FIELDS:
             setattr(self.batch, field, self.tensors[f"batch:{field}"])
         self.metadata = copy.copy(metadata)
+        # Eager compressed lengths belong to the source batch. During capture,
+        # derive them from the seq_lens / CP lengths staged for every replay.
+        if getattr(metadata, "dsv41_prefill_index_lengths", None) is not None:
+            self.metadata.dsv41_prefill_index_lengths = None
         for field in _READER_FIELDS:
             setattr(self.metadata, field, self.tensors[f"reader:{field}"])
         self.metadata.kernel_metadata = {
