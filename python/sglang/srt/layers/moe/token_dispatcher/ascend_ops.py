@@ -730,11 +730,14 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
 
         if ep_size == 1:
-            gathered_counts = local_counts.view(1, self.num_experts)
-        else:
-            gathered_counts = local_counts.new_empty(ep_size * self.num_experts)
-            dist.all_gather_into_tensor(gathered_counts, local_counts, group=group)
-            gathered_counts = gathered_counts.view(ep_size, self.num_experts)
+            # All rows stay on this rank. The host needs the same total for
+            # both splits; the runner still needs the individual expert counts.
+            rows = int(local_counts.sum().item())
+            return [rows], [rows], local_counts.view(1, self.num_experts)
+
+        gathered_counts = local_counts.new_empty(ep_size * self.num_experts)
+        dist.all_gather_into_tensor(gathered_counts, local_counts, group=group)
+        gathered_counts = gathered_counts.view(ep_size, self.num_experts)
         rank = dist.get_rank(group=group)
         local_start = rank * local_experts
         local_end = local_start + local_experts
