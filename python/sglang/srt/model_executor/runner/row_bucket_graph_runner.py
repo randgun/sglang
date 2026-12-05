@@ -40,6 +40,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_replay_scope,
 )
 from sglang.srt.runtime_context import get_parallel, get_schedule
+from sglang.srt.utils import get_device_module, is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -58,6 +59,12 @@ def _no_scope(batch: ForwardBatch, inputs: List[torch.Tensor]) -> ContextManager
 def _pack_token_counts(local_rows: int, global_rows: int) -> int:
     assert 0 <= local_rows <= global_rows < 2**31, (local_rows, global_rows)
     return (global_rows << 32) | local_rows
+
+
+def _device_free_bytes() -> Optional[int]:
+    """Free accelerator memory, when the device module reports it."""
+    mem_get_info = getattr(get_device_module(), "mem_get_info", None)
+    return None if mem_get_info is None else int(mem_get_info()[0])
 
 
 class _Graph:
@@ -221,7 +228,7 @@ class RowBucketGraphRunner:
         global_num_rows: Optional[int] = None,
     ) -> _Graph:
         start = time.perf_counter()
-        free_before = torch.cuda.mem_get_info()[0]
+        free_before = _device_free_bytes()
         inputs = [buf[:rows] for buf in static]
         # The layers read the step's batch; the copy's count tensor is the graph's.
         # Host-side row counts read during capture cover the whole bucket.
@@ -299,14 +306,14 @@ class RowBucketGraphRunner:
         start,
         free_before,
     ) -> _Graph:
-        pool = get_or_create_global_graph_memory_pool(torch.cuda)
+        pool = get_or_create_global_graph_memory_pool(get_device_module())
         set_graph_pool_id(pool)
         tp_group = get_parallel().tp_group
         graph = BreakableCUDAGraph()
         with graph_capture(stream=get_or_create_global_graph_capture_stream()) as ctx:
             # The warmups run eagerly; their KV writes repeat the replay's.
             for _ in range(2):
-                torch.cuda.synchronize()
+                get_device_module().synchronize()
                 tp_group.barrier()
                 body()
             with (
@@ -316,12 +323,13 @@ class RowBucketGraphRunner:
                     pool=pool,
                     stream=ctx.stream,
                     # Captured while serving: other threads may use CUDA meanwhile.
-                    capture_error_mode="thread_local",
+                    # The NPU capture keeps the default mode.
+                    capture_error_mode="thread_local" if is_cuda() else "global",
                 ),
             ):
                 outputs = body()
-        torch.cuda.current_stream().wait_stream(ctx.stream)
-        torch.cuda.synchronize()
+        get_device_module().current_stream().wait_stream(ctx.stream)
+        get_device_module().synchronize()
         recorded = _Graph(
             graph,
             num_token_non_padded,
@@ -329,18 +337,24 @@ class RowBucketGraphRunner:
             (capture_batch, get_attn_backend().forward_metadata),
         )
         seconds = time.perf_counter() - start
-        used = free_before - torch.cuda.mem_get_info()[0]
+        free_after = _device_free_bytes()
+        used = (
+            None
+            if free_before is None or free_after is None
+            else max(0, free_before - free_after)
+        )
         self.capture_seconds += seconds
-        self.capture_bytes += used
+        if used is not None:
+            self.capture_bytes += used
         if get_parallel().tp_rank == 0:
             logger.info(
-                "%s: captured %d rows (%d segments) in %.2f s, %.3f GiB; "
+                "%s: captured %d rows (%d segments) in %.2f s, %s; "
                 "%d graphs, %.2f s, %.3f GiB",
                 self.label,
                 rows,
                 len(graph._segments),
                 seconds,
-                used / 2**30,
+                "unknown GiB" if used is None else f"{used / 2**30:.3f} GiB",
                 len(self._graphs) + 1,
                 self.capture_seconds,
                 self.capture_bytes / 2**30,

@@ -679,7 +679,14 @@ class AscendAttnBackend(AttentionBackend):
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
         ):
-            seq_lens_max = forward_batch.seq_lens.max()
+            if isinstance(forward_batch.seq_lens_cpu, list):
+                seq_lens_cpu_max = max(forward_batch.seq_lens_cpu, default=0)
+            else:
+                seq_lens_cpu_max = (
+                    int(forward_batch.seq_lens_cpu.max().item())
+                    if forward_batch.seq_lens_cpu.numel() > 0
+                    else 0
+                )
             if forward_batch.forward_mode.is_target_verify():
                 if (
                     forward_batch.spec_algorithm is not None
@@ -687,7 +694,7 @@ class AscendAttnBackend(AttentionBackend):
                 ):
                     # dflash_worker_v2 already publishes seq_lens_cpu as prefix +
                     # one verify block, which already covers the draft block.
-                    seq_lens_max = forward_batch.seq_lens_cpu.max().item()
+                    seq_lens_max = seq_lens_cpu_max
                 else:
                     # Overlap scheduling can publish the CPU sequence length one
                     # step ahead of the device tensor. FIA consumes seq_lens_cpu
@@ -695,17 +702,17 @@ class AscendAttnBackend(AttentionBackend):
                     # Otherwise a page-aligned request can expose KV_S=N while
                     # asking FIA for N+1.
                     spec_tokens_per_req = int(forward_batch.spec_info.draft_token_num)
-                    seq_lens_max = (
-                        forward_batch.seq_lens_cpu.max().item() + spec_tokens_per_req
-                    )
+                    seq_lens_max = seq_lens_cpu_max + spec_tokens_per_req
             elif (
                 forward_batch.forward_mode.is_decode_or_idle()
                 and forward_batch.spec_info is not None
             ):
-                seq_lens_max = forward_batch.seq_lens.max()
-                seq_lens_max += self.speculative_step_id + 1
+                seq_lens_max = seq_lens_cpu_max + self.speculative_step_id + 1
             else:
-                seq_lens_max = forward_batch.seq_lens.max()
+                seq_lens_max = seq_lens_cpu_max
+            seq_lens_max = min(
+                seq_lens_max, self.req_to_token_pool.req_to_token.shape[1]
+            )
             self.forward_metadata.block_tables = (
                 self.req_to_token_pool.req_to_token[
                     forward_batch.req_pool_indices, :seq_lens_max
@@ -756,9 +763,19 @@ class AscendAttnBackend(AttentionBackend):
             return
         if forward_batch.extend_seq_lens is not None:
             self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
-            self.forward_metadata.extend_seq_lens_cpu_int = (
-                forward_batch.extend_seq_lens.cpu().int()
-            )
+            if forward_batch.extend_seq_lens_cpu is not None:
+                if isinstance(forward_batch.extend_seq_lens_cpu, list):
+                    self.forward_metadata.extend_seq_lens_cpu_int = torch.tensor(
+                        forward_batch.extend_seq_lens_cpu, dtype=torch.int32
+                    )
+                else:
+                    self.forward_metadata.extend_seq_lens_cpu_int = (
+                        forward_batch.extend_seq_lens_cpu.int()
+                    )
+            else:
+                self.forward_metadata.extend_seq_lens_cpu_int = (
+                    forward_batch.extend_seq_lens.cpu().int()
+                )
         if not dense_mla_dcp_partial:
             if forward_batch.seq_lens is not None:
                 self.forward_metadata.seq_lens = forward_batch.seq_lens.int()

@@ -310,6 +310,9 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
 
 _NPU_BF16_WO_A_GEMM = _is_npu and envs.SGLANG_OPT_NPU_BF16_WO_A_GEMM.get()
 _HC_PRENORM_DEEPGEMM_MIN_TOKENS = 1024
+# Row bound under which the prefill bounded-replay tail may use the decode-side
+# fused wo_a/wo_b projection: the tail block is a handful of 128-row requests.
+_V41F_TAIL_MAX_TOKENS = 512
 
 DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
     ("gate_up_proj", "gate_proj", 0),
@@ -820,13 +823,26 @@ def deepseek_v4_attention_with_output(
         output.zero_()
         return
 
-    query = query[:real_num_tokens]
-    key_value = key_value[:real_num_tokens]
+    # A full bucket's row count equals every tensor's first dimension, and the
+    # slices below are then no-ops that still cost a dispatcher visit per layer
+    # (and a device Slice for the ones that reach a kernel). Only narrow when
+    # padding rows actually exist.
+    def _narrow(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor if real_num_tokens >= tensor.shape[0] else tensor[:real_num_tokens]
+
+    query = _narrow(query)
+    key_value = _narrow(key_value)
 
     original_out_cache_loc = forward_batch.out_cache_loc
-    forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]
+    forward_batch.out_cache_loc = _narrow(original_out_cache_loc)
 
     attn_backend = get_attn_backend()
+    # NPU backends that can write into the caller's buffer take it directly:
+    # the tail's out buffer is graph-owned, so the copy below would be a pure
+    # TensorMove on every layer. Backends that ignore ``out`` return their own
+    # tensor and the copy still runs.
+    out_rows = _narrow(output)
+    out_kwargs = {"out": out_rows} if _is_npu else {}
     try:
         ret = attn_backend.forward(
             q=query,
@@ -837,16 +853,18 @@ def deepseek_v4_attention_with_output(
             compress_ratio=compress_ratio,
             attn_sink=attn_sink,
             save_kv_cache=save_kv_cache,
+            **out_kwargs,
         )
     finally:
         forward_batch.out_cache_loc = original_out_cache_loc
 
-    assert output[:real_num_tokens].numel() == ret.numel(), (
-        f"Output tensor element mismatch: {output[:real_num_tokens].numel()} != {ret.numel()}"
-    )
-
-    output[:real_num_tokens].view(ret.shape).copy_(ret)
-    output[real_num_tokens:].zero_()
+    if ret is not out_rows:
+        assert out_rows.numel() == ret.numel(), (
+            f"Output tensor element mismatch: {out_rows.numel()} != {ret.numel()}"
+        )
+        out_rows.view(ret.shape).copy_(ret)
+    if real_num_tokens < output.shape[0]:
+        output[real_num_tokens:].zero_()
     return
 
 
@@ -2668,12 +2686,21 @@ class MQALayer(MqaAttentionBase):
                     forward_batch,
                     torch.cuda.current_stream(),
                 )
-            attn_backend.store_cache(
-                layer_id=self.layer_id,
-                swa_k=kv_for_cache,
-                forward_batch=forward_batch,
-            )
-            kv = None
+            if in_replay_tail_graph() and not use_cp:
+                # A tail graph replays this layer, and the attention break right
+                # after it writes the tail's SWA slots itself (its own
+                # ``store_cache``, run eagerly against the live tail metadata).
+                # Keeping the store out of its own break avoids an empty graph
+                # segment between the two, so hand ``kv`` on as ``attn_k`` and
+                # let the break store from it.
+                kv = kv_for_cache
+            else:
+                attn_backend.store_cache(
+                    layer_id=self.layer_id,
+                    swa_k=kv_for_cache,
+                    forward_batch=forward_batch,
+                )
+                kv = None
             if q_out is not None:
                 q_out.copy_(q)
         else:
@@ -3116,7 +3143,10 @@ class MQALayer(MqaAttentionBase):
             )
         else:
             attn_q = q_padded if q_padded is not None else q
-            save_kv_cache = False
+            # Only the NPU replay tail leaves ``kv`` for the attention call to
+            # store (its break); every other path stored already, so keep the
+            # backend's own store off there.
+            save_kv_cache = _is_npu and in_replay_tail_graph() and kv is not None
             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
@@ -3125,11 +3155,14 @@ class MQALayer(MqaAttentionBase):
                 )
                 # NPU backends refresh capacity-sized metadata before each
                 # replay, so the attention can stay inside the captured
-                # segment.  Every other platform keeps ending the segment.
+                # segment.  Every other platform keeps ending the segment, and
+                # so does the NPU tail graph: it rebuilds the live tail
+                # metadata every step instead of a capacity-sized object.
                 attention_with_output = (
                     deepseek_v4_attention_with_output
                     if _is_npu
                     and attn_backend.use_captured_forward_metadata_for_breakable_cuda_graph
+                    and not in_replay_tail_graph()
                     else bcg_deepseek_v4_attention_with_output
                 )
                 attention_with_output(
@@ -3392,6 +3425,14 @@ class MQALayer(MqaAttentionBase):
                     forward_batch.forward_mode.is_target_verify()
                     and forward_batch.spec_algorithm is not None
                     and forward_batch.spec_algorithm.is_dspark()
+                )
+                # The bounded-replay tail runs prefill over decode-sized row
+                # blocks, so the fused kernel applies unchanged; the gate is the
+                # row count, not the forward mode, which stays EXTEND there.
+                or (
+                    in_replay_tail_graph()
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    and o.shape[0] <= _V41F_TAIL_MAX_TOKENS
                 )
             )
         ):
@@ -5142,6 +5183,10 @@ class DeepseekV4Model(nn.Module):
             tail, forward_batch
         )
         num_tokens = input_ids.shape[0]
+        # The pre-norm copy is read only when hidden states are captured (see
+        # LogitsProcessor._get_hidden_states_to_store); every other request would
+        # pay a full-length [tokens, hc*hidden] allocation and copy for nothing.
+        capture_hidden = forward_batch.capture_hidden_mode.need_capture()
         if tail is not None and (not capture_dspark or cuda_cp_tail):
             # The logits processor indexes rows by the full extend layout.
             hidden_states = _scatter_tail_rows(
@@ -5150,12 +5195,15 @@ class DeepseekV4Model(nn.Module):
                 num_tokens=num_tokens,
                 zero=cuda_cp_tail,
             )
-            pre_hc_head = _scatter_tail_rows(
-                tail=tail,
-                rows=pre_hc_head,
-                num_tokens=num_tokens,
-                zero=cuda_cp_tail,
-            )
+            if capture_hidden:
+                pre_hc_head = _scatter_tail_rows(
+                    tail=tail,
+                    rows=pre_hc_head,
+                    num_tokens=num_tokens,
+                    zero=cuda_cp_tail,
+                )
+            else:
+                pre_hc_head = None
         if capture_dspark:
             return (hidden_states, pre_hc_head), _finalize_dspark_aux(
                 dspark_aux_hidden_states, tail, num_tokens, cuda_cp_tail
@@ -5592,7 +5640,8 @@ class DeepseekV4ForCausalLM(
                 n = tail.real_rows_count
                 input_ids = input_ids[:n]
                 hidden_states = hidden_states[:n]
-                pre_hc_head = pre_hc_head[:n]
+                if pre_hc_head is not None:
+                    pre_hc_head = pre_hc_head[:n]
                 token_indices = token_indices[:n]
                 if aux_hidden_states is not None:
                     aux_hidden_states = aux_hidden_states[:n]

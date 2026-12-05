@@ -1325,6 +1325,11 @@ class Envs:
     # weights and 32-core budget all match. Set to 0 to keep the two-step path.
     SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
+    # kernel was validated on decode/verify shapes and tiles rows, so a prefill
+    # chunk up to this many tokens runs it too. Larger chunks keep the unfused
+    # reference path.
+    SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS = EnvInt(4096)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
@@ -2144,6 +2149,15 @@ class Envs:
     # Prefill-graph shapes of at least this many tokens run the tail from the tail
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
+    # Opt-in NPU port of the tail graphs: the CUDA path above is always on, while
+    # the NPU capture is still validated operator by operator, so it stays off
+    # unless asked for.  A failed capture disables it and falls back to eager.
+    SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU = EnvBool(False)
+    # Keep the tail layers' side streams (MoE / attention overlap) inside the
+    # row-bucket graphs.  Off by default: a captured segment freezes every fork
+    # and join as graph events, and at 128 rows per layer the overlap cannot pay
+    # for the stream switch each break replays.  Set to 1 for an A/B.
+    SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_MULTI_STREAM = EnvBool(False)
     # Paged KV layout of the DeepSeek-V4 family pools: "v4" (584 B/token, every
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for

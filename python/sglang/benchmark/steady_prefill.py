@@ -11,9 +11,11 @@ This implements the prefill workload in ``randgun/sglang#47``:
     ``--chunked-prefill-size / attn-dp-size`` tokens per rank using SGLang's
     native ``Scheduler`` event loop (including Overlap Schedule when enabled);
   * by default (``--stage-requests``), SGLang's native ``in_place`` scheduler
-    pause stages all ``dp * K`` requests into each rank's ``waiting_queue`` and
-    freezes Python's cyclic GC before resuming, eliminating ZMQ unpickle skew
-    and mid-run Gen-2 GC stalls without modifying scheduler logic;
+    pause stages all ``dp * K`` requests into each rank's ``waiting_queue``
+    before resuming, reducing request-dispatch skew across DP ranks;
+  * ``--freeze-gc`` optionally collects and freezes Python's tracked objects
+    before benchmark execution. By default, automatic GC runs with the
+    configured thresholds;
   * the scheduler observer records, per extend step, the step launch time, the
     completion time and the number of extend tokens;
   * when profiling is enabled (``--profile`` / ``PROFILE=1`` /
@@ -749,13 +751,13 @@ def summarize(
         if index == 0:
             prev_end = start
             for r in rows:
-                t_start = float(r[1]) if (r[1] is not None and float(r[1]) >= prev_end) else prev_end
-                step_ms_rank0.append(max(0.0, (float(r[2]) - t_start) * 1000.0))
+                step_ms_rank0.append((float(r[2]) - prev_end) * 1000.0)
                 prev_end = float(r[2])
 
     per_rank = [token / span for token, span in zip(tokens, spans)]
-    avg_step_ms = max(span / step * 1000.0 for span, step in zip(spans, steps))
-    per_device_tps = min(per_rank) / devices_per_rank
+    # DeepInfer reports the window measured on DP rank 0.
+    avg_step_ms = spans[0] / steps[0] * 1000.0
+    per_device_tps = per_rank[0] / devices_per_rank
 
     warmup_end_iter = int(filtered_traces[0][eff_warmup - 1][0]) if eff_warmup > 0 else -1
     steady_ttfts_ms = [
@@ -772,6 +774,9 @@ def summarize(
 
     out: dict[str, Any] = {
         "prefill_warmup_steps": eff_warmup,
+        "prefill_window_steps": steps[0],
+        "prefill_window_tokens": tokens[0],
+        "prefill_window_seconds": spans[0],
         "prefill_steps_per_rank": steps,
         "prefill_tokens_per_rank": tokens,
         "prefill_seconds_per_rank": spans,
@@ -780,7 +785,6 @@ def summarize(
         "prefill_step_p50_ms": _percentile(step_ms_rank0, 0.50) if step_ms_rank0 else avg_step_ms,
         "prefill_step_max_ms": max(step_ms_rank0) if step_ms_rank0 else avg_step_ms,
         "prefill_tokens_per_s_per_rank": per_rank,
-        # Conservative (PR #47): slowest rank's rate, per device in its attention group.
         "prefill_tokens_per_s_per_device": per_device_tps,
         "prefill_tokens_per_s_per_gpu": per_device_tps,
     }
@@ -900,19 +904,19 @@ async def workload(
             desc=f"benchmark request staging ({requests_per_rank}/DP)",
             tasks=bench_tasks,
         )
-        # All Req objects are now in waiting_queue; collect & freeze GC before resume
-        # so zero cyclic GC pauses occur during timed NPU prefill steps.
-        await freeze_engine_gc(engine, folder, dp, gc_epoch=1)
+        if args.freeze_gc:
+            await freeze_engine_gc(engine, folder, dp, gc_epoch=1)
         print(
-            f"steady-prefill: staged {dp}x{requests_per_rank} requests and froze GC "
-            f"across {dp} DP ranks in {time.monotonic() - t_stage0:.2f}s; "
-            "starting lockstep prefill.",
+            f"steady-prefill: staged {dp}x{requests_per_rank} requests "
+            f"across {dp} DP ranks in {time.monotonic() - t_stage0:.2f}s "
+            f"(freeze_gc={args.freeze_gc}). Starting lockstep prefill.",
             flush=True,
         )
         await resume_schedulers(engine)
         await asyncio.gather(*bench_tasks)
     else:
-        await freeze_engine_gc(engine, folder, dp, gc_epoch=1)
+        if args.freeze_gc:
+            await freeze_engine_gc(engine, folder, dp, gc_epoch=1)
         await asyncio.gather(
             *(run_rank(rank, requests_by_rank[rank]) for rank in range(dp))
         )
@@ -972,7 +976,14 @@ def main(argv=None):
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Stage all DP requests into waiting_queue under native in-place pause "
-        "and freeze GC before starting timed steps (default: True).",
+        "before starting timed steps (default: True).",
+    )
+    parser.add_argument(
+        "--freeze-gc",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Collect and freeze Python GC before benchmark execution "
+        "(default: False). New allocations remain eligible for automatic GC.",
     )
     parser.add_argument(
         "--bench-profile-steps",
@@ -1019,6 +1030,31 @@ def main(argv=None):
     )
 
     server = ServerArgs.from_cli_args(args)
+    if (
+        getattr(server, "moe_a2a_backend", None) == "ascend_ops"
+        and "deepgemm" in (getattr(server, "moe_ascend_ops_config", None) or "")
+    ):
+        try:
+            import inspect as _inspect
+            import deep_gemm  # type: ignore[import-not-found]
+
+            if "SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT" not in os.environ:
+                _moe_fn = getattr(deep_gemm, "fp8_fp4_mega_moe", None)
+                _ext_moe = getattr(getattr(deep_gemm, "_C", None), "fp8_fp4_mega_moe", None)
+                if (
+                    callable(_moe_fn)
+                    and "shared_routed_post_scale" in _inspect.signature(_moe_fn).parameters
+                    and callable(_ext_moe)
+                    and "shared_routed_post_scale" in (getattr(_ext_moe, "__doc__", None) or "")
+                ):
+                    os.environ["SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT"] = "1"
+            if (
+                "SGLANG_OPT_DEEPGEMM_MEGA_GATE" not in os.environ
+                and callable(getattr(deep_gemm, "bf16_mega_gate", None))
+            ):
+                os.environ["SGLANG_OPT_DEEPGEMM_MEGA_GATE"] = "1"
+        except Exception:
+            pass
     if server.gc_threshold is None:
         server.gc_threshold = list(DEFAULT_GC_THRESHOLD)
     if args.prefill_batch_size is not None:
@@ -1085,7 +1121,8 @@ def main(argv=None):
     else:
         os.environ.pop("SGLANG_BENCH_WORKER_CPU_SETS", None)
     dp = cfg.attn_dp_size
-    devices_per_rank = cfg.tp_size // (cfg.attn_dp_size * cfg.attn_cp_size)
+    # Each attention-DP rank uses both its attention-TP and CP devices.
+    devices_per_rank = cfg.tp_size // cfg.attn_dp_size
     if dp <= 0 or devices_per_rank <= 0:
         parser.error("Invalid DP or attention-TP width")
     if bench_profile_steps < 0 or not 0 <= args.bench_profile_dp_rank < dp:
@@ -1252,6 +1289,7 @@ def main(argv=None):
         auto_prefill_num_requests=auto_prefill_requests,
         min_num_requests=args.min_num_requests,
         stage_requests=args.stage_requests,
+        freeze_gc=args.freeze_gc,
         chunked_prefill_size=cfg.chunked_prefill_size,
         chunked_prefill_size_per_dp=chunk,
         prefill_batch_size=chunk,
