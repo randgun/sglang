@@ -2827,7 +2827,7 @@ class LowRatioCompressAscendBackendMixin:
         for the layer, so the window section is its dequantized [0, size)
         prefix and the layout indices address it unchanged. The compressed
         section gathers the layer's segment pool rows that QLI's physicalized
-        top-k selected, deduplicated through a pool-wide mark buffer, and the
+        top-k selected, deduplicated by sorting, and the
         combined index concatenates both sides (cmp entries offset past the
         window section, -1 holes kept). One gathered buffer is shared by the
         whole share-KV segment: only the window section is rewritten per
@@ -2880,13 +2880,7 @@ class LowRatioCompressAscendBackendMixin:
                     layer.layer_id, False
                 ).view(torch.uint8)
                 cmp_rows = int(cmp_cache.shape[0]) * int(cmp_cache.shape[1])
-                scratch = self._dsv41_dedup_scratch.get(compress_ratio)
-                if scratch is None or scratch.numel() < cmp_rows:
-                    scratch = torch.zeros(
-                        cmp_rows, dtype=torch.int32, device=cmp_cache.device
-                    )
-                    self._dsv41_dedup_scratch[compress_ratio] = scratch
-                unique, cmp_remapped = dedup_slots(topk[:t], scratch)
+                unique, cmp_remapped = dedup_slots(topk[:t], cmp_rows)
                 cmp_size = int(unique.numel())
                 cmp_gather = torch.empty(
                     (cmp_size, 1, attention_q.shape[-1]),
@@ -3617,9 +3611,7 @@ class DeepseekV4AscendAttnBackend(
                         "with the ops_transformer bundle for CANN 9.2.0. "
                         f"Failed to import an A3 operator: {exc}"
                     ) from exc
-        # FlashMLA prefill gather state: one dedup scratch per ratio pool and
-        # one gathered segment cache, reset every forward.
-        self._dsv41_dedup_scratch = {}
+        # Reuse the compact compressed gather within one forward's share-KV segment.
         self._dsv41_prefill_gather = {}
         self._dsv4_sliding_window_size = (
             cfg.sliding_window_size if cfg.sliding_window_size is not None else 128
