@@ -4497,6 +4497,16 @@ class DeepseekV4AscendAttnBackend(
             # kernel adapter selects the released or legacy operator ABI.
             metadata.ori_win_left = self._dsv4_sliding_window_size + tokens_per_req - 1
             metadata.ori_win_right = 0
+            if (
+                bs == 1
+                and ragged_layout is None
+                and self._dsv4_is_v41_model
+                and is_npu_arch35()
+                and not self.needs_cpu_seq_lens
+            ):
+                metadata.dspark_draft_metadata_table = (
+                    self._build_dspark_draft_metadata_table(metadata, tokens_per_req)
+                )
 
         if self._is_dsv41_a3_dspark_draft:
             metadata.kernel_metadata["c1a_metadata"].copy_(
@@ -5036,8 +5046,41 @@ class DeepseekV4AscendAttnBackend(
             )
             self._copy_page_table_into_graph("swa_page_table", table)
 
+    def _build_dspark_draft_metadata_table(
+        self, fm: ForwardMetadata, tokens_per_req: int
+    ) -> torch.Tensor:
+        # A singleton static draft block has fixed Q geometry and shares its
+        # sparse KV span across all rows. For CANN explicit original-only
+        # attention (mask 0), the planner uses min(KV length, sparse length).
+        # Replay guarantees KV length >= the sparse length, and clamps idle KV
+        # length to 1. Keep that idle case distinct from KV length 0.
+        sample = copy.copy(fm)
+        plans = []
+        for length in range(self._dsv4_sliding_window_size + tokens_per_req + 1):
+            sample.ori_topk_length = torch.full_like(fm.ori_topk_length, length)
+            plans.append(
+                self._kernel_metadata_from_parts(
+                    bs=1,
+                    actual_seq_lengths_q_pa=fm.actual_seq_lengths_q_pa,
+                    actual_seq_lengths_kv=torch.full_like(
+                        fm.actual_seq_lengths_kv, max(length, 1)
+                    ),
+                    metadata=sample,
+                )["c1a_metadata"]
+            )
+        return torch.stack(plans)
+
     def _refresh_graph_kernel_metadata(self, ctx) -> None:
         fm = ctx.fm
+        draft_table = getattr(fm, "dspark_draft_metadata_table", None)
+        if draft_table is not None:
+            torch.index_select(
+                draft_table,
+                0,
+                fm.ori_topk_length[0],
+                out=fm.kernel_metadata["c1a_metadata"].unsqueeze(0),
+            )
+            return
         if self._dsv4_has_low_ratio:
             # V4.1: the ds41 metadata ops recompute and refresh the graph
             # buffers in place (kernel_metadata.get(key) refresh).
@@ -5567,7 +5610,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.
@@ -5719,10 +5765,11 @@ class DeepseekV4AscendAttnBackend(
         bs: int,
         actual_seq_lengths_q_pa: torch.Tensor,
         actual_seq_lengths_kv: torch.Tensor,
+        metadata: ForwardMetadata | None = None,
     ) -> dict:
-        fm = self.forward_metadata
         if self._is_dsv41_a3_dspark_draft:
             return {"c1a_metadata": self._dsv41_a3_draft_kernel_metadata(bs)}
+        fm = self.forward_metadata if metadata is None else metadata
         common = {
             **_sparse_attn_kv_quant_kwargs(),
             "cu_seqlens_q": actual_seq_lengths_q_pa,

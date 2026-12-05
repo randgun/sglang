@@ -827,6 +827,44 @@ class TestSparseAttentionMetadata(unittest.TestCase):
                 for call in metadata_op.call_args_list:
                     self.assertIs(call.kwargs["seqused_ori_kv"], seqused_kv)
 
+    def test_singleton_dspark_draft_reuses_the_sparse_plan(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        backend._dsv4_sliding_window_size = 4
+        fm = SimpleNamespace(
+            actual_seq_lengths_q_pa=torch.tensor([0, 3], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([100], dtype=torch.int32),
+            ori_topk_length=torch.full((3, 1), 7, dtype=torch.int32),
+            kernel_metadata={"c1a_metadata": torch.zeros(2, dtype=torch.int32)},
+        )
+
+        def build(*, bs, actual_seq_lengths_q_pa, actual_seq_lengths_kv, metadata):
+            self.assertEqual(bs, 1)
+            self.assertIs(actual_seq_lengths_q_pa, fm.actual_seq_lengths_q_pa)
+            self.assertTrue(
+                torch.all(metadata.ori_topk_length == metadata.ori_topk_length[0])
+            )
+            return {
+                "c1a_metadata": torch.cat(
+                    (actual_seq_lengths_kv, metadata.ori_topk_length[0])
+                )
+            }
+
+        backend._kernel_metadata_from_parts = MagicMock(side_effect=build)
+        fm.dspark_draft_metadata_table = backend._build_dspark_draft_metadata_table(
+            fm, tokens_per_req=3
+        )
+        self.assertEqual(fm.ori_topk_length.tolist(), [[7], [7], [7]])
+        backend._kernel_metadata_from_parts.assert_called()
+        backend._kernel_metadata_from_parts.reset_mock()
+
+        destination = fm.kernel_metadata["c1a_metadata"]
+        for length in (7, 4, 0, 7):
+            fm.ori_topk_length.fill_(length)
+            backend._refresh_graph_kernel_metadata(SimpleNamespace(fm=fm))
+            self.assertIs(fm.kernel_metadata["c1a_metadata"], destination)
+            self.assertEqual(destination.tolist(), [max(length, 1), length])
+        backend._kernel_metadata_from_parts.assert_not_called()
+
     def test_dspark_metadata_uses_the_sparse_dialect(self):
         cu_seqlens_q = torch.tensor([0, 2, 4], dtype=torch.int32)
         seqused_kv = torch.tensor([8, 12], dtype=torch.int32)
