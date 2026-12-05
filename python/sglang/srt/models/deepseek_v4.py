@@ -4571,15 +4571,20 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
-        # All EP ranks see the same row counts, including idle ranks.
-        reader_blocks = (
+        # Decide from the same DP vector on every EP rank. An unsupported
+        # shape must keep the whole group out of reader graph collectives.
+        reader_blocks = None
+        if (
             self._npu_tail_reader_blocks
-            if self._npu_tail_reader_blocks
             and forward_batch.is_extend_in_batch
             and not capture_dspark
-            and tuple(late_dp_counts or ()) == (128,) * 8
-            else None
-        )
+        ):
+            from sglang.srt.models.deepseek_v4_npu_reader_graph import (
+                supported_reader_rows,
+            )
+
+            if supported_reader_rows(late_dp_counts):
+                reader_blocks = self._npu_tail_reader_blocks
         reader_block_end = 0
         reader_plan_start = (
             next(iter(reader_blocks))

@@ -116,6 +116,23 @@ def _is_reader(layer):
     )
 
 
+# Bounded replay keeps 128 rows per request. The reader path has been
+# exercised with one and four requests per rank, on eight uniform ranks.
+_REPLAY_ROWS_PER_REQUEST = 128
+_SUPPORTED_READER_ROWS = (128, 512)
+_READER_DP_SIZE = 8
+
+
+def supported_reader_rows(counts):
+    """Return the uniform reader shape from the DP-wide count vector."""
+    if counts is None or len(counts) != _READER_DP_SIZE:
+        return 0
+    rows = counts[0]
+    if rows in _SUPPORTED_READER_ROWS and all(count == rows for count in counts):
+        return rows
+    return 0
+
+
 def reader_blocks_for_model(model):
     from sglang.srt.hardware_backend.npu.moe.config import get_moe_ascend_ops_config
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -203,7 +220,9 @@ class _GraphInput:
         }
         # The signature fixes which inputs are present. Only their values change.
         self.stage_targets = [
-            (name, target) for name, target in self.tensors.items() if target is not None
+            (name, target)
+            for name, target in self.tensors.items()
+            if target is not None
         ]
         self.batch = copy.copy(batch)
         self.batch._dsv4_npu_rope_memo = {}
@@ -283,16 +302,17 @@ class TailReaderGraph:
     def prepare_inputs(
         self, backend, tail, counts, batch, state, ids, global_ids, positions
     ):
+        rows = supported_reader_rows(counts)
         metadata = backend.forward_metadata
         eligible = (
-            tail is not None
+            rows > 0
+            and tail is not None
             and metadata is backend.tail_forward_metadata
             and metadata is not None
-            and batch.batch_size == 1
-            and tuple(counts or ()) == (128,) * 8
-            and positions.shape == (128,)
+            and batch.batch_size == rows // _REPLAY_ROWS_PER_REQUEST
+            and positions.shape == (rows,)
             and isinstance(state.streams, torch.Tensor)
-            and state.streams.shape[0] == 128
+            and state.streams.shape[0] == rows
             and (state.input is None or isinstance(state.input, mhc.HcNormed))
             and getattr(metadata, "request_window_layout", None) is None
             and backend.request_window is None
@@ -464,8 +484,9 @@ class TailReaderGraph:
         capture.comparisons += 1
         if capture.comparisons == self.checks:
             logger.info(
-                "Validated NPU reader graph for context %s, layers %d-%d",
+                "Validated NPU reader graph for context %s, %d rows, layers %d-%d",
                 key[0],
+                positions.numel(),
                 layers[0].layer_id,
                 layers[-1].layer_id,
             )

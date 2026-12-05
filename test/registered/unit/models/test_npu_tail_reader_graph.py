@@ -11,6 +11,65 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestReaderGraph(unittest.TestCase):
+    def test_reader_geometry_handles_four_requests_and_unsupported_shapes(self):
+        runner = reader.TailReaderGraph()
+        mode = SimpleNamespace(is_extend=lambda: True, is_target_verify=lambda: False)
+        metadata = SimpleNamespace(kernel_metadata={})
+        backend = SimpleNamespace(
+            forward_metadata=metadata,
+            tail_forward_metadata=metadata,
+            request_window=None,
+            token_to_kv_pool=SimpleNamespace(),
+        )
+        for counts, batch_size, local_rows, eligible in (
+            ([128] * 8, 1, 128, True),
+            ([512] * 8, 4, 512, True),
+            ([512] * 7 + [128], 4, 512, False),
+            ([512] * 7, 4, 512, False),
+            ([512] * 8, 1, 512, False),
+            ([512] * 8, 4, 128, False),
+            ([256] * 8, 2, 256, False),
+            ([1024] * 8, 8, 1024, False),
+            ([0] * 8, 0, 0, False),
+        ):
+            with self.subTest(counts=counts, batch_size=batch_size, rows=local_rows):
+                positions = torch.arange(local_rows)
+                batch = SimpleNamespace(
+                    batch_size=batch_size,
+                    seq_lens_cpu=[131072] * batch_size,
+                    extend_seq_lens_cpu=[4096] * batch_size,
+                    extend_prefix_lens_cpu=[126976] * batch_size,
+                    forward_mode=mode,
+                )
+                tail = SimpleNamespace(swa_out_cache_loc=positions)
+                state = reader.mhc.HcState(torch.empty(local_rows, 4))
+                with (
+                    patch.object(
+                        reader,
+                        "get_forward_context",
+                        return_value=SimpleNamespace(moe_num_token_non_padded=None),
+                    ),
+                    patch.object(
+                        torch,
+                        "npu",
+                        SimpleNamespace(is_current_stream_capturing=lambda: False),
+                        create=True,
+                    ),
+                ):
+                    key, inputs = runner.prepare_inputs(
+                        backend,
+                        tail,
+                        counts,
+                        batch,
+                        state,
+                        positions,
+                        positions,
+                        positions,
+                    )
+                self.assertEqual(key is not None, eligible)
+                if eligible:
+                    self.assertIs(inputs["slots"], positions)
+
     def test_producers_break_runs_and_singletons_stay_eager(self):
         def layer(indexer=None, engram=None, compressor=None):
             return SimpleNamespace(
@@ -82,7 +141,8 @@ class TestReaderGraph(unittest.TestCase):
         lengths = torch.tensor([128])
         cache = {1: (lengths.clone(), None)}
         metadata = SimpleNamespace(
-            kernel_metadata={}, late_layer_tail=Tail(None, None),
+            kernel_metadata={},
+            late_layer_tail=Tail(None, None),
             dsv41_prefill_index_lengths=cache,
         )
         inputs = {f"batch:{k}": None for k in reader._BATCH_FIELDS}
