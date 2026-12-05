@@ -36,6 +36,7 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_req_positions,
     ring_row_loc,
 )
+from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import can_use_ascend_tilelang
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
@@ -44,7 +45,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     late_layer_num_tokens,
     late_layer_whole_extend,
 )
-from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.cp.base import get_cp_strategy, is_interleave
 from sglang.srt.layers.cp.utils import cp_materialize_global_token_order
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -54,6 +55,9 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
@@ -2790,30 +2794,52 @@ class LowRatioCompressAscendBackendMixin:
             safe_req = req.clamp(max=bs - 1)
             valid = (req < bs) & (rows % width < fm.seqused[safe_req])
             out_loc = torch.where(valid, out_loc, torch.zeros_like(out_loc))
-        keep, pos_values, slot_values = self._dsv41_ratio_row_values(
-            positions,
-            out_loc,
-            ratio,
-            int(self.page_size),
-            write_rows=write_rows,
-        )
-        if ratio == 1:
-            # Ratio 1 has no fused compressor: row i is token i, so mask in
-            # place instead of compacting to keep the row order.
-            pos_row = pos_values.clone()
-            pos_row.masked_fill_(~keep, 0)
-            slot_row = slot_values.to(torch.int32)
-            slot_row.masked_fill_(~keep, self._DSV41_SLOT_SKIP)
-        else:
-            # The fused compressor emits min(n, n // ratio + bs) rows: live
-            # groups compacted in (request, position) order, pad rows last.
-            pad = min(n, n // ratio + bs)
-            pos_row = torch.empty(pad, dtype=torch.int64, device=device)
-            slot_row = torch.empty(pad, dtype=torch.int32, device=device)
-            self._stable_compact_1d(pos_row, pos_values, keep, fill=0)
-            self._stable_compact_1d(
-                slot_row, slot_values, keep, fill=self._DSV41_SLOT_SKIP
+        if (
+            ratio == 2
+            and n > 0
+            and fold_rows is None
+            and positions.is_contiguous()
+            and out_loc.is_contiguous()
+            and forward_batch.attn_cp_metadata is not None
+            and forward_batch.forward_mode.is_context_parallel_extend()
+            and is_interleave()
+            and not is_in_breakable_cuda_graph()
+            and can_use_ascend_tilelang(device)
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.cp_compressed_rows_tl import (
+                prepare_cp_c2_rows,
             )
+
+            # Only the row packing changes. Page ids and write-skip semantics
+            # remain shared with the full request-major cache writer.
+            pos_row, slot_row = prepare_cp_c2_rows(
+                positions, out_loc, min(n, n // ratio + bs), self.page_size
+            )
+        else:
+            keep, pos_values, slot_values = self._dsv41_ratio_row_values(
+                positions,
+                out_loc,
+                ratio,
+                int(self.page_size),
+                write_rows=write_rows,
+            )
+            if ratio == 1:
+                # Ratio 1 has no fused compressor: row i is token i, so mask in
+                # place instead of compacting to keep the row order.
+                pos_row = pos_values.clone()
+                pos_row.masked_fill_(~keep, 0)
+                slot_row = slot_values.to(torch.int32)
+                slot_row.masked_fill_(~keep, self._DSV41_SLOT_SKIP)
+            else:
+                # The fused compressor emits min(n, n // ratio + bs) rows: live
+                # groups compacted in (request, position) order, pad rows last.
+                pad = min(n, n // ratio + bs)
+                pos_row = torch.empty(pad, dtype=torch.int64, device=device)
+                slot_row = torch.empty(pad, dtype=torch.int32, device=device)
+                self._stable_compact_1d(pos_row, pos_values, keep, fill=0)
+                self._stable_compact_1d(
+                    slot_row, slot_values, keep, fill=self._DSV41_SLOT_SKIP
+                )
         setattr(fm, f"positions_cmp_padding_c{ratio}", pos_row)
         setattr(fm, f"c{ratio}_loc", slot_row)
         # Compressed pages carry the full pool's page ids (compressed page j is
@@ -5275,7 +5301,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.

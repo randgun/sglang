@@ -11,10 +11,21 @@ logger = logging.getLogger(__name__)
 
 
 @cache
+def _has_ascend_tilelang():
+    return (
+        find_spec("tile_kernels") is not None
+        and find_spec("tilelang") is not None
+        and find_spec("tilelang.ascend") is not None
+    )
+
+
+def can_use_ascend_tilelang(device):
+    return device.type == "npu" and is_npu_arch35() and _has_ascend_tilelang()
+
+
+@cache
 def _load_tile_kernels_op(module, name):
-    if find_spec("tile_kernels") is None or find_spec("tilelang") is None:
-        return None
-    if find_spec("tilelang.ascend") is None:
+    if not _has_ascend_tilelang():
         return None
     op = getattr(import_module(f"tile_kernels.{module}"), name, None)
     if op is not None:
@@ -23,6 +34,6 @@ def _load_tile_kernels_op(module, name):
 
 
 def get_tile_kernels_op(device, module, name):
-    if device.type == "npu" and is_npu_arch35():
+    if can_use_ascend_tilelang(device):
         return _load_tile_kernels_op(module, name)
     return None
