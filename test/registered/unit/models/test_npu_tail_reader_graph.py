@@ -71,3 +71,53 @@ class TestReaderGraph(unittest.TestCase):
         reader._expect_equal((page,), (page.clone(),), "SWA")
         with self.assertRaisesRegex(ValueError, "SWA"):
             reader._expect_equal((page,), (page.roll(1),), "SWA")
+
+    def test_verified_blocks_share_one_vote(self):
+        state = reader.mhc.HcState(torch.ones(2))
+        key = ("captured",)
+        layers = ()
+        args = (None, None, None, None, state, None, None, None)
+        blocks = {}
+        for start in range(5):
+            runner = reader.TailReaderGraph(checks=1)
+            runner._inspect_inputs = Mock(return_value=(key, {}))
+            capture = Mock(comparisons=1, output=reader._state_tensors(state))
+            runner.captures[key] = capture
+            blocks[start] = (start + 1, runner, layers)
+
+        first = blocks[0][1]
+        with (
+            patch.object(reader, "get_parallel"),
+            patch.object(
+                reader.TailReaderGraph, "_phase", side_effect=lambda local, _: local
+            ) as vote,
+        ):
+            plan, _, agreed = first.agree_on_replay(blocks, *args)
+            self.assertTrue(agreed)
+            for _, runner, _ in blocks.values():
+                runner.try_run(layers, *args, replay_key=plan)
+                runner.captures[key].graph.replay.assert_called_once()
+            vote.assert_called_once()
+
+            blocks[3][1].captures[key].comparisons = 0
+            self.assertFalse(first.agree_on_replay(blocks, *args)[2])
+            blocks[3][1].captures[key].comparisons = 1
+            blocks[2][1].captures[key].output = (torch.ones(3),)
+            self.assertFalse(first.agree_on_replay(blocks, *args)[2])
+
+    def test_peer_can_decline_and_committed_plan_rejects_changed_inputs(self):
+        state = reader.mhc.HcState(torch.ones(2))
+        runner = reader.TailReaderGraph(checks=1)
+        runner._inspect_inputs = Mock(return_value=("ready", {}))
+        runner.captures["ready"] = Mock(
+            comparisons=1, output=reader._state_tensors(state)
+        )
+        args = (None, None, None, None, state, None, None, None)
+        with (
+            patch.object(reader, "get_parallel"),
+            patch.object(runner, "_phase", return_value=0),
+        ):
+            self.assertFalse(runner.agree_on_replay({0: (2, runner, ())}, *args)[2])
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                runner.try_run((), *args, replay_key="other")
+            runner.captures["ready"].graph.replay.assert_not_called()

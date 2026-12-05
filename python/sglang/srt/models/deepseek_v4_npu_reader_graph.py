@@ -59,6 +59,12 @@ def _state_tensors(state):
     )
 
 
+def _tensor_specs(tensors):
+    return tuple(
+        None if value is None else (value.shape, value.dtype) for value in tensors
+    )
+
+
 def _state(tensors):
     streams, pre, normalized, *stats = tensors
     return mhc.HcState(
@@ -253,9 +259,10 @@ class TailReaderGraph:
         )
         return key, live
 
-    def try_run(
-        self, layers, backend, tail, counts, batch, state, ids, global_ids, positions
+    def agree_on_replay(
+        self, blocks, backend, tail, counts, batch, state, ids, global_ids, positions
     ):
+        """Use one collective once every block can run exactly one replay."""
         key, live = self._inspect_inputs(
             backend,
             tail,
@@ -266,22 +273,87 @@ class TailReaderGraph:
             global_ids,
             positions,
         )
-        phase = 0
-        if key is not None:
+        ready = True
+        if key is None:
+            ready = False
+        else:
+            input_state = _tensor_specs(_state_tensors(state))
+            last_block = len(blocks) - 1
+            for index, (_, runner, _) in enumerate(blocks.values()):
+                candidate = runner.captures.get(key)
+                if (
+                    candidate is None
+                    or candidate.comparisons < runner.checks
+                    or (
+                        index != last_block
+                        and _tensor_specs(candidate.output) != input_state
+                    )
+                ):
+                    ready = False
+                    break
+
+        # After a rejection each block still coordinates its own capture phase.
+        agreed = self._phase(3 if ready else 0, get_parallel()) == 3
+        return key, live, agreed
+
+    def try_run(
+        self,
+        layers,
+        backend,
+        tail,
+        counts,
+        batch,
+        state,
+        ids,
+        global_ids,
+        positions,
+        *,
+        replay_key=None,
+        prepared=None,
+    ):
+        key, live = (
+            prepared
+            if prepared is not None
+            else self._inspect_inputs(
+                backend,
+                tail,
+                counts,
+                batch,
+                state,
+                ids,
+                global_ids,
+                positions,
+            )
+        )
+        if replay_key is not None:
             capture = self.captures.get(key)
-            if capture is not None:
-                phase = 2 if capture.comparisons < self.checks else 3
-            elif key in self.warm and len(self.captures) < 2:
-                phase = 1
-            elif len(self.captures) < 2:
-                # An alternating pair of chunk shapes must both warm up. Bound
-                # the pending set when serving a stream of one-off lengths.
-                if len(self.warm) == 2 and key not in self.warm:
-                    self.warm.pop(next(iter(self.warm)))
-                self.warm[key] = None
-        phase = self._phase(phase, get_parallel())
-        if phase == 0:
-            return None
+            if (
+                key != replay_key
+                or capture is None
+                or capture.comparisons < self.checks
+            ):
+                # Switching locally to eager here could reorder EP kernels.
+                raise RuntimeError(
+                    "Agreed tail reader replay inputs changed within the forward"
+                )
+            phase = 3
+        else:
+            phase = 0
+            if key is not None:
+                capture = self.captures.get(key)
+                if capture is not None:
+                    phase = 2 if capture.comparisons < self.checks else 3
+                elif key in self.warm and len(self.captures) < 2:
+                    phase = 1
+                elif len(self.captures) < 2:
+                    # An alternating pair of chunk shapes must both warm up. Bound
+                    # the pending set when serving a stream of one-off lengths.
+                    if len(self.warm) == 2 and key not in self.warm:
+                        self.warm.pop(next(iter(self.warm)))
+                    self.warm[key] = None
+            phase = self._phase(phase, get_parallel())
+            if phase == 0:
+                return None
 
         def run(block_state, block_batch, block_ids, block_global_ids, block_positions):
             for layer in layers:
