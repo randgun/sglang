@@ -6,10 +6,20 @@ https://github.com/deepseek-ai/DeepGEMM
 
 import torch
 
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_npu
 
 if is_cuda():
     import deep_gemm
+elif is_npu():
+    # DeepGEMM-Ascend backs the A5 mega-mHC path and initializes only on
+    # CANN 9.3+ (the 9.2 serving container cannot build its JIT kernels).
+    # Guard the import so a missing deep_gemm keeps the model registry batch
+    # import alive; _can_use_mega_mhc probes availability separately and the
+    # non-mega post path runs when the probe fails.
+    try:
+        import deep_gemm
+    except Exception:
+        deep_gemm = None
 
 
 def mhc_mega_boundary(
