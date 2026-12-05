@@ -310,6 +310,9 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
 
 _NPU_BF16_WO_A_GEMM = _is_npu and envs.SGLANG_OPT_NPU_BF16_WO_A_GEMM.get()
 _HC_PRENORM_DEEPGEMM_MIN_TOKENS = 1024
+# Row bound under which the prefill bounded-replay tail may use the decode-side
+# fused wo_a/wo_b projection: the tail block is a handful of 128-row requests.
+_V41F_TAIL_MAX_TOKENS = 512
 
 DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
     ("gate_up_proj", "gate_proj", 0),
@@ -820,18 +823,25 @@ def deepseek_v4_attention_with_output(
         output.zero_()
         return
 
-    query = query[:real_num_tokens]
-    key_value = key_value[:real_num_tokens]
+    # A full bucket's row count equals every tensor's first dimension, and the
+    # slices below are then no-ops that still cost a dispatcher visit per layer
+    # (and a device Slice for the ones that reach a kernel). Only narrow when
+    # padding rows actually exist.
+    def _narrow(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor if real_num_tokens >= tensor.shape[0] else tensor[:real_num_tokens]
+
+    query = _narrow(query)
+    key_value = _narrow(key_value)
 
     original_out_cache_loc = forward_batch.out_cache_loc
-    forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]
+    forward_batch.out_cache_loc = _narrow(original_out_cache_loc)
 
     attn_backend = get_attn_backend()
     # NPU backends that can write into the caller's buffer take it directly:
     # the tail's out buffer is graph-owned, so the copy below would be a pure
     # TensorMove on every layer. Backends that ignore ``out`` return their own
     # tensor and the copy still runs.
-    out_rows = output[:real_num_tokens]
+    out_rows = _narrow(output)
     out_kwargs = {"out": out_rows} if _is_npu else {}
     try:
         ret = attn_backend.forward(
@@ -3416,6 +3426,14 @@ class MQALayer(MqaAttentionBase):
                     and forward_batch.spec_algorithm is not None
                     and forward_batch.spec_algorithm.is_dspark()
                 )
+                # The bounded-replay tail runs prefill over decode-sized row
+                # blocks, so the fused kernel applies unchanged; the gate is the
+                # row count, not the forward mode, which stays EXTEND there.
+                or (
+                    in_replay_tail_graph()
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    and o.shape[0] <= _V41F_TAIL_MAX_TOKENS
+                )
             )
         ):
             return False
@@ -5165,6 +5183,10 @@ class DeepseekV4Model(nn.Module):
             tail, forward_batch
         )
         num_tokens = input_ids.shape[0]
+        # The pre-norm copy is read only when hidden states are captured (see
+        # LogitsProcessor._get_hidden_states_to_store); every other request would
+        # pay a full-length [tokens, hc*hidden] allocation and copy for nothing.
+        capture_hidden = forward_batch.capture_hidden_mode.need_capture()
         if tail is not None and (not capture_dspark or cuda_cp_tail):
             # The logits processor indexes rows by the full extend layout.
             hidden_states = _scatter_tail_rows(
@@ -5173,12 +5195,15 @@ class DeepseekV4Model(nn.Module):
                 num_tokens=num_tokens,
                 zero=cuda_cp_tail,
             )
-            pre_hc_head = _scatter_tail_rows(
-                tail=tail,
-                rows=pre_hc_head,
-                num_tokens=num_tokens,
-                zero=cuda_cp_tail,
-            )
+            if capture_hidden:
+                pre_hc_head = _scatter_tail_rows(
+                    tail=tail,
+                    rows=pre_hc_head,
+                    num_tokens=num_tokens,
+                    zero=cuda_cp_tail,
+                )
+            else:
+                pre_hc_head = None
         if capture_dspark:
             return (hidden_states, pre_hc_head), _finalize_dspark_aux(
                 dspark_aux_hidden_states, tail, num_tokens, cuda_cp_tail
@@ -5615,7 +5640,8 @@ class DeepseekV4ForCausalLM(
                 n = tail.real_rows_count
                 input_ids = input_ids[:n]
                 hidden_states = hidden_states[:n]
-                pre_hc_head = pre_hc_head[:n]
+                if pre_hc_head is not None:
+                    pre_hc_head = pre_hc_head[:n]
                 token_indices = token_indices[:n]
                 if aux_hidden_states is not None:
                     aux_hidden_states = aux_hidden_states[:n]
