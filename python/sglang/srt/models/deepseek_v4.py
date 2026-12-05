@@ -2428,6 +2428,13 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _project_qkv_a(self, x_linear):
+        if self.fuse_wqa_wkv:
+            qkv_a, _ = self.wqkv_a(x_linear)
+            return qkv_a[..., : self.q_lora_rank], qkv_a
+        q_lora, _ = self.wq_a(x_linear)
+        return q_lora, None
+
     def _finish_npu_qkv(
         self, x, q_lora, qkv_a, positions=None, forward_batch=None, *, rope=None
     ):
@@ -2498,12 +2505,8 @@ class MQALayer(MqaAttentionBase):
             graph_qkv = graph.run(self, x, positions, forward_batch)
         if graph_qkv is not None:
             qkv_a = None
-        elif self.fuse_wqa_wkv:
-            qkv_a, _ = self.wqkv_a(x_linear)
-            q_lora = qkv_a[..., : self.q_lora_rank]
         else:
-            q_lora, _ = self.wq_a(x_linear)
-            qkv_a = None
+            q_lora, qkv_a = self._project_qkv_a(x_linear)
 
         fp8_2buff = is_unified_kv_fp8()
         is_decode = forward_batch.forward_mode.is_decode_or_idle()
