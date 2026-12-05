@@ -110,6 +110,8 @@ class PrefillQueryGraph:
         self.static_x.copy_(x)
         for value, buffer in zip(rope, self.static_rope, strict=True):
             buffer.copy_(value)
+        # Compare only the projection's three outputs. The attention backend
+        # consumes them with the current batch's page table and KV write slots.
         reference = (
             self.project(layer, x, rope) if checks < _REQUIRED_EAGER_MATCHES else None
         )
