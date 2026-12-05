@@ -145,6 +145,7 @@ def setUpModule():
 
 def _low_ratio_backend(*, ratios=(1, 2), window=128):
     backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+    backend._reuse_prefill_operands = False
     backend._dsv4_compress_ratios = (0,) + tuple(ratios)
     backend._dsv4_unique_compress_ratios = list(
         dict.fromkeys(backend._dsv4_compress_ratios)
@@ -2190,6 +2191,53 @@ class TestKernelMetadataBuilders(unittest.TestCase):
             self.assertIs(kwargs["cu_seqlens_q"], fm.actual_seq_lengths_q_pa)
             self.assertEqual(kwargs["layout_q"], "TND")
             self.assertEqual(kwargs["layout_k"], "PA_BBND")
+
+    def test_eager_layers_reuse_this_batchs_index_lengths(self):
+        backend, fm = self._backend()
+        batch = self._batch()
+        fm.dsv41_prefill_index_lengths = {}
+        recorder, calls = _metadata_recorder((1024,))
+        with patch.object(DS41, "quant_lightning_indexer_metadata_dsl", recorder):
+            backend._dsv41_index_kernel_metadata(batch)
+
+        self.assertEqual(set(fm.dsv41_prefill_index_lengths), {1, 2})
+        for _, args in calls:
+            ratio = args["cmp_ratio"]
+            lengths, residual = backend._dsv41_index_lengths(batch, ratio)
+            self.assertIs(lengths, args["seqused_k"])
+            self.assertIs(residual, args["cmp_residual_k"])
+            torch.testing.assert_close(lengths, batch.seq_lens // ratio)
+            if ratio == 1:
+                self.assertIsNone(residual)
+            else:
+                torch.testing.assert_close(residual, batch.seq_lens % ratio)
+
+        backend.forward_metadata = SimpleNamespace()
+        batch.seq_lens = torch.tensor([11, 8])
+        lengths, residual = backend._dsv41_index_lengths(batch, 2)
+        self.assertEqual(lengths.tolist(), [5, 4])
+        self.assertEqual(residual.tolist(), [1, 0])
+
+    def test_candidate_tables_share_the_current_compressed_lengths(self):
+        backend, fm = self._backend()
+        fm.dsv41_prefill_index_lengths = {}
+        qli, qli_calls = _metadata_recorder((1024,))
+        qsli, qsli_calls = _metadata_recorder((1024,))
+        backend._dsv41_candidate_block_size = 8
+        backend._dsv41_candidate_topk_blocks = 16
+        with (
+            patch.object(backend, "_dsv41_candidate_ratio", return_value=2),
+            patch.object(backend, "_dsv41_has_candidate_consumers", return_value=True),
+            patch.object(DS41, "quant_lightning_indexer_metadata_dsl", qli),
+            patch.object(DS41, "quant_sparse_lightning_indexer_metadata_dsl", qsli),
+        ):
+            backend._dsv41_index_kernel_metadata(self._batch())
+        lengths, residual = fm.dsv41_prefill_index_lengths[2]
+        candidate = qli_calls[-1][1]
+        self.assertIs(candidate["seqused_k"], lengths)
+        self.assertIs(candidate["cmp_residual_k"], residual)
+        self.assertIs(qsli_calls[0][1]["seqused_k"], lengths)
+        self.assertIsNone(qsli_calls[0][1]["cmp_residual_k"])
 
     def test_qli_metadata_is_skipped_until_the_query_metadata_exists(self):
         # The index builder must not depend on the compress pass having run.

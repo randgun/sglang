@@ -1946,7 +1946,7 @@ class LowRatioCompressAscendBackendMixin:
         # FINAL KV length (it includes the rows this block writes); decode
         # keeps reading seq_lens. Both are graph inputs refreshed every replay,
         # never a captured metadata buffer.
-        kv_lens = self._dsv41_qli_kv_lens(forward_batch)
+        compressed, residual = self._dsv41_index_lengths(forward_batch, ratio)
         # Same index_topk the metadata op and the graph buffer are sized with.
         topk = self._dsv4_index_topk
         key = (
@@ -1969,8 +1969,8 @@ class LowRatioCompressAscendBackendMixin:
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             cu_seqlens_k=None,
             seqused_q=None,
-            seqused_k=(kv_lens // ratio).to(torch.int32),
-            cmp_residual_k=(None if ratio == 1 else (kv_lens % ratio).to(torch.int32)),
+            seqused_k=compressed,
+            cmp_residual_k=residual,
             block_table=page_table.to(torch.int32),
             output_idx_offset=None,
             metadata=metadata,
@@ -2069,7 +2069,7 @@ class LowRatioCompressAscendBackendMixin:
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             cu_seqlens_k=None,
             seqused_q=None,
-            seqused_k=(self._dsv41_qli_kv_lens(forward_batch) // ratio).to(torch.int32),
+            seqused_k=self._dsv41_index_lengths(forward_batch, ratio)[0],
             # Only mask_mode=3 with cmp_ratio != 1 needs it; consumers are
             # ratio-1 layers.
             cmp_residual_k=None,
@@ -2088,6 +2088,19 @@ class LowRatioCompressAscendBackendMixin:
         )
         scored = indices.view(t, topk).to(torch.int32)
         return scored
+
+    def _dsv41_index_lengths(
+        self, forward_batch: ForwardBatch, ratio: int
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        cached = getattr(self.forward_metadata, "dsv41_prefill_index_lengths", None)
+        if cached:
+            return cached[ratio]
+        # Complete compressed groups index the KV cache. The remainder counts
+        # original tokens beyond the last full group; ratio 1 has no tail.
+        kv_lens = self._dsv41_qli_kv_lens(forward_batch)
+        compressed = (kv_lens // ratio).to(torch.int32)
+        residual = None if ratio == 1 else (kv_lens % ratio).to(torch.int32)
+        return compressed, residual
 
     def _dsv41_qli_kv_lens(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Per-request FINAL KV length for the QLI/QSLI ``seqused_k`` bound.
@@ -2155,8 +2168,12 @@ class LowRatioCompressAscendBackendMixin:
             out[key] = metadata
 
         batch_size = int(forward_batch.batch_size)
+        cached_lengths = getattr(fm, "dsv41_prefill_index_lengths", None)
         for ratio in self._dsv41_low_ratios():
             cmp_lens = (kv_lens // ratio).to(torch.int32)
+            residual = None if ratio == 1 else (kv_lens % ratio).to(torch.int32)
+            if cached_lengths is not None:
+                cached_lengths[ratio] = (cmp_lens, residual)
             keep(
                 f"c{ratio}a_qli_metadata",
                 ds41.quant_lightning_indexer_metadata_dsl(
@@ -2164,9 +2181,7 @@ class LowRatioCompressAscendBackendMixin:
                     seqused_q=None,
                     seqused_k=cmp_lens,
                     # mask_mode=3 + cmp_ratio != 1 requires the residual (README).
-                    cmp_residual_k=(
-                        None if ratio == 1 else (kv_lens % ratio).to(torch.int32)
-                    ),
+                    cmp_residual_k=residual,
                     batch_size=batch_size,
                     num_heads_q=self._dsv4_index_n_heads,
                     num_heads_k=1,
@@ -2179,42 +2194,47 @@ class LowRatioCompressAscendBackendMixin:
                 ),
             )
         candidate_ratio = self._dsv41_candidate_ratio()
-        if candidate_ratio is not None:
-            block = self._dsv41_candidate_block_size
-            if block <= 0 or self._dsv41_candidate_topk_blocks <= 0:
-                raise RuntimeError(
-                    "DeepSeek-V4.1 has a candidate source layer but no "
-                    f"candidate_topk_blocks/candidate_block_size "
-                    f"({self._dsv41_candidate_topk_blocks}/{block})."
-                )
-            cmp_lens = (kv_lens // candidate_ratio).to(torch.int32)
-            # Level one publishes blocks, so its dispatch table is a separate
-            # instance from the plain per-ratio one.
-            keep(
-                f"c{candidate_ratio}a_qli_candidate_metadata",
-                ds41.quant_lightning_indexer_metadata_dsl(
-                    cu_seqlens_q=cu_seqlens_q,
-                    seqused_q=None,
-                    seqused_k=cmp_lens,
-                    cmp_residual_k=(
-                        None
-                        if candidate_ratio == 1
-                        else (kv_lens % candidate_ratio).to(torch.int32)
-                    ),
-                    batch_size=batch_size,
-                    num_heads_q=self._dsv4_index_n_heads,
-                    num_heads_k=1,
-                    head_dim=self._dsv4_index_head_dim,
-                    topk=self._dsv4_index_topk,
-                    mask_mode=3,
-                    cmp_ratio=candidate_ratio,
-                    layout_q="TND",
-                    layout_k="PA_BBND",
-                    candidate_topk_blocks=self._dsv41_candidate_topk_blocks,
-                    candidate_block_size=block,
-                ),
+        if candidate_ratio is None:
+            return out
+        block = self._dsv41_candidate_block_size
+        if block <= 0 or self._dsv41_candidate_topk_blocks <= 0:
+            raise RuntimeError(
+                "DeepSeek-V4.1 has a candidate source layer but no "
+                f"candidate_topk_blocks/candidate_block_size "
+                f"({self._dsv41_candidate_topk_blocks}/{block})."
             )
-        if candidate_ratio is not None and self._dsv41_has_candidate_consumers():
+        if cached_lengths is not None and candidate_ratio in cached_lengths:
+            cmp_lens, residual = cached_lengths[candidate_ratio]
+        else:
+            cmp_lens = (kv_lens // candidate_ratio).to(torch.int32)
+            residual = (
+                None
+                if candidate_ratio == 1
+                else (kv_lens % candidate_ratio).to(torch.int32)
+            )
+        # Level one publishes blocks, so its dispatch table is a separate
+        # instance from the plain per-ratio one.
+        keep(
+            f"c{candidate_ratio}a_qli_candidate_metadata",
+            ds41.quant_lightning_indexer_metadata_dsl(
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_q=None,
+                seqused_k=cmp_lens,
+                cmp_residual_k=residual,
+                batch_size=batch_size,
+                num_heads_q=self._dsv4_index_n_heads,
+                num_heads_k=1,
+                head_dim=self._dsv4_index_head_dim,
+                topk=self._dsv4_index_topk,
+                mask_mode=3,
+                cmp_ratio=candidate_ratio,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                candidate_topk_blocks=self._dsv41_candidate_topk_blocks,
+                candidate_block_size=block,
+            ),
+        )
+        if self._dsv41_has_candidate_consumers():
             # QSLI only needs a scheduling bound: the visible block count per row.
             visible_blocks = (
                 torch.div(
@@ -2228,10 +2248,12 @@ class LowRatioCompressAscendBackendMixin:
             keep(
                 f"c{candidate_ratio}a_qsli_metadata",
                 ds41.quant_sparse_lightning_indexer_metadata_dsl(
-                    candidate_block_length=visible_blocks.to(torch.int32).view(-1, 1),
+                    candidate_block_length=visible_blocks.to(torch.int32).view(
+                        -1, 1
+                    ),
                     cu_seqlens_q=cu_seqlens_q,
                     seqused_q=None,
-                    seqused_k=(kv_lens // candidate_ratio).to(torch.int32),
+                    seqused_k=cmp_lens,
                     cmp_residual_k=None,
                     batch_size=batch_size,
                     num_heads_q=self._dsv4_index_n_heads,
@@ -2636,11 +2658,14 @@ class LowRatioCompressAscendBackendMixin:
                 )
             if query_tokens is not None:
                 topk = topk[:query_tokens]
-            # Reserved by the operator; derived so the value stays live.
-            kv_lens = getattr(fm, "dsv41_cp_kv_lens", None)
-            if kv_lens is None:
-                kv_lens = forward_batch.seq_lens
-            compressed_lens = (kv_lens // compress_ratio).to(torch.int32)
+            cached = getattr(fm, "dsv41_prefill_index_lengths", None)
+            if cached:
+                compressed_lens = cached[compress_ratio][0]
+            else:
+                kv_lens = getattr(fm, "dsv41_cp_kv_lens", None)
+                if kv_lens is None:
+                    kv_lens = forward_batch.seq_lens
+                compressed_lens = (kv_lens // compress_ratio).to(torch.int32)
             cmp_kv = pool.get_compress_buffer(layer.layer_id, False).view(torch.uint8)
             cmp_bt = getattr(fm, f"c{compress_ratio}_page_table").to(torch.int32)
             attn_kwargs.update(
@@ -3274,6 +3299,11 @@ class DeepseekV4AscendAttnBackend(
     ):
         super().__init__(model_runner, speculative_step_id=speculative_step_id)
         self.use_graph_swa_mask = False
+        self._reuse_prefill_operands = (
+            model_runner.server_args.disable_prefill_cuda_graph
+            and is_npu_arch35()
+            and get_parallel().attn_cp_size == get_parallel().attn_dcp_size == 1
+        )
         cfg = model_runner.model_config
         self._dsv4_config = cfg
         tp_size = get_parallel().attn_tp_size
@@ -5305,10 +5335,27 @@ class DeepseekV4AscendAttnBackend(
         self._init_dspark_sparse_metadata(forward_batch)
         if win_floor is not None:
             fm.dsv41_win_floor = win_floor
+        # The index metadata builder already computes these device tensors. Keep
+        # them on this batch's metadata so a bounded-replay tail owns its views.
+        if (
+            self._dsv4_has_low_ratio
+            and self._reuse_prefill_operands
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+        ):
+            fm.dsv41_prefill_index_lengths = {}
         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
 
         if self._dsv4_compress_ratios:
             self._build_npu_compress_metadata(forward_batch)
+
+        if getattr(fm, "dsv41_prefill_index_lengths", None):
+            if fm.swa_page_table is not None:
+                fm.swa_page_table = fm.swa_page_table.int()
+            for ratio in fm.dsv41_prefill_index_lengths:
+                for field in (f"c{ratio}_page_table", f"c{ratio}_index_page_table"):
+                    table = getattr(fm, field, None)
+                    if table is not None:
+                        setattr(fm, field, table.int())
 
         return self.forward_metadata
 
