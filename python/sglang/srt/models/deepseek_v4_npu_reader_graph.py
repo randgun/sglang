@@ -4,6 +4,7 @@ import copy
 import logging
 from contextlib import contextmanager
 from dataclasses import replace
+from enum import IntEnum
 
 import msgspec
 import torch
@@ -44,6 +45,16 @@ _READER_FIELDS = (
     "dsv41_cmp_topk_length_c1",
     "dsv41_cp_kv_lens",
 )
+
+
+class _Phase(IntEnum):
+    EAGER = 0
+    CAPTURE = 1
+    VALIDATE = 2
+    REPLAY = 3
+
+
+_MAX_CAPTURES = 2
 
 
 def _state_tensors(state):
@@ -141,6 +152,41 @@ def reader_blocks(layers, start, end, *, checks=3):
     return blocks
 
 
+def _run_layers(
+    layers, block_state, block_batch, block_ids, block_global_ids, block_positions
+):
+    recorder = get_global_expert_distribution_recorder()
+    for layer in layers:
+        with recorder.with_current_layer(layer.layer_id):
+            block_state = layer.forward_hc_pre_from_prev(
+                positions=block_positions,
+                state=block_state,
+                input_ids=block_ids,
+                input_ids_global=block_global_ids,
+                forward_batch=block_batch,
+            )
+    return _state_tensors(block_state)
+
+
+class _SwaPages:
+    """Snapshot the physical pages written by one reader block during admission."""
+
+    def __init__(self, backend, layers, slots):
+        slots = slots.reshape(-1).long()
+        self.pages = torch.unique(slots[slots >= 0] // backend.page_size)
+        pool = backend.token_to_kv_pool
+        self.buffers = [
+            pool.get_swa_buffer(layer.layer_id).view(torch.uint8) for layer in layers
+        ]
+
+    def read(self):
+        return tuple(buf.index_select(0, self.pages) for buf in self.buffers)
+
+    def restore(self, saved):
+        for buf, page_data in zip(self.buffers, saved, strict=True):
+            buf.index_copy_(0, self.pages, page_data)
+
+
 class _GraphInput:
     def __init__(self, batch, metadata, tensors):
         self.tensors = {
@@ -163,9 +209,10 @@ class _GraphInput:
             swa_out_cache_loc=self.tensors["slots"],
         )
         self.metadata.full_out_cache_loc = self.batch.out_cache_loc
+        bound = self.tensors["bound"]
         self.context = replace(
             get_forward_context(),
-            moe_num_token_non_padded=lambda: self.tensors["bound"],
+            moe_num_token_non_padded=lambda: bound,
         )
         self.graph = torch.npu.NPUGraph()
         self.output = None
@@ -180,6 +227,7 @@ class _GraphInput:
 class TailReaderGraph:
     def __init__(self, *, checks=3):
         self.checks = checks
+        self._votes = None
         self.clear()
 
     def clear(self):
@@ -190,13 +238,34 @@ class TailReaderGraph:
         # Every EP peer chooses the same number of forwards, including eager
         # references used during validation. Normal serving has the flag off.
         group = parallel.tp_group.cpu_group
-        phases = torch.empty(parallel.tp_size, dtype=torch.int64, device="cpu")
-        local = torch.tensor([local_phase], dtype=torch.int64, device="cpu")
+        if self._votes is None:
+            self._votes = (
+                torch.empty(1, dtype=torch.int64, device="cpu"),
+                torch.empty(parallel.tp_size, dtype=torch.int64, device="cpu"),
+            )
+        local, phases = self._votes
+        local.fill_(local_phase)
         all_gather_single(phases, local, group=group)
         agreed = phases.tolist()
         return agreed[0] if all(value == agreed[0] for value in agreed) else 0
 
-    def _inspect_inputs(
+    def _local_phase(self, key):
+        if key is None:
+            return _Phase.EAGER
+        capture = self.captures.get(key)
+        if capture is not None:
+            return (
+                _Phase.REPLAY if capture.comparisons >= self.checks else _Phase.VALIDATE
+            )
+        if len(self.captures) < _MAX_CAPTURES:
+            if key in self.warm:
+                return _Phase.CAPTURE
+            if len(self.warm) == _MAX_CAPTURES:
+                self.warm.pop(next(iter(self.warm)))
+            self.warm[key] = None
+        return _Phase.EAGER
+
+    def prepare_inputs(
         self, backend, tail, counts, batch, state, ids, global_ids, positions
     ):
         metadata = backend.forward_metadata
@@ -256,7 +325,7 @@ class TailReaderGraph:
     def try_run(
         self, layers, backend, tail, counts, batch, state, ids, global_ids, positions
     ):
-        key, live = self._inspect_inputs(
+        key, live = self.prepare_inputs(
             backend,
             tail,
             counts,
@@ -266,60 +335,30 @@ class TailReaderGraph:
             global_ids,
             positions,
         )
-        phase = 0
-        if key is not None:
-            capture = self.captures.get(key)
-            if capture is not None:
-                phase = 2 if capture.comparisons < self.checks else 3
-            elif key in self.warm and len(self.captures) < 2:
-                phase = 1
-            elif len(self.captures) < 2:
-                # An alternating pair of chunk shapes must both warm up. Bound
-                # the pending set when serving a stream of one-off lengths.
-                if len(self.warm) == 2 and key not in self.warm:
-                    self.warm.pop(next(iter(self.warm)))
-                self.warm[key] = None
-        phase = self._phase(phase, get_parallel())
-        if phase == 0:
+        phase = self._phase(self._local_phase(key), get_parallel())
+        if phase == _Phase.EAGER:
             return None
+        if phase == _Phase.REPLAY:
+            capture = self.captures[key]
+            capture.stage(live)
+            capture.graph.replay()
+            return _state(capture.output)
 
-        def run(block_state, block_batch, block_ids, block_global_ids, block_positions):
-            for layer in layers:
-                recorder = get_global_expert_distribution_recorder()
-                with recorder.with_current_layer(layer.layer_id):
-                    block_state = layer.forward_hc_pre_from_prev(
-                        positions=block_positions,
-                        state=block_state,
-                        input_ids=block_ids,
-                        input_ids_global=block_global_ids,
-                        forward_batch=block_batch,
-                    )
-            return _state_tensors(block_state)
-
-        if phase == 1:
-            capture = self.captures[key] = _GraphInput(
-                batch, backend.forward_metadata, live
-            )
+        if phase == _Phase.CAPTURE:
+            self.captures[key] = _GraphInput(batch, backend.forward_metadata, live)
+        capture = self.captures[key]
         capture.stage(live)
-        expected = None
-        if phase in (1, 2):
-            expected = tuple(
-                t.clone() if t is not None else None
-                for t in run(
-                    _state(_state_tensors(state)), batch, ids, global_ids, positions
-                )
+        pages = _SwaPages(backend, layers, tail.swa_out_cache_loc)
+        before = pages.read()
+        expected = tuple(
+            t.clone() if t is not None else None
+            for t in _run_layers(
+                layers, _state(_state_tensors(state)), batch, ids, global_ids, positions
             )
-            pool = backend.token_to_kv_pool
-            pages = torch.unique(
-                tail.swa_out_cache_loc.reshape(-1).long() // backend.page_size
-            )
-            caches = [
-                pool.get_swa_buffer(layer.layer_id).view(torch.uint8)
-                for layer in layers
-            ]
-            expected_pages = tuple(cache.index_select(0, pages) for cache in caches)
-
-        if phase == 1:
+        )
+        expected_pages = pages.read()
+        if phase == _Phase.CAPTURE:
+            pages.restore(before)
             main = torch.npu.current_stream(positions.device)
             side = torch.npu.Stream(device=positions.device)
             side.wait_stream(main)
@@ -331,7 +370,8 @@ class TailReaderGraph:
                 _bind_metadata(backend, capture.metadata),
                 torch.npu.graph(capture.graph, stream=side, auto_dispatch_capture=True),
             ):
-                capture.output = run(
+                capture.output = _run_layers(
+                    layers,
                     stable_state,
                     capture.batch,
                     capture.tensors["ids"],
@@ -339,35 +379,33 @@ class TailReaderGraph:
                     capture.batch.positions,
                 )
             main.wait_stream(side)
+        # A stale eager write must not make a missing graph write pass validation.
+        pages.restore(before)
         capture.graph.replay()
-        if expected is not None:
-            try:
-                _expect_equal(expected, capture.output, "mHC output")
-                _expect_equal(
-                    expected_pages,
-                    (cache.index_select(0, pages) for cache in caches),
-                    "SWA pages",
-                )
-                match = 1
-            except ValueError as exc:
-                logger.error(
-                    "Reader graph layers %d-%d: %s",
-                    layers[0].layer_id,
-                    layers[-1].layer_id,
-                    exc,
-                )
-                match = 0
-            if self._phase(match, get_parallel()) != 1:
-                raise RuntimeError(
-                    "Reader graph validation failed on at least one EP rank"
-                )
-            capture.comparisons += 1
-            if capture.comparisons == self.checks:
-                logger.info(
-                    "Validated NPU reader graph for context %s, layers %d-%d",
-                    key[0],
-                    layers[0].layer_id,
-                    layers[-1].layer_id,
-                )
-            return _state(expected)
-        return _state(capture.output)
+        try:
+            _expect_equal(expected, capture.output, "mHC output")
+            _expect_equal(
+                expected_pages,
+                pages.read(),
+                "SWA pages",
+            )
+            match = 1
+        except ValueError as exc:
+            logger.error(
+                "Reader graph layers %d-%d: %s",
+                layers[0].layer_id,
+                layers[-1].layer_id,
+                exc,
+            )
+            match = 0
+        if self._phase(match, get_parallel()) != 1:
+            raise RuntimeError("Reader graph validation failed on at least one EP rank")
+        capture.comparisons += 1
+        if capture.comparisons == self.checks:
+            logger.info(
+                "Validated NPU reader graph for context %s, layers %d-%d",
+                key[0],
+                layers[0].layer_id,
+                layers[-1].layer_id,
+            )
+        return _state(expected)

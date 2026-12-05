@@ -53,7 +53,7 @@ class TestReaderGraph(unittest.TestCase):
 
     def test_pending_shapes_stay_bounded_and_refit_clears_cache(self):
         runner = reader.TailReaderGraph()
-        runner._inspect_inputs = Mock(side_effect=[(i, {}) for i in range(6)])
+        runner.prepare_inputs = Mock(side_effect=[(i, {}) for i in range(6)])
         with (
             patch.object(reader, "get_parallel"),
             patch.object(runner, "_phase", return_value=0),
@@ -71,3 +71,69 @@ class TestReaderGraph(unittest.TestCase):
         reader._expect_equal((page,), (page.clone(),), "SWA")
         with self.assertRaisesRegex(ValueError, "SWA"):
             reader._expect_equal((page,), (page.roll(1),), "SWA")
+
+    def test_validation_does_not_inherit_eager_swa_writes(self):
+        slots = torch.tensor([2, 3, -1])
+        cache = torch.arange(8, dtype=torch.uint8).reshape(4, 2)
+        pool = SimpleNamespace(get_swa_buffer=lambda _: cache)
+        backend = SimpleNamespace(page_size=2, token_to_kv_pool=pool)
+        layer = SimpleNamespace(layer_id=21)
+        pages = reader._SwaPages(backend, [layer], slots)
+        before = pages.read()
+        cache[1].fill_(91)  # Reference writes both slots.
+        expected = pages.read()
+        cache[2].fill_(64)  # A neighboring page must remain untouched.
+        pages.restore(before)
+        cache[1, 0] = 91  # Simulate a graph that omits the second slot.
+        with self.assertRaisesRegex(ValueError, "SWA"):
+            reader._expect_equal(expected, pages.read(), "SWA pages")
+        cache[1, 1] = 91
+        reader._expect_equal(expected, pages.read(), "SWA pages")
+        self.assertEqual(cache[2].tolist(), [64, 64])
+
+    def test_runner_rejects_replay_that_skips_the_cache_write(self):
+        state = reader.mhc.HcState(torch.ones(2))
+        cache = torch.zeros((3, 2), dtype=torch.uint8)
+        backend = SimpleNamespace(
+            page_size=2,
+            token_to_kv_pool=SimpleNamespace(get_swa_buffer=lambda _: cache),
+        )
+        tail = SimpleNamespace(swa_out_cache_loc=torch.tensor([2, 3]))
+        key = ((128,),)
+        runner = reader.TailReaderGraph()
+        runner.prepare_inputs = Mock(return_value=(key, {}))
+        capture = Mock(comparisons=0, output=reader._state_tensors(state))
+        runner.captures[key] = capture
+
+        def eager(layers, current, *args):
+            cache[1].fill_(9)
+            return reader._state_tensors(current)
+
+        args = (
+            [SimpleNamespace(layer_id=21)],
+            backend,
+            tail,
+            None,
+            None,
+            state,
+            None,
+            None,
+            None,
+        )
+        with (
+            patch.object(reader, "get_parallel"),
+            patch.object(runner, "_phase", side_effect=lambda phase, _: phase),
+            patch.object(reader, "_run_layers", side_effect=eager),
+        ):
+            with (
+                self.assertLogs(reader.logger, level="ERROR"),
+                self.assertRaisesRegex(RuntimeError, "validation failed"),
+            ):
+                runner.try_run(*args)
+            capture.graph.replay.assert_called_once()
+            self.assertEqual(capture.comparisons, 0)
+            self.assertEqual(cache[1].tolist(), [0, 0])
+
+            capture.graph.replay.side_effect = lambda: cache[1].fill_(9)
+            runner.try_run(*args)
+            self.assertEqual(capture.comparisons, 1)
