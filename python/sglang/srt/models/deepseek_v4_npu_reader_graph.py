@@ -199,6 +199,10 @@ class _GraphInput:
             name: None if value is None else torch.empty_like(value)
             for name, value in tensors.items()
         }
+        # The signature fixes which inputs are present. Only their values change.
+        self.stage_targets = [
+            (name, target) for name, target in self.tensors.items() if target is not None
+        ]
         self.batch = copy.copy(batch)
         self.batch._dsv4_npu_rope_memo = {}
         for field in _BATCH_FIELDS:
@@ -225,9 +229,8 @@ class _GraphInput:
         self.comparisons = 0
 
     def stage(self, live):
-        for name, value in live.items():
-            if value is not None:
-                self.tensors[name].copy_(value)
+        for name, target in self.stage_targets:
+            target.copy_(live[name])
 
 
 class TailReaderGraph:
@@ -377,12 +380,8 @@ class TailReaderGraph:
             )
         )
         if replay_key is not None:
-            capture = self.captures.get(key)
-            if (
-                key != replay_key
-                or capture is None
-                or capture.comparisons < self.checks
-            ):
+            # The vote already checked capture and validation for this key.
+            if key != replay_key:
                 # Switching locally to eager here could reorder EP kernels.
                 raise RuntimeError(
                     "Agreed tail reader replay inputs changed within the forward"
