@@ -1642,7 +1642,7 @@ class DeepseekV2MoE(nn.Module):
             if routing.in_buffer:
                 # run_mega_gate wrote the physical ids/weights straight into the
                 # AscendOps DeepGEMM SymmBuffer; hand those views to the
-                # dispatcher so run_deepgemm_prefill can skip its copy.
+                # dispatcher so run_deepgemm_mega_moe can skip its copy.
                 rows = hidden_states.shape[0]
                 topk_output = StandardTopKOutput(
                     gate_buf.topk_weights[:rows],

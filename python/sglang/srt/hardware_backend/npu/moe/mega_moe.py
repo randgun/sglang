@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -17,11 +18,13 @@ if TYPE_CHECKING:
 _BUFFER_NAME = "ascend_ops_mega_moe"
 
 
-class _BufferRegistration(NamedTuple):
+@dataclass
+class _BufferRegistration:
     handle: Any
     geometry: dict
     capacity: int
     provider: str = "cann"
+    secondary: Any = None
 
 
 def _mega_moe_ops():
@@ -44,8 +47,10 @@ def _mega_moe_ops():
     return mega_moe, get_symm_buffer_for_mega_moe
 
 
-def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35):
-    """Return the process group's symmetric EP buffer, creating it once.
+def _get_buffer_registration(
+    layer, x, config, state, quant_mode, quant_dtype, is_arch35
+):
+    """Return the process group's symmetric EP registration, creating it once.
 
     CANN registers one buffer per group. DeepGEMM supports multiple named
     registrations on the same communicator. Give the draft its own allocation
@@ -53,9 +58,9 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
     forwards. Layers of each model reuse their model's registration.
     """
     dispatcher = getattr(layer, "dispatcher", None)
-    buffer = getattr(dispatcher, "_mega_moe_symm_buffer", None)
-    if buffer is not None:
-        return buffer
+    registered = getattr(dispatcher, "_mega_moe_buffer_registration", None)
+    if registered is not None and registered.handle is not None:
+        return registered
 
     buffers = get_buffer(_BUFFER_NAME, dict)
     geometry = dict(
@@ -98,11 +103,9 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
                 max_recv_token_num=0,
                 **geometry,
             )
-        buffers[key] = _BufferRegistration(
-            buffer, geometry, capacity, state.provider
-        )
+        registered = _BufferRegistration(buffer, geometry, capacity, state.provider)
+        buffers[key] = registered
     else:
-        buffer = registered.handle
         capacity_fits = (
             capacity <= registered.capacity
             if is_arch35
@@ -123,8 +126,8 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
                 "--speculative-moe-ascend-ops-config."
             )
     if dispatcher is not None:
-        dispatcher._mega_moe_symm_buffer = buffer
-    return buffer
+        dispatcher._mega_moe_buffer_registration = registered
+    return registered
 
 
 def destroy_mega_moe_buffers() -> None:
@@ -132,7 +135,12 @@ def destroy_mega_moe_buffers() -> None:
     if buffers:
         torch.npu.synchronize()
         for key in list(buffers):
-            buffers[key].handle.destroy()
+            registered = buffers[key]
+            if registered.secondary is not None:
+                registered.secondary.destroy()
+                registered.secondary = None
+            registered.handle.destroy()
+            registered.handle = None
             del buffers[key]
 
 
@@ -348,7 +356,8 @@ def run_mega_moe(
 ) -> torch.Tensor:
     if state.provider == "deepgemm":
         from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
-            run_deepgemm_prefill,
+            allocate_secondary_workspace,
+            run_deepgemm_mega_moe,
         )
 
         if (
@@ -358,10 +367,17 @@ def run_mega_moe(
             or config.gemm1_clamp_limit is not None
         ):
             raise ValueError("DeepGEMM Prefill requires packed FP4 weights and SwiGLU")
-        buffer = _get_symm_buffer(
+        registered = _get_buffer_registration(
             config.layer, x, config, state, 4, torch.float8_e4m3fn, True
         )
-        return run_deepgemm_prefill(x, config, state, buffer)
+        secondary = None
+        if state.double_buffer and state.tile_count > 1:
+            if registered.secondary is None:
+                registered.secondary = allocate_secondary_workspace(registered.handle)
+            secondary = registered.secondary
+        return run_deepgemm_mega_moe(
+            x, config, state, registered.handle, secondary_workspace=secondary
+        )
 
     mega_moe, _ = _mega_moe_ops()
 
@@ -418,9 +434,9 @@ def run_mega_moe(
         topk_weights=weights,
         l1_weights=w13,
         l2_weights=w2,
-        sym_buffer=_get_symm_buffer(
+        sym_buffer=_get_buffer_registration(
             layer, x, config, state, quant_mode, quant_dtype, is_arch35
-        ),
+        ).handle,
         l1_weights_sf=s13,
         l2_weights_sf=s2,
         l1_bias=b13,
