@@ -1609,9 +1609,6 @@ class LowRatioCompressAscendBackendMixin:
         # Replicate the compressed history and pending pair state on every rank,
         # so decode/verify can use the ordinary request-major cache layout.
         if run_compressor and layer.compressor is not None:
-            x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
-            )
             with self.use_dsv4_cp_full_metadata(forward_batch):
                 # Match the row extent used by _build_dsv41_ratio_metadata,
                 # including any physical rows required by the compressor ABI.
@@ -1621,15 +1618,32 @@ class LowRatioCompressAscendBackendMixin:
                 query_tokens = self._dsv41_query_row_count(forward_batch)
                 if query_tokens is not None:
                     target_rows = min(target_rows, query_tokens)
-                if x_global.shape[0] < target_rows:
-                    x_global = F.pad(
-                        x_global, (0, 0, 0, target_rows - x_global.shape[0])
+                plan = None
+                if (
+                    layer.compress_ratio == 2
+                    and is_npu_arch35()
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                ):
+                    plan = self._dsv41_local_c2_plan(
+                        forward_batch, target_rows, x.device
                     )
+                if plan is None:
+                    x_global = cp_materialize_global_token_order(
+                        x.contiguous(), forward_batch, torch.cuda.current_stream()
+                    )
+                    if x_global.shape[0] < target_rows:
+                        x_global = F.pad(
+                            x_global, (0, 0, 0, target_rows - x_global.shape[0])
+                        )
+                    compressor_input = x_global[:target_rows]
+                else:
+                    compressor_input = x
                 latent = self._low_ratio_compress(
                     layer,
-                    x_global[:target_rows],
+                    compressor_input,
                     forward_batch.positions,
                     forward_batch,
+                    c2_cp_plan=plan,
                 )
                 if run_indexer and layer.indexer is not None and layer.indexer.owns_k:
                     self._dsv41_index_k_store(layer, latent)
@@ -1640,6 +1654,35 @@ class LowRatioCompressAscendBackendMixin:
             self._low_ratio_index_topk(
                 layer, None, x, q_lora, positions, forward_batch, store_index_k=False
             )
+
+    def _dsv41_local_c2_plan(self, forward_batch, target_rows, device):
+        fm = self.forward_metadata
+        if not hasattr(fm, "dsv41_local_c2_plan"):
+            fm.dsv41_local_c2_plan = None
+            strategy = get_cp_strategy()
+            meta = forward_batch.attn_cp_metadata
+            lengths = self._to_cpu_int_list(forward_batch.extend_seq_lens_cpu)
+            prefixes = self._to_cpu_int_list(forward_batch.extend_prefix_lens_cpu)
+            if (
+                strategy is not None
+                and strategy.name == "zigzag"
+                and lengths is not None
+                and prefixes is not None
+                and meta.total_seq_lens == target_rows == sum(lengths)
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.c2_cp import build_c2_cp_plan
+
+                fm.dsv41_local_c2_plan = build_c2_cp_plan(
+                    lengths,
+                    prefixes,
+                    meta.split_list,
+                    meta.zigzag_index,
+                    strategy.cp_size,
+                    strategy.cp_rank,
+                    self.token_to_kv_pool.get_ring_size(2),
+                    device,
+                )
+        return fm.dsv41_local_c2_plan
 
     def write_tail_source_kv(self, *, layer, x, positions, forward_batch) -> None:
         """Write the tail source layer's compressed KV and index K on the full
@@ -1661,7 +1704,7 @@ class LowRatioCompressAscendBackendMixin:
                 self._dsv41_index_k_store(layer, latent)
         self.tail_source_kv_layer_id = layer.layer_id
 
-    def _low_ratio_compress(self, layer, x, pos, forward_batch):
+    def _low_ratio_compress(self, layer, x, pos, forward_batch, *, c2_cp_plan=None):
         """Project, normalize and RoPE one ratio-1/2 compressed latent, then
         write it into the ratio's compressed pool. Returns the pre-RoPE latent
         for the index step.
@@ -1687,17 +1730,34 @@ class LowRatioCompressAscendBackendMixin:
             compress = (
                 _ds41_ops().compressor if is_npu_arch35() else _dsv41_a3_compressor
             )
-            kv = compress(
-                x=x.view(-1, x.shape[-1]),
-                wkv=compressor.wkv.weight,
-                wgate=compressor.wgate.weight,
-                seqused=fm.seqused,
-                start_pos=fm.start_pos,
-                cmp_ratio=ratio,
-                cu_seqlens=fm.actual_seq_lengths_q_pa,
-                state_cache=state_pool.state_cache_3d,
-                state_block_table=fm.dsv4_cycle_state_block_table,
-            )
+            if c2_cp_plan is None:
+                kv = compress(
+                    x=x.view(-1, x.shape[-1]),
+                    wkv=compressor.wkv.weight,
+                    wgate=compressor.wgate.weight,
+                    seqused=fm.seqused,
+                    start_pos=fm.start_pos,
+                    cmp_ratio=ratio,
+                    cu_seqlens=fm.actual_seq_lengths_q_pa,
+                    state_cache=state_pool.state_cache_3d,
+                    state_block_table=fm.dsv4_cycle_state_block_table,
+                )
+            else:
+                from sglang.srt.hardware_backend.npu.dsv4.c2_cp import compress_c2_cp
+
+                comp = compress_c2_cp(
+                    x,
+                    compressor.wkv.weight,
+                    compressor.wgate.weight,
+                    state_pool.state_cache_3d,
+                    fm.dsv4_cycle_state_block_table,
+                    c2_cp_plan,
+                    get_parallel().attn_cp_group,
+                    compress,
+                )
+                output_rows = fm.c2_loc.numel()
+                assert c2_cp_plan.total_groups <= output_rows
+                kv = F.pad(comp, (0, 0, 0, output_rows - c2_cp_plan.total_groups))
         out_dim = kv.shape[-1]
         kv = torch_npu.npu_rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
         latent = kv.clone()
@@ -5275,7 +5335,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.
