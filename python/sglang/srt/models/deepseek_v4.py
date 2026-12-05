@@ -828,6 +828,12 @@ def deepseek_v4_attention_with_output(
     forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]
 
     attn_backend = get_attn_backend()
+    # NPU backends that can write into the caller's buffer take it directly:
+    # the tail's out buffer is graph-owned, so the copy below would be a pure
+    # TensorMove on every layer. Backends that ignore ``out`` return their own
+    # tensor and the copy still runs.
+    out_rows = output[:real_num_tokens]
+    out_kwargs = {"out": out_rows} if _is_npu else {}
     try:
         ret = attn_backend.forward(
             q=query,
@@ -838,16 +844,18 @@ def deepseek_v4_attention_with_output(
             compress_ratio=compress_ratio,
             attn_sink=attn_sink,
             save_kv_cache=save_kv_cache,
+            **out_kwargs,
         )
     finally:
         forward_batch.out_cache_loc = original_out_cache_loc
 
-    assert output[:real_num_tokens].numel() == ret.numel(), (
-        f"Output tensor element mismatch: {output[:real_num_tokens].numel()} != {ret.numel()}"
-    )
-
-    output[:real_num_tokens].view(ret.shape).copy_(ret)
-    output[real_num_tokens:].zero_()
+    if ret is not out_rows:
+        assert out_rows.numel() == ret.numel(), (
+            f"Output tensor element mismatch: {out_rows.numel()} != {ret.numel()}"
+        )
+        out_rows.view(ret.shape).copy_(ret)
+    if real_num_tokens < output.shape[0]:
+        output[real_num_tokens:].zero_()
     return
 
 
