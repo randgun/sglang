@@ -738,6 +738,7 @@ class TestMlaPrefixCacheDcp(unittest.TestCase):
         backend.req_to_token_pool = SimpleNamespace(req_to_token=mapping)
         batch = SimpleNamespace(
             forward_mode=mode,
+            logical_forward_mode=mode,
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens,
             extend_seq_lens=queries,
@@ -1124,6 +1125,7 @@ class TestDcpExtendMetadata(unittest.TestCase):
         metadata = NPUDecodeContextParallelMetadata()
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.EXTEND,
             seq_lens=torch.tensor([603]),
             seq_lens_cpu=torch.tensor([603]),
             extend_seq_lens=torch.tensor([91]),
@@ -1162,6 +1164,42 @@ class TestDcpExtendMetadata(unittest.TestCase):
             )
             actual[piece.out_start : piece.out_end] = scratch[piece.index]
         self.assertTrue(torch.equal(actual, torch.arange(603)))
+
+
+class TestAscendPrefillPageTable(CustomTestCase):
+    def test_extend_builds_both_page_tables_without_scalar_reads(self):
+        """An extend can trim KV page tables without reading a device scalar."""
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.page_size = 4
+        backend.use_quant_flash_attn = backend.dense_mla_dcp_target = False
+        backend.use_mla = backend.dsa_dcp_target = False
+        backend.use_flash_mla = backend.use_paged_mtp = False
+        backend.use_sliding_window_kv_pool = False
+        backend.is_hybrid_swa = True
+        backend.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(80, dtype=torch.int32).view(4, 20)
+        )
+        backend.full_to_swa_index_mapping = torch.arange(80, dtype=torch.int32) + 400
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.EXTEND,
+            seq_lens=torch.tensor([8, 9]),
+            seq_lens_cpu=torch.tensor([8, 9]),
+            extend_seq_lens=torch.tensor([4, 1]),
+            extend_seq_lens_cpu=[4, 1],
+            req_pool_indices=torch.tensor([2, 1]),
+        )
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as profiler:
+            backend.init_forward_metadata(batch)
+        ops = {event.name for event in profiler.events()}
+        self.assertNotIn("aten::_local_scalar_dense", ops)
+        metadata = backend.forward_metadata
+        self.assertEqual(metadata.block_tables.tolist(), [[10, 11, 12], [5, 6, 7]])
+        self.assertEqual(
+            metadata.block_tables_swa.tolist(), [[110, 111, 112], [105, 106, 107]]
+        )
 
 
 class TestAscendKPoolPrefillCP(CustomTestCase):

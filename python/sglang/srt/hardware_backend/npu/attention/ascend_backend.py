@@ -679,8 +679,11 @@ class AscendAttnBackend(AttentionBackend):
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
         ):
-            seq_lens_max = forward_batch.seq_lens.max()
-            if forward_batch.forward_mode.is_target_verify():
+            if forward_batch.logical_forward_mode is ForwardMode.EXTEND:
+                # Prefill publishes both lengths from the same batch. Slicing
+                # with a device tensor would implicitly synchronize to read it.
+                seq_lens_max = max(forward_batch.seq_lens_cpu.tolist(), default=0)
+            elif forward_batch.forward_mode.is_target_verify():
                 if (
                     forward_batch.spec_algorithm is not None
                     and forward_batch.spec_algorithm.is_dflash()
