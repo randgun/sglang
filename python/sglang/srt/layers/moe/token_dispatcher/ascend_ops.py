@@ -738,6 +738,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         rank = dist.get_rank(group=group)
         local_start = rank * local_experts
         local_end = local_start + local_experts
+        # Rows identify senders. This column slice selects the experts owned
+        # here; the runner needs that per-expert breakdown after the exchange.
         recv_counts = gathered_counts[:, local_start:local_end]
         # all_to_all_single needs host splits. Copy both vectors together.
         rows_to_peer = local_counts.view(ep_size, local_experts).sum(dim=1)
