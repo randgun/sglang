@@ -43,6 +43,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.mhc import resolve_premix
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
@@ -582,21 +583,8 @@ def _npu_combine_premix(
         # one-hot (stream 0 on its own).
         apply_pre = x.new_zeros((x.shape[0], cfg.mult), dtype=torch.float32)
         apply_pre[:, 0] = 1.0
-    from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
-
-    y, post_mix, comb, pre = mhc_pre_dpskv4(
-        x,
-        hc.fn,
-        hc.scale,
-        hc.base,
-        cfg.mult,
-        cfg.sinkhorn_iters,
-        cfg.eps,
-        cfg.rms_eps,
-        pre_mix=apply_pre,
-        return_pre=True,
-        impl=_mhc_pre_impl(),
-    )
+    premix = resolve_premix(os.environ.get("SGLANG_MHC_IMPL"), _mhc_pre_impl)
+    y, post_mix, comb, pre = premix(hc, x, apply_pre)
     state.stats = (pre, post_mix, comb)
     return hc.norm(y)
 
