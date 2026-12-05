@@ -1496,13 +1496,15 @@ class TestRotationGraftDecline(_TreeCoreBackendCase):
 
     def test_foreign_base_tail_declined(self):
         tree = _unified_tree(page_size=self.PS)
+        # Build a 4-token edge followed by an 8-token edge.
+        self._seed_chain(tree, list(range(4)), base=1)
         self._seed_chain(tree, list(range(12)), base=1)
-        # Same 8-token prefix, different suffix, allocated under base 3.
+        # Match the first edge and one page of the second, then diverge.
         key = list(range(8)) + [90, 91, 92, 93]
         res = _insert(tree, key, rotation_base=3)
         self.assertTrue(res.rotation_tail_declined)
         self.assertEqual(res.prefix_len, 8)
-        # The suffix is NOT cached: a full-key match stops at the seam.
+        # The rotation conflict leaves the new suffix uncached.
         self.assertEqual(_match_len(tree, key), 8)
 
     def test_empty_page_aligned_key_insert(self):
