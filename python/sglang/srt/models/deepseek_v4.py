@@ -220,6 +220,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -5518,12 +5519,47 @@ class DeepseekV4Model(nn.Module):
             )
         hidden_states = self.norm(hidden_states)
 
+        return self._restore_prefill_output_layout(
+            hidden_states=hidden_states,
+            pre_hc_head=pre_hc_head,
+            tail=tail,
+            num_tokens=input_ids.shape[0],
+            forward_batch=forward_batch,
+            capture_dspark=capture_dspark,
+            dspark_aux_hidden_states=dspark_aux_hidden_states,
+        )
+
+    def _restore_prefill_output_layout(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        pre_hc_head: Optional[torch.Tensor],
+        tail: Optional[LateLayerTail],
+        num_tokens: int,
+        forward_batch: ForwardBatch,
+        capture_dspark: bool,
+        dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+    ):
+        # Breakable capture shares one output buffer across its token buckets.
+        # Only capture-wide settings may change the output structure.
+        if (
+            _is_npu
+            and self.config.model_type == "deepseek_v41"
+            and self.decoder_replay_tail is not None
+            and is_in_breakable_cuda_graph()
+            and not forward_batch.capture_hidden_mode.need_capture()
+            and not capture_dspark
+            and get_spec().speculative_algorithm is None
+            and get_parallel().attn_cp_size == 1
+            and get_attn_backend().token_to_kv_pool.request_window is None
+        ):
+            pre_hc_head = None
+
         # DSpark's model-boundary hook gathers compact tail rows. Other CP
         # outputs are gathered with this rank's full shard layout.
         cuda_cp_tail = not capture_dspark and _needs_cp_tail_scatter(
             tail, forward_batch
         )
-        num_tokens = input_ids.shape[0]
         if tail is not None and (not capture_dspark or cuda_cp_tail):
             # The logits processor indexes rows by the full extend layout.
             hidden_states = _scatter_tail_rows(
@@ -5532,12 +5568,13 @@ class DeepseekV4Model(nn.Module):
                 num_tokens=num_tokens,
                 zero=cuda_cp_tail,
             )
-            pre_hc_head = _scatter_tail_rows(
-                tail=tail,
-                rows=pre_hc_head,
-                num_tokens=num_tokens,
-                zero=cuda_cp_tail,
-            )
+            if pre_hc_head is not None:
+                pre_hc_head = _scatter_tail_rows(
+                    tail=tail,
+                    rows=pre_hc_head,
+                    num_tokens=num_tokens,
+                    zero=cuda_cp_tail,
+                )
         if capture_dspark:
             return (hidden_states, pre_hc_head), _finalize_dspark_aux(
                 dspark_aux_hidden_states, tail, num_tokens, cuda_cp_tail

@@ -3026,6 +3026,48 @@ def _v41_prefill_batch(*, positions, out_cache_loc, req_index=2):
     )
 
 
+class TestV41PrefillMetadataStaging(CustomTestCase):
+    def test_query_offsets_reuse_the_staged_lengths(self):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        staged_lens = torch.tensor([4, 128, 0], dtype=torch.int32)
+        reductions = []
+
+        class TraceCumsum(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten.cumsum.default:
+                    reductions.append(args[0])
+                return func(*args, **(kwargs or {}))
+
+        backend = _v41_prefill_backend()
+        backend._dsv4_compress_ratios = ()
+        backend._is_dspark_draft_worker = False
+        backend.enable_encoder_swa_bounded_replay = False
+        fm = dsv4_backend.ForwardMetadata(
+            actual_seq_lengths_kv=torch.tensor([9, 1024, 0])
+        )
+        mode = dsv4_backend.ForwardMode.EXTEND
+        batch = SimpleNamespace(
+            forward_mode=mode,
+            logical_forward_mode=mode,
+            spec_algorithm=None,
+            seq_lens=fm.actual_seq_lengths_kv,
+            extend_seq_lens=staged_lens,
+            extend_seq_lens_cpu=[4, 128, 0],
+        )
+        with (
+            patch.object(dsv4_backend.AscendAttnBackend, "init_forward_metadata"),
+            patch.object(backend, "_compute_kernel_metadata", return_value={}),
+            TraceCumsum(),
+        ):
+            backend.forward_metadata = fm
+            result = backend._build_npu_forward_metadata(batch)
+        self.assertTrue(any(tensor is staged_lens for tensor in reductions))
+        expected = torch.tensor([0, 4, 132, 132], dtype=torch.int32)
+        torch.testing.assert_close(result.actual_seq_lengths_q_pa, expected)
+        torch.testing.assert_close(result.actual_seq_lengths_q_pa_cpu, expected)
+
+
 class TestV41ExactTailGraph(CustomTestCase):
     def test_replay_reuses_prepared_tail_without_duplicate_dispatch(self):
         for bucket_rows in (2048, 4096):

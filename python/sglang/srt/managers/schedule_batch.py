@@ -1147,8 +1147,8 @@ class Req(ReqDllmMixin):
     def extend_len(self) -> int:
         return self.extend_end - self.prefix_len
 
-    def get_fill_ids(self) -> array:
-        return self.full_untruncated_fill_ids[: self.extend_end]
+    def get_fill_ids(self, *, start: int = 0) -> array:
+        return self.full_untruncated_fill_ids[start : self.extend_end]
 
     def refresh_fill_ids(self) -> None:
         """Keep full_untruncated_fill_ids == origin_input_ids + output_ids by
@@ -2413,7 +2413,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+        input_ids = [r.get_fill_ids(start=r.prefix_len) for r in reqs]
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         seq_lens = [r.extend_end for r in reqs]
         orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]

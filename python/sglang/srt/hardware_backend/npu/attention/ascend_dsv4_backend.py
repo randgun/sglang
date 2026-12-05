@@ -6016,8 +6016,16 @@ class DeepseekV4AscendAttnBackend(
                 seq_lens_cpu = torch.tensor(seq_lens_cpu, dtype=torch.int32)
             else:
                 seq_lens_cpu = seq_lens_cpu.int()
-            actual_q_cpu = torch.cumsum(seq_lens_cpu, dim=0).int()
-            actual_q = actual_q_cpu.to(device)
+            actual_q_cpu = torch.cumsum(seq_lens_cpu, dim=0, dtype=torch.int32)
+            extend_lens = forward_batch.extend_seq_lens
+            if (
+                forward_batch.logical_forward_mode is ForwardMode.EXTEND
+                and extend_lens is not None
+                and extend_lens.numel() == actual_q_cpu.numel()
+            ):
+                actual_q = torch.cumsum(extend_lens, dim=0, dtype=torch.int32)
+            else:
+                actual_q = actual_q_cpu.to(device)
             fm.actual_seq_lengths_q = actual_q
             fm.actual_seq_lengths_q_pa = torch.cat(
                 [torch.zeros(1, dtype=torch.int32, device=device), actual_q],

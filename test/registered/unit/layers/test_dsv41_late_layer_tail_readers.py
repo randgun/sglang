@@ -330,6 +330,60 @@ class TestPrefillGraphReplayContext(CustomTestCase):
 
 
 class TestNPUDecoderTailGraph(CustomTestCase):
+    def test_prefill_graph_omits_only_unused_pre_head_states(self):
+        model = SimpleNamespace(
+            config=SimpleNamespace(model_type="deepseek_v41"),
+            decoder_replay_tail=object(),
+        )
+        backend = SimpleNamespace(token_to_kv_pool=SimpleNamespace(request_window=None))
+        with (
+            patch.object(deepseek_v4, "_is_npu", True),
+            patch.object(deepseek_v4, "is_in_breakable_cuda_graph", return_value=True),
+            patch.object(deepseek_v4, "get_attn_backend", return_value=backend),
+            patch.object(
+                deepseek_v4,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_cp_size=1),
+            ),
+            patch.object(
+                deepseek_v4,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_algorithm=None),
+            ),
+        ):
+            for rows, mode, use_tail in (
+                (4, CaptureHiddenMode.NULL, True),
+                (2, CaptureHiddenMode.NULL, False),
+                (4, CaptureHiddenMode.LAST, True),
+                (4, CaptureHiddenMode.FULL, True),
+            ):
+                with self.subTest(rows=rows, mode=mode, use_tail=use_tail):
+                    values = torch.arange(1, rows + 1).view(-1, 1)
+                    pre_head = values.expand(-1, 3)
+                    tail = (
+                        SimpleNamespace(scatter_indices=torch.arange(rows - 1, -1, -1))
+                        if use_tail
+                        else None
+                    )
+                    restored, saved_pre = (
+                        DeepseekV4Model._restore_prefill_output_layout(
+                            model,
+                            hidden_states=values,
+                            pre_hc_head=pre_head,
+                            tail=tail,
+                            num_tokens=rows,
+                            forward_batch=SimpleNamespace(capture_hidden_mode=mode),
+                            capture_dspark=False,
+                            dspark_aux_hidden_states=None,
+                        )
+                    )
+                    expected = values.flip(0) if use_tail else values
+                    torch.testing.assert_close(restored, expected)
+                    if mode.need_capture():
+                        torch.testing.assert_close(saved_pre, expected.expand(-1, 3))
+                    else:
+                        self.assertIsNone(saved_pre)
+
     def test_disabling_inner_graph_keeps_the_outer_tail_break(self):
         model = SimpleNamespace(
             config=SimpleNamespace(model_type="deepseek_v41"),
