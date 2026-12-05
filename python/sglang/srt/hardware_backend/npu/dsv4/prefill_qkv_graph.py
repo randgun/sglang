@@ -16,6 +16,7 @@ class PrefillQueryGraph:
     def __init__(self, *, rows: int = 2048, counts: Counter | None = None):
         self.counts = Counter() if counts is None else counts
         self.rows = rows
+        self._replay_counter = f"q_graph_replay_{rows}"
         self.tail = (
             PrefillQueryGraph(rows=128, counts=self.counts) if rows == 2048 else None
         )
@@ -86,16 +87,18 @@ class PrefillQueryGraph:
             return None
         if self.main_stream is None:
             self.main_stream = stream
-            self.side_stream = torch.npu.Stream(device=x.device)
-            self.pool = torch.npu.graph_pool_handle()
-            self.static_x = torch.empty_like(x)
         if layer_id not in self.warmed:
             self.warmed.add(layer_id)
             return None
         rope = layer._get_npu_rope_position_cache(
             forward_batch, positions, x.dtype, inverse=False
         )
-        if self.static_rope is None:
+        if self.static_x is None:
+            # The first eligible call warms eager kernels on the forward stream.
+            # Only provision graph resources when a layer returns for capture.
+            self.side_stream = torch.npu.Stream(device=x.device)
+            self.pool = torch.npu.graph_pool_handle()
+            self.static_x = torch.empty_like(x)
             self.static_rope = tuple(torch.empty_like(tensor) for tensor in rope)
         if any(
             a.shape != b.shape or a.dtype != b.dtype
@@ -139,5 +142,5 @@ class PrefillQueryGraph:
             self.checks[layer_id] = checks + 1
             self.counts["q_graph_bitwise_checks"] += 1
         self.counts["q_graph_replay"] += 1
-        self.counts[f"q_graph_replay_{self.rows}"] += 1
+        self.counts[self._replay_counter] += 1
         return self.outputs
