@@ -2741,6 +2741,27 @@ class LowRatioCompressAscendBackendMixin:
                 torch.full_like(out_loc, self._DSV41_SLOT_SKIP),
             )
             return keep, (positions // ratio) * ratio, slot_values
+        if (
+            ratio == 2
+            and row_live is None
+            and positions.numel()
+            and positions.dtype == out_loc.dtype == torch.int64
+            and positions.is_contiguous()
+            and out_loc.is_contiguous()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+                get_sglang_tilelang_op,
+            )
+
+            op = get_sglang_tilelang_op(
+                positions.device, "dsv4.c2_row_values_tl", "prepare_compressed_rows_tl"
+            )
+            if op is not None:
+                keep = torch.empty_like(positions, dtype=torch.int8)
+                starts = torch.empty_like(positions)
+                slots = torch.empty_like(out_loc)
+                op(page_size)(positions, out_loc, keep, starts, slots)
+                return keep.view(torch.bool), starts, slots
         keep = ((positions % ratio) == (ratio - 1)) & (out_loc >= page_size)
         if row_live is not None:
             keep = keep & (row_live > 0)
@@ -5275,7 +5296,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.
