@@ -36,6 +36,7 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_req_positions,
     ring_row_loc,
 )
+from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import can_use_ascend_tilelang
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
@@ -54,6 +55,9 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
@@ -2366,10 +2370,33 @@ class LowRatioCompressAscendBackendMixin:
             lengths = torch.empty((t, 1), dtype=torch.int32, device=positions.device)
             setattr(fm, "dsv41_win_sparse_indices", indices)
             setattr(fm, "dsv41_win_topk_length", lengths)
+        floor = getattr(fm, "dsv41_win_floor", None)
+        live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
+        if (
+            t
+            and topk == 128
+            and (floor is None or floor.numel() != t)
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not is_in_breakable_cuda_graph()
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and (live_rows is None or live_rows.is_contiguous())
+            and can_use_ascend_tilelang(positions.device)
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.swa_index_tl import (
+                expand_causal_swa_index_tl,
+            )
+
+            position_dtype = "int64" if positions.dtype == torch.int64 else "int32"
+            kernel = expand_causal_swa_index_tl(
+                topk, position_dtype, live_rows is not None
+            )
+            mask = positions if live_rows is None else live_rows.view(torch.int8)
+            kernel(positions, mask, indices[:, 0, :], lengths.view(-1))
+            return indices, lengths
         offsets = torch.arange(topk, dtype=positions.dtype, device=positions.device)
         valid_len = torch.clamp(positions + 1, max=topk)
         window_start = positions - valid_len + 1
-        floor = getattr(fm, "dsv41_win_floor", None)
         if floor is not None and floor.numel() == t:
             # Bounded replay: rows older than one window back have no late-layer
             # SWA KV, so the window is floored at seq_len - SWA_WINDOW.
@@ -2377,9 +2404,6 @@ class LowRatioCompressAscendBackendMixin:
                 window_start, floor.reshape(-1).to(window_start.dtype)
             )
             valid_len = torch.clamp(positions - window_start + 1, min=0)
-        # Dead rows (batch padding / idle slots): see _dsv41_live_row_mask; the
-        # final-length mirror tells an idle dummy verify window from a live one.
-        live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
         if live_rows is not None:
             valid_len = torch.where(live_rows, valid_len, torch.zeros_like(valid_len))
         ids = window_start.unsqueeze(1) + offsets.unsqueeze(0)
@@ -5275,7 +5299,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.
