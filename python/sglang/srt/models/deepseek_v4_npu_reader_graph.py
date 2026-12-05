@@ -173,6 +173,8 @@ class _SwaPages:
 
     def __init__(self, backend, layers, slots):
         slots = slots.reshape(-1).long()
+        # Several token slots can touch one page. Snapshot that page once,
+        # including its untouched rows, so eager and replay start from identical KV.
         self.pages = torch.unique(slots[slots >= 0] // backend.page_size)
         pool = backend.token_to_kv_pool
         self.buffers = [
