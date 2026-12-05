@@ -47,6 +47,21 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 from sglang.srt.runtime_context import get_schedule
 
 
+def use_deepinfer_index_k() -> bool:
+    """Whether the V4.1 index pool uses the combined FP4 index-K layout.
+
+    The layout is one block-wide ``[pages, 1, 1, page_size * 68]`` record per
+    page (``[S*64 data][S*4 scale]``), which is what DeepInfer's FP4 index-K
+    and mqa_logits kernels consume. ``indexer_prologue_k_dsl`` writes it with
+    ``storage_mode=1``, so the projection stays fused in the same kernel.
+    """
+    if not is_npu_arch35():
+        return False
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_OPT_USE_DEEPINFER_INDEX_K.get()
+
+
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
     """NPU PA_ND variant of the full / SWA / c4 / c128 single-KV pool.
 
@@ -403,6 +418,8 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
     """
 
     def __init__(self, *args, kernel_page_size: int, **kwargs):
+        # Set before super().__init__, which calls _create_buffer().
+        self._combined_index_k = use_deepinfer_index_k()
         super().__init__(*args, kernel_page_size=kernel_page_size, **kwargs)
 
     def _npu_index_row_dims(self) -> Tuple[int, int, torch.dtype, torch.dtype]:
@@ -412,12 +429,82 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         )
         return layout.indexer_kv_info(self.index_head_dim)
 
+    def _create_buffer(self):
+        if not self._combined_index_k:
+            return super()._create_buffer()
+        # One block-wide record per page: ``[page_size * 64 data]
+        # [page_size * 4 scale]``. indexer_prologue_k_dsl(storage_mode=1)
+        # writes this layout, and the split views below are what QLI/QSLI read.
+        self.index_k_with_scale_buffer = None
+        kp = self._kernel_page_size
+        npu_num_pages = (self.size + kp + 1) // kp
+        k_dim, scale_dim, k_dtype, scale_dtype = self._npu_index_row_dims()
+        assert k_dtype == torch.uint8 and scale_dtype == torch.uint8, (
+            "combined index K requires packed uint8 rows, got "
+            f"{k_dtype}/{scale_dtype}"
+        )
+        row_bytes = k_dim + scale_dim
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            self._combined_storage = []
+            self.index_k_buffer = []
+            self.index_scale_buffer = []
+            for _ in range(self.layer_num):
+                storage = torch.zeros(
+                    npu_num_pages,
+                    kp * row_bytes,
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                self._combined_storage.append(storage)
+                self.index_k_buffer.append(
+                    storage[:, : kp * k_dim].view(npu_num_pages, kp, 1, k_dim)
+                )
+                self.index_scale_buffer.append(
+                    storage[:, kp * k_dim :].view(
+                        npu_num_pages, kp, 1, scale_dim
+                    )
+                )
+
+    def get_index_k_combined_block(self, layer_id: int) -> torch.Tensor:
+        """Block view ``[pages, 1, 1, page_size * 68]`` for storage_mode=1."""
+        assert self._combined_index_k, (
+            "get_index_k_combined_block requires SGLANG_OPT_USE_DEEPINFER_INDEX_K"
+        )
+        kp = self._kernel_page_size
+        return self._combined_storage[layer_id].view(
+            self._combined_storage[layer_id].shape[0], 1, 1, kp * 68
+        )
+
+    @property
+    def index_k_page_size(self) -> int:
+        """Rows per index page, i.e. the ``combined_block_size`` for mode 1."""
+        return self._kernel_page_size
+
+    def get_index_k_combined(self, layer_id: int) -> torch.Tensor:
+        """Per-token ``[pages, page_size, 1, 68]`` view of the combined buffer."""
+        assert self._combined_index_k, (
+            "get_index_k_combined requires SGLANG_OPT_USE_DEEPINFER_INDEX_K"
+        )
+        kp = self._kernel_page_size
+        return self._combined_storage[layer_id].view(
+            self._combined_storage[layer_id].shape[0], kp, 1, -1
+        )
+
     def contiguous_page_row_buffers(self) -> List[torch.Tensor]:
+        if self._combined_index_k:
+            raise NotImplementedError(
+                "combined index K has no contiguous per-section rows; PD "
+                "transfer is not supported with SGLANG_OPT_USE_DEEPINFER_INDEX_K"
+            )
         if is_npu_arch35():
             return super().contiguous_page_row_buffers()
         return [buf.view(torch.uint8).flatten(1) for buf in self.index_k_buffer]
 
     def set_index_k_scale(self, layer_id, loc, index_k, index_k_scale):
+        if self._combined_index_k:
+            raise NotImplementedError(
+                "combined index K is written by indexer_prologue_k_dsl"
+            )
         if is_npu_arch35():
             return super().set_index_k_scale(layer_id, loc, index_k, index_k_scale)
         assert index_k_scale is None, "A3 V4.1 index K is unquantized BF16"
@@ -954,6 +1041,27 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         return self._indexer_pool(item.compress_ratio).get_index_scale(
             item.compress_layer_id
         )
+
+    def get_index_k_combined_block(self, layer_id: int) -> torch.Tensor:
+        """Block-wide combined index-K record for ``storage_mode=1`` writes."""
+        self.wait_layer_transfer(layer_id)
+        item = self.layer_mapping[layer_id]
+        return self._indexer_pool(item.compress_ratio).get_index_k_combined_block(
+            item.compress_layer_id
+        )
+
+    def get_index_k_combined(self, layer_id: int) -> torch.Tensor:
+        """Per-token combined index-K view for the mqa_logits kernels."""
+        self.wait_layer_transfer(layer_id)
+        item = self.layer_mapping[layer_id]
+        return self._indexer_pool(item.compress_ratio).get_index_k_combined(
+            item.compress_layer_id
+        )
+
+    def get_index_k_page_size(self, layer_id: int) -> int:
+        """Rows per index page, i.e. ``combined_block_size`` for mode 1."""
+        item = self.layer_mapping[layer_id]
+        return self._indexer_pool(item.compress_ratio).index_k_page_size
 
     def get_compress_buffer(
         self,

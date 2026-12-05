@@ -217,6 +217,41 @@ def _dsv41_flashmla_failfast() -> None:
 
 
 @functools.cache
+def _deepinfer_fused_transform():
+    """DeepInfer's fused norm/RoPE/cast/store kernel and its argument types."""
+    from deepinfer.model_executor.layers.tilelang_ops.cache_common import (
+        FP4_INDEX_KV_FORMAT,
+    )
+    from deepinfer.model_executor.layers.tilelang_ops.fused_transform import (
+        CastArgs,
+        RopeArgs,
+        fused_norm_rope_cast_store_kvcache,
+    )
+
+    return (
+        CastArgs,
+        RopeArgs,
+        fused_norm_rope_cast_store_kvcache,
+        FP4_INDEX_KV_FORMAT,
+    )
+
+
+@functools.cache
+def _deepinfer_rope_cache(freqs_cis, rotary_emb):
+    """``[max_pos, rope_dim]`` FP32 ``[cos | sin]`` cache for DeepInfer's kernel.
+
+    ``Dsv4NpuRoPE`` keeps cos and sin as two interleaved tables; DeepInfer's
+    fused op takes the single concatenated cache built from the complex
+    ``freqs_cis`` (mscale is already folded in).
+    """
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+
+    table = Dsv4NpuRoPE.for_freqs(freqs_cis, rotary_emb)
+    real, imag = table._contig_real_imag()
+    return torch.cat((real, imag), dim=-1).to(torch.float32).contiguous()
+
+
+@functools.cache
 def _dsv41_a3_ops():
     """Use the paired BF16 A3 operators bundled by sgl-kernel-npu."""
     from sgl_kernel_npu.operators.attention import (
@@ -1814,6 +1849,50 @@ class LowRatioCompressAscendBackendMixin:
         fm = self.forward_metadata
         if indexer.owns_k and store_index_k:
             self._dsv41_index_k_store(layer, latent)
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
+        if use_deepinfer_index_k():
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_deepinfer_indexer import (
+                decode_topk,
+                prefill_topk,
+            )
+
+            mode = getattr(forward_batch, "forward_mode", None)
+            is_prefill = (
+                mode is not None
+                and mode.is_extend()
+                and not mode.is_target_verify()
+            )
+            if is_prefill:
+                topk, blocks = prefill_topk(
+                    self,
+                    layer,
+                    x,
+                    q_lora,
+                    pos,
+                    forward_batch,
+                    candidate=indexer.is_candidate_source,
+                    use_candidates=indexer.uses_candidates,
+                    index_q_b=index_q_b,
+                )
+            else:
+                topk, blocks = decode_topk(
+                    self,
+                    layer,
+                    x,
+                    q_lora,
+                    pos,
+                    forward_batch,
+                    candidate=indexer.is_candidate_source,
+                    use_candidates=indexer.uses_candidates,
+                    index_q_b=index_q_b,
+                )
+            if blocks is not None:
+                fm.dsv41_candidate_blocks = blocks
+            setattr(fm, f"c{ratio}_topk_indices", topk)
+            return
         if indexer.is_candidate_source:
             # Level one: the plain top-k this layer attends with, plus the
             # block candidates later indexer layers rescore inside.
@@ -1907,8 +1986,13 @@ class LowRatioCompressAscendBackendMixin:
         convert_kv_index(idx, int(self.page_size) // ratio, lengths, tables)
 
     def _dsv41_index_k_store(self, layer, latent) -> None:
-        """Project, norm, RoPE and quantize the index K into the split index
-        pool shared by QLI and QSLI.
+        """Project, norm, RoPE and quantize the index K into the index pool
+        shared by QLI and QSLI.
+
+        On arch35 the projection stays fused in ``indexer_prologue_k_dsl``.
+        With ``SGLANG_OPT_USE_DEEPINFER_INDEX_K`` it writes the block-wide
+        combined layout (``storage_mode=1``) that DeepInfer's mqa_logits
+        kernels expect; otherwise it writes the split K/scale buffers.
         """
         if latent is None:
             if layer.layer_id == self.tail_source_kv_layer_id:
@@ -1965,9 +2049,13 @@ class LowRatioCompressAscendBackendMixin:
             pool.set_compress_buffer(layer.layer_id, cache_index, index_k, None, True)
             return
         ds41 = _ds41_ops()
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
         # Keep the NZ cast inside the traced region: hoisting it into a cached
         # attribute makes aclgraph clone an NZ graph input back to ND.
-        ds41.indexer_prologue_k_dsl(
+        prologue_kwargs = dict(
             latent=latent.reshape(-1, latent.shape[-1]),
             wk=torch_npu.npu_format_cast(
                 indexer.wk.weight, torch_npu.Format.FRACTAL_NZ
@@ -1977,6 +2065,22 @@ class LowRatioCompressAscendBackendMixin:
             rope_cos=cos,
             cache_index=cache_index.to(torch.int64),
             norm_eps=indexer.k_norm.eps,
+        )
+        if use_deepinfer_index_k():
+            # One kernel still does the projection, norm, RoPE, FP4 quant and
+            # store; storage_mode=1 only changes the destination to the
+            # block-wide ``[S*64 data][S*4 scale]`` layout DeepInfer's
+            # mqa_logits kernels read. No separate wk GEMM.
+            ds41.indexer_prologue_k_dsl(
+                **prologue_kwargs,
+                k_cache=pool.get_index_k_combined_block(layer.layer_id),
+                k_scale_cache=None,
+                storage_mode=1,
+                combined_block_size=pool.get_index_k_page_size(layer.layer_id),
+            )
+            return
+        ds41.indexer_prologue_k_dsl(
+            **prologue_kwargs,
             k_cache=pool.get_index_k(layer.layer_id),
             k_scale_cache=pool.get_index_scale(layer.layer_id),
             storage_mode=0,
@@ -1997,40 +2101,57 @@ class LowRatioCompressAscendBackendMixin:
         else:
             t = q_lora.shape[0]
             q, _ = indexer.wq_b(q_lora)
-        packed_dim = indexer.index_head_dim // 2
         q = q.view(t, indexer.n_heads, indexer.index_head_dim)
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+        # Native bf16: the DeepInfer MQA logits kernels require bf16 weights and
+        # the cannbot QLI/QSLI callers cast to fp32 at their call sites.
+        w = indexer.head_weights(x).view(-1, indexer.n_heads)
+        if not is_npu_arch35():
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
-        # DeepseekV41Indexer is built without its own freqs_cis/rotary_emb, so
-        # the layer's own table (compress_rope_theta + YaRN) ropes its Q and
-        # the index K.
-        table = Dsv4NpuRoPE.for_freqs(
+            table = Dsv4NpuRoPE.for_freqs(
+                layer.freqs_cis, getattr(layer, "rotary_emb", None)
+            )
+            cos, sin = table.get_cos_sin(
+                pos,
+                torch.bfloat16,
+                view_4d=True,
+                allow_build=False,
+                cache_dtype=torch.bfloat16,
+            )
+            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                q,
+                None,
+                cos,
+                sin,
+                qk_nope_dim=indexer.index_head_dim - indexer.rope_head_dim,
+            )
+            return q, None, w
+
+        # One DeepInfer kernel does RoPE + FP4 quant for the index Q; the
+        # separate inplace_partial_rotary_mul + npu_dynamic_mx_quant pair it
+        # replaces was the bulk of the indexer's small-op count.
+        CastArgs, RopeArgs, fused, cache_format = _deepinfer_fused_transform()
+        cos_sin = _deepinfer_rope_cache(
             layer.freqs_cis, getattr(layer, "rotary_emb", None)
         )
-        cos, sin = table.get_cos_sin(
-            pos,
-            torch.bfloat16,
-            view_4d=True,
-            allow_build=False,
-            cache_dtype=torch.bfloat16,
-        )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+        q_packed, q_sf = fused(
             q,
-            None,
-            cos,
-            sin,
-            qk_nope_dim=indexer.index_head_dim - indexer.rope_head_dim,
+            rope_args=RopeArgs(
+                pos,
+                cos_sin,
+                indexer.rope_head_dim,
+                False,
+                offset=indexer.index_head_dim - indexer.rope_head_dim,
+            ),
+            cast_args=CastArgs.from_cache_format(cache_format),
         )
-        if not is_npu_arch35():
-            return q, None, indexer.head_weights(x).view(-1, indexer.n_heads).float()
-        q_packed, q_scale = torch_npu.npu_dynamic_mx_quant(
-            q, dst_type=torch_npu.float4_e2m1fn_x2
+        # Keep the views both callers already expect: q [T, H, 64] int8 and
+        # scales [T, H, 2, 2] uint8 (two int16 UE8M0 words per head).
+        return (
+            q_packed,
+            q_sf.view(torch.uint8).view(t, indexer.n_heads, 2, 2),
+            w,
         )
-        q_packed = q_packed.view(torch.uint8).view(t, indexer.n_heads, packed_dim)
-        # QLI wants the E8M0 scales observed as [..., 2, 2]; pure reshape.
-        descale_q = q_scale.view(torch.uint8).view(t, indexer.n_heads, 2, 2)
-        w = indexer.head_weights(x).view(-1, indexer.n_heads).float()
-        return q_packed, descale_q, w
 
     def _dsv41_index_full_topk(
         self,
@@ -2057,6 +2178,8 @@ class LowRatioCompressAscendBackendMixin:
         q_packed, descale_q, w = self._dsv41_index_q(
             layer, x, q_lora, pos, index_q_b=index_q_b
         )
+        # cannbot QLI takes fp32 head weights.
+        w = w.float()
 
         k = pool.get_index_k(layer.layer_id)
         if not is_npu_arch35():
@@ -2186,6 +2309,8 @@ class LowRatioCompressAscendBackendMixin:
         q_packed, descale_q, w = self._dsv41_index_q(
             layer, x, q_lora, pos, index_q_b=index_q_b
         )
+        # cannbot QSLI takes fp32 head weights.
+        w = w.float()
         if not is_npu_arch35():
             indices, _ = _dsv41_a3_ops().sparse_indexer(
                 q_packed,
@@ -3882,6 +4007,9 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_index_topk = hf.index_topk
         self._dsv4_index_n_heads = hf.index_n_heads
         self._dsv4_index_head_dim = hf.index_head_dim
+        # Static compressed-length bound for the DeepInfer mqa_logits schedule
+        # (graph capture needs a shape-stable max, not a per-batch maximum).
+        self._dsv4_context_len = int(getattr(cfg, "context_len", 0) or 0)
         self._dsv4_compress_ratios = hf.compress_ratios
         # Two-level indexer: the layer that publishes candidate blocks and the
         # consumer layers that rescore inside them. -1 / 0 on a plain V4 model.
