@@ -3658,17 +3658,36 @@ class DeepseekV4AscendAttnBackend(
                 # block addressable instead of indexing with a negative length.
                 context_lens = (seq_lens.to(torch.int32) - start).clamp(min=0)
 
-        positions = torch.full((bs, width), -1, dtype=torch.int32, device=device)
-        window_col = torch.arange(swa_window, dtype=torch.int32, device=device)
-        window_pos = start.unsqueeze(1) + window_col
-        window_valid = window_col.unsqueeze(0) < context_lens.unsqueeze(1)
-        positions[:, :swa_window] = torch.where(window_valid, window_pos, -1)
-
-        block_off = torch.arange(block_size, dtype=torch.int32, device=device)
-        block_row = torch.arange(bs, device=device).unsqueeze(1)
-        positions[block_row, context_lens.unsqueeze(1) + block_off] = (
-            seq_lens.unsqueeze(1) + block_off
+        from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+            get_sglang_tilelang_op,
         )
+
+        op = (
+            get_sglang_tilelang_op(
+                device, "dsv4.dspark_sparse_window_tl", "expand_swa_index_tl"
+            )
+            if bs
+            else None
+        )
+        if op is not None:
+            pivots = torch.stack(
+                (start, context_lens, seq_lens, torch.full_like(seq_lens, block_size)),
+                dim=1,
+            )
+            positions = seq_lens.new_empty((bs, width))
+            op(width)(pivots, positions)
+        else:
+            positions = torch.full((bs, width), -1, dtype=torch.int32, device=device)
+            window_col = torch.arange(swa_window, dtype=torch.int32, device=device)
+            window_pos = start.unsqueeze(1) + window_col
+            window_valid = window_col.unsqueeze(0) < context_lens.unsqueeze(1)
+            positions[:, :swa_window] = torch.where(window_valid, window_pos, -1)
+
+            block_off = torch.arange(block_size, dtype=torch.int32, device=device)
+            block_row = torch.arange(bs, device=device).unsqueeze(1)
+            positions[block_row, context_lens.unsqueeze(1) + block_off] = (
+                seq_lens.unsqueeze(1) + block_off
+            )
 
         indices = (
             positions.view(bs, 1, width)
@@ -5275,7 +5294,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.
