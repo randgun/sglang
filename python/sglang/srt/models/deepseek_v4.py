@@ -4399,6 +4399,19 @@ class DeepseekV4Model(nn.Module):
             and not getattr(config, "language_model_only", False)
         )
         self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        self._npu_tail_reader_blocks = {}
+        if (
+            _is_npu
+            and envs.SGLANG_NPU_TAIL_READER_GRAPH.get()
+            and self.tail_writes_source_kv
+            and self.decoder_replay_tail is None
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+        ):
+            from sglang.srt.models.deepseek_v4_npu_reader_graph import (
+                reader_blocks_for_model,
+            )
+
+            self._npu_tail_reader_blocks = reader_blocks_for_model(self)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4554,6 +4567,16 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
+        # All EP ranks see the same row counts, including idle ranks.
+        reader_blocks = (
+            self._npu_tail_reader_blocks
+            if self._npu_tail_reader_blocks
+            and forward_batch.is_extend_in_batch
+            and not capture_dspark
+            and tuple(late_dp_counts or ()) == (128,) * 8
+            else None
+        )
+        reader_block_end = 0
         state = mhc.HcState(hidden_states)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
         if _is_cuda:
@@ -4685,6 +4708,27 @@ class DeepseekV4Model(nn.Module):
                         if self.late_layer_vl_routing
                         else None
                     )
+            if reader_blocks:
+                if i < reader_block_end:
+                    continue
+                reader_block = reader_blocks.get(i)
+                if reader_block is not None:
+                    end, runner, layers = reader_block
+                    output = runner.try_run(
+                        layers,
+                        get_attn_backend(),
+                        tail,
+                        late_dp_counts,
+                        forward_batch,
+                        state,
+                        input_ids,
+                        input_ids_global,
+                        positions,
+                    )
+                    if output is not None:
+                        state = output
+                        reader_block_end = end
+                        continue
             engram = self.layers[i].engram
             if engram is not None:
                 # No local name holds the pre-Engram residual: it would stay alive
@@ -5952,6 +5996,9 @@ class DeepseekV4ForCausalLM(
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
+        # Refit may replace graph-bound weights and packed expert buffers.
+        for _, runner, _ in getattr(self.model, "_npu_tail_reader_blocks", {}).values():
+            runner.clear()
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
 

@@ -1323,6 +1323,7 @@ class Envs:
     # Fuse the V4.1-Flash decode WV (wo_a) + O (wo_b) projections into the
     # DeepGEMM experimental.v41f_wv_o_proj kernel when the geometry, FP8
     # weights and 32-core budget all match. Set to 0 to keep the two-step path.
+    SGLANG_NPU_TAIL_READER_GRAPH = EnvBool(False)
     SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
