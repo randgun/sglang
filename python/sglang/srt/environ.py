@@ -1332,6 +1332,8 @@ class Envs:
     # Fuse grouped Kimi-K3 SiTU with valid-row MXFP8 quantization before GMM2.
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
+    # Estimated row-dependent scratch per eager prefill operator (MiB; 0 = off).
+    SGLANG_NPU_PREFILL_WORKSPACE_MB = EnvInt(0)
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph

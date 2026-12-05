@@ -4,6 +4,7 @@ from typing import Tuple
 
 import torch
 
+from sglang.srt.hardware_backend.npu.prefill_workspace import prefill_workspace_bytes
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _decode_fp32_mxfp_scale,
     _get_float4_e2m1fn_x2_dtype,
@@ -25,6 +26,20 @@ def create_ascend_moe_runner(
     layer.w13_kernel = w13_kernel
     layer.w2_kernel = w2_kernel
     moe_runner_config.layer = layer
+    budget = prefill_workspace_bytes()
+    if budget and not moe_runner_config.use_tp_all_gather_activation:
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUMXFP8MoEMethod,
+            NPUW4A8MXFP4MoEMethod,
+        )
+
+        mx_methods = (NPUW4A8MXFP4MoEMethod, NPUMXFP8MoEMethod)
+        if isinstance(w13_kernel, mx_methods) and isinstance(w2_kernel, mx_methods):
+            from sglang.srt.hardware_backend.npu.quantization.prefill_runner import (
+                WorkspaceTiledAscendRunner,
+            )
+
+            return WorkspaceTiledAscendRunner(moe_runner_config, budget)
     return MoeRunner(MoeRunnerBackend.ASCEND, moe_runner_config)
 
 

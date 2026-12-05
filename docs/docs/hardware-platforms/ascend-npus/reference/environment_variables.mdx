@@ -18,6 +18,14 @@ This document provides a list of commonly used environment variables and aims to
   </thead>
   <tbody>
     <tr>
+      <td><code>SGLANG_NPU_PREFILL_WORKSPACE_MB</code></td>
+      <td>Row-dependent workspace estimate in MiB per eager prefill operator.
+      Applies to DeepSeek V4 BF16 grouped <code>wo_a</code> and native Ascend MX expert FFNs created by the shared NPU runner factory with <code>ascend_ops</code> AllGather or AllToAllV.
+      Set a positive integer before launch to tile large calls. Smaller budgets reduce temporary tensor sizes and increase kernel launches.
+      The estimate excludes weights, KV cache, collective buffers, the full output and internal operator workspace. One row is the minimum tile.</td>
+      <td><code>0</code> (disabled)</td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_USE_MLAPO</code></td>
       <td>Adopts the <code>MLAPO</code> fusion operator in the attention <br/> preprocessing stage of the MLA model.</td>
       <td><code>false</code></td>

@@ -236,6 +236,16 @@ from sglang.srt.utils.custom_op import register_custom_op
 if _is_npu:
     import torch_npu
 
+    from sglang.srt.hardware_backend.npu.prefill_workspace import (
+        prefill_workspace_bytes,
+        tiled_wo_a,
+    )
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_prefill_graph_scope,
+    )
+
+    _NPU_PREFILL_WORKSPACE_BYTES = prefill_workspace_bytes()
+
 
 class MhcOps(NamedTuple):
     hc_split_sinkhorn: Callable[..., Any]
@@ -616,6 +626,16 @@ def _apply_wo_a_bf16_matmul(
                 "falling back to einsum for the rest of this process: %s",
                 err,
             )
+    if (
+        _is_npu
+        and _NPU_PREFILL_WORKSPACE_BYTES
+        and is_prefill
+        and not (is_decode or is_target_verify)
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        and not torch.compiler.is_compiling()
+        and not is_in_prefill_graph_scope()
+    ):
+        return tiled_wo_a(o, wo_a, _NPU_PREFILL_WORKSPACE_BYTES)
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 
