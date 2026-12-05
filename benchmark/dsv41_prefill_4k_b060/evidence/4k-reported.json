@@ -1,0 +1,24 @@
+[
+  {
+    "chunk": 4096,
+    "common_ms": 189.7202314,
+    "new_tokens_per_s_per_npu": 21589.684820508814,
+    "request_first_ms_p50": 189.679029,
+    "request_first_count": 80,
+    "finished_all": 192,
+    "rank_steps": 10,
+    "moe_backend": "Verified fused MegaMoE",
+    "tag": "p27-uniform-meta"
+  },
+  {
+    "chunk": 4096,
+    "common_ms": 190.2807827,
+    "new_tokens_per_s_per_npu": 21526.083411470012,
+    "request_first_ms_p50": 190.209952,
+    "request_first_count": 80,
+    "finished_all": 192,
+    "rank_steps": 10,
+    "moe_backend": "Verified fused MegaMoE",
+    "tag": "p27-meta-holdout"
+  }
+]
