@@ -446,6 +446,25 @@ def expand_index_page_table(
     if blocks_per_page == 1:
         return page_table
     if (
+        page_table.device.type == "npu"
+        and compress_ratio == 1
+        and blocks_per_page == 2
+        and page_table.dtype == torch.int32
+        and page_table.numel()
+        and page_table.stride(1) == 1
+    ):
+        from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+            get_sglang_tilelang_op,
+        )
+
+        op = get_sglang_tilelang_op(
+            page_table.device, "dsv41_index_pages", "expand_index_pages_tl"
+        )
+        if op is not None:
+            output = page_table.new_empty((page_table.size(0), page_table.size(1) * 2))
+            op()(page_table, output.view(-1))
+            return output
+    if (
         page_table.is_cuda
         and page_table.stride(1) == 1
         and blocks_per_page & (blocks_per_page - 1) == 0
