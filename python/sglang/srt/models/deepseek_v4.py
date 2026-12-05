@@ -827,6 +827,12 @@ def deepseek_v4_attention_with_output(
     forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]
 
     attn_backend = get_attn_backend()
+    # NPU backends that can write into the caller's buffer take it directly:
+    # the tail's out buffer is graph-owned, so the copy below would be a pure
+    # TensorMove on every layer. Backends that ignore ``out`` return their own
+    # tensor and the copy still runs.
+    out_rows = output[:real_num_tokens]
+    out_kwargs = {"out": out_rows} if _is_npu else {}
     try:
         ret = attn_backend.forward(
             q=query,
@@ -837,16 +843,18 @@ def deepseek_v4_attention_with_output(
             compress_ratio=compress_ratio,
             attn_sink=attn_sink,
             save_kv_cache=save_kv_cache,
+            **out_kwargs,
         )
     finally:
         forward_batch.out_cache_loc = original_out_cache_loc
 
-    assert output[:real_num_tokens].numel() == ret.numel(), (
-        f"Output tensor element mismatch: {output[:real_num_tokens].numel()} != {ret.numel()}"
-    )
-
-    output[:real_num_tokens].view(ret.shape).copy_(ret)
-    output[real_num_tokens:].zero_()
+    if ret is not out_rows:
+        assert out_rows.numel() == ret.numel(), (
+            f"Output tensor element mismatch: {out_rows.numel()} != {ret.numel()}"
+        )
+        out_rows.view(ret.shape).copy_(ret)
+    if real_num_tokens < output.shape[0]:
+        output[real_num_tokens:].zero_()
     return
 
 
@@ -2668,12 +2676,21 @@ class MQALayer(MqaAttentionBase):
                     forward_batch,
                     torch.cuda.current_stream(),
                 )
-            attn_backend.store_cache(
-                layer_id=self.layer_id,
-                swa_k=kv_for_cache,
-                forward_batch=forward_batch,
-            )
-            kv = None
+            if in_replay_tail_graph() and not use_cp:
+                # A tail graph replays this layer, and the attention break right
+                # after it writes the tail's SWA slots itself (its own
+                # ``store_cache``, run eagerly against the live tail metadata).
+                # Keeping the store out of its own break avoids an empty graph
+                # segment between the two, so hand ``kv`` on as ``attn_k`` and
+                # let the break store from it.
+                kv = kv_for_cache
+            else:
+                attn_backend.store_cache(
+                    layer_id=self.layer_id,
+                    swa_k=kv_for_cache,
+                    forward_batch=forward_batch,
+                )
+                kv = None
             if q_out is not None:
                 q_out.copy_(q)
         else:
@@ -3116,7 +3133,10 @@ class MQALayer(MqaAttentionBase):
             )
         else:
             attn_q = q_padded if q_padded is not None else q
-            save_kv_cache = False
+            # Only the NPU replay tail leaves ``kv`` for the attention call to
+            # store (its break); every other path stored already, so keep the
+            # backend's own store off there.
+            save_kv_cache = _is_npu and in_replay_tail_graph() and kv is not None
             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
@@ -3125,11 +3145,14 @@ class MQALayer(MqaAttentionBase):
                 )
                 # NPU backends refresh capacity-sized metadata before each
                 # replay, so the attention can stay inside the captured
-                # segment.  Every other platform keeps ending the segment.
+                # segment.  Every other platform keeps ending the segment, and
+                # so does the NPU tail graph: it rebuilds the live tail
+                # metadata every step instead of a capacity-sized object.
                 attention_with_output = (
                     deepseek_v4_attention_with_output
                     if _is_npu
                     and attn_backend.use_captured_forward_metadata_for_breakable_cuda_graph
+                    and not in_replay_tail_graph()
                     else bcg_deepseek_v4_attention_with_output
                 )
                 attention_with_output(
