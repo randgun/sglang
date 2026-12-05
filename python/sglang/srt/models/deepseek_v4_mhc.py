@@ -23,7 +23,7 @@ TODO: move dsv4 MHC into the same abstraction
 from __future__ import annotations
 
 import os
-from functools import partial
+from functools import cache, partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
 import msgspec
@@ -546,18 +546,45 @@ def combine(
 
 
 def _mhc_pre_impl() -> str:
-    """Pick the mhc_pre_dpskv4 impl for this CANN release; auto lacks pre_mix support."""
+    """Choose the standalone NPU pre-mix kernel when combine() has no
+    normalized rows to reuse from the previous Mega-mHC boundary.
+    """
     override = os.environ.get("SGLANG_MHC_IMPL")
     if override:
         return override
     try:
         from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
         version = detect_cann_version()
     except Exception:
         return "auto"
     if version.startswith("9.2."):
         return "cann_recipes_infer_cann920"
+    if version.startswith("9.3."):
+        return _cann93_premix_impl()
     return "torch_native"
+
+
+@cache
+def _cann93_premix_impl() -> str:
+    """The kernel registry is populated when this worker imports hyper_conn."""
+    try:
+        from sgl_kernel_npu.operators.utils.registry import (
+            ImplementationNotFoundError,
+            UnsupportedGenerationError,
+            get_impl_by_name,
+        )
+    except ImportError:
+        return "torch_native"
+
+    # The registry retains the cann920_v2 name on 9.3. Look it up for the
+    # active device because the installed wheel may omit that implementation.
+    fused_impl = "cann_ops_transformers_cann920_v2"
+    try:
+        get_impl_by_name("hyper_conn.mhc_pre_dpskv4", fused_impl)
+    except (ImplementationNotFoundError, UnsupportedGenerationError):
+        return "torch_native"
+    return fused_impl
 
 
 def _npu_combine_premix(
