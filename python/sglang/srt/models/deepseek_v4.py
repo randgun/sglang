@@ -4412,6 +4412,10 @@ class DeepseekV4Model(nn.Module):
             )
 
             self._npu_tail_reader_blocks = reader_blocks_for_model(self)
+        self._use_reader_replay_plan = (
+            bool(self._npu_tail_reader_blocks)
+            and envs.SGLANG_NPU_TAIL_READER_REPLAY_PLAN.get()
+        )
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4582,6 +4586,12 @@ class DeepseekV4Model(nn.Module):
             if supported_reader_rows(late_dp_counts):
                 reader_blocks = self._npu_tail_reader_blocks
         reader_block_end = 0
+        reader_plan_start = (
+            next(iter(reader_blocks))
+            if reader_blocks and self._use_reader_replay_plan
+            else None
+        )
+        reader_replay_key = None
         state = mhc.HcState(hidden_states)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
         if _is_cuda:
@@ -4719,9 +4729,25 @@ class DeepseekV4Model(nn.Module):
                 reader_block = reader_blocks.get(i)
                 if reader_block is not None:
                     end, runner, layers = reader_block
+                    backend = get_attn_backend()
+                    prepared = None
+                    if i == reader_plan_start:
+                        prepared = runner.prepare_inputs(
+                            backend,
+                            tail,
+                            late_dp_counts,
+                            forward_batch,
+                            state,
+                            input_ids,
+                            input_ids_global,
+                            positions,
+                        )
+                        key, _ = prepared
+                        if runner.agree_on_replay(reader_blocks, key, state):
+                            reader_replay_key = key
                     output = runner.try_run(
                         layers,
-                        get_attn_backend(),
+                        backend,
                         tail,
                         late_dp_counts,
                         forward_batch,
@@ -4729,6 +4755,8 @@ class DeepseekV4Model(nn.Module):
                         input_ids,
                         input_ids_global,
                         positions,
+                        replay_key=reader_replay_key,
+                        prepared=prepared,
                     )
                     if output is not None:
                         state = output

@@ -70,6 +70,12 @@ def _state_tensors(state):
     )
 
 
+def _tensor_specs(tensors):
+    return tuple(
+        None if value is None else (value.shape, value.dtype) for value in tensors
+    )
+
+
 def _state(tensors):
     streams, pre, normalized, *stats = tensors
     return mhc.HcState(
@@ -351,20 +357,68 @@ class TailReaderGraph:
         )
         return key, live
 
+    def agree_on_replay(self, blocks, key, state):
+        """Vote once on whether all reader blocks can replay this forward."""
+        locally_ready = key is not None
+        if locally_ready:
+            input_state_specs = _tensor_specs(_state_tensors(state))
+            for index, (_, runner, _) in enumerate(blocks.values()):
+                capture = runner.captures.get(key)
+                if capture is None or capture.comparisons < runner.checks:
+                    locally_ready = False
+                    break
+                # Downstream blocks were captured for this same input signature.
+                # Intermediate outputs must therefore match its state specs.
+                if (
+                    index + 1 < len(blocks)
+                    and _tensor_specs(capture.output) != input_state_specs
+                ):
+                    locally_ready = False
+                    break
+        # Join even on a local miss. Each block votes separately if any peer
+        # rejects the replay plan for this forward.
+        return self._phase(locally_ready, get_parallel()) == 1
+
     def try_run(
-        self, layers, backend, tail, counts, batch, state, ids, global_ids, positions
+        self,
+        layers,
+        backend,
+        tail,
+        counts,
+        batch,
+        state,
+        ids,
+        global_ids,
+        positions,
+        *,
+        replay_key=None,
+        prepared=None,
     ):
-        key, live = self.prepare_inputs(
-            backend,
-            tail,
-            counts,
-            batch,
-            state,
-            ids,
-            global_ids,
-            positions,
+        key, live = (
+            prepared
+            if prepared is not None
+            else self.prepare_inputs(
+                backend,
+                tail,
+                counts,
+                batch,
+                state,
+                ids,
+                global_ids,
+                positions,
+            )
         )
-        phase = self._phase(self._local_phase(key), get_parallel())
+        if replay_key is not None:
+            # The vote covered graph readiness. Actual indices and write slots
+            # still come from this block's current inputs and are staged below.
+            if key != replay_key:
+                # Switching locally to eager here could reorder EP kernels.
+                raise RuntimeError(
+                    "Agreed tail reader replay inputs changed within the forward"
+                )
+            phase = _Phase.REPLAY
+        else:
+            phase = self._phase(self._local_phase(key), get_parallel())
         if phase == _Phase.EAGER:
             return None
         if phase == _Phase.REPLAY:
