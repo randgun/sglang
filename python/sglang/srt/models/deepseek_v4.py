@@ -2551,8 +2551,6 @@ class MQALayer(MqaAttentionBase):
         current_stream = torch.npu.current_stream()
         stream_kv = self.alt_streams[0]
         stream_q = self.alt_streams[1]
-        stream_kv.wait_stream(current_stream)
-        stream_q.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
         if (
@@ -2561,9 +2559,17 @@ class MQALayer(MqaAttentionBase):
             and isinstance(x_linear, torch.Tensor)
             and x_linear.shape[0] > 0
         ):
+            # One fused, ordered call: do not fork the side streams here. A
+            # capture that returns right after a bare ``wait_stream`` leaves
+            # those sub streams with a wait as their last task, and
+            # ``aclrtStreamEndCapture`` rejects the graph ("the last task on
+            # the sub stream is not an event record").
             return self._forward_prepare_v41f_qkv_lora(
                 x_linear, positions, forward_batch, attn_backend, q_out
             )
+
+        stream_kv.wait_stream(current_stream)
+        stream_q.wait_stream(current_stream)
         qkv_a: Optional[torch.Tensor] = None
         qkv_a_ready = None
         if self.fuse_wqa_wkv:
