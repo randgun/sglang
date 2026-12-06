@@ -1,0 +1,294 @@
+{
+  "parity": {
+    "requests": 64,
+    "exact_requests": 64,
+    "common_tokens": 45312,
+    "exact_tokens": 45312,
+    "first_mismatches": []
+  },
+  "timing": {
+    "triton": {
+      "first_iter": 60,
+      "last_iter": 119,
+      "rank_means": [
+        26.073398305324176,
+        26.07220269629132,
+        26.073410676918545,
+        26.072236255474262,
+        26.073640354482805,
+        26.07415391376905,
+        26.0728916954407,
+        26.074680186003068
+      ],
+      "rank_medians": [
+        26.05783799663186,
+        26.05332701932639,
+        26.073527988046408,
+        26.06288797687739,
+        26.064748060889542,
+        26.065838057547808,
+        26.067876955494285,
+        26.059547089971602
+      ],
+      "lengths": [
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ]
+      ]
+    },
+    "tilelang": {
+      "first_iter": 60,
+      "last_iter": 119,
+      "rank_means": [
+        26.187934135323612,
+        26.193656439703528,
+        26.187713459228814,
+        26.188773983079244,
+        26.187428204200657,
+        26.18915059256478,
+        26.18792159206597,
+        26.18767803345444
+      ],
+      "rank_medians": [
+        26.170499972067773,
+        26.194949983619153,
+        26.17208904121071,
+        26.158319087699056,
+        26.15835890173912,
+        26.182868983596563,
+        26.186479022726417,
+        26.1700990376994
+      ],
+      "lengths": [
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ],
+        [
+          [
+            1229,
+            1229
+          ],
+          [
+            1465,
+            1465
+          ]
+        ]
+      ]
+    }
+  },
+  "traces": {
+    "triton": {
+      "graph": 63,
+      "steps": 16,
+      "median": {
+        "verify_to_attention_us": 123.193,
+        "engram_hash_span_us": 8.7315,
+        "engram_hash_tasks": 1.0,
+        "attention_wait_us": 0.027
+      },
+      "engram_kernel_us": 8.7315,
+      "engram_task_names": {
+        "_engram_verify_hash_kernel": 16
+      },
+      "pre_attention_side_task_names": {
+        "aclnnInplaceCopy_CastAiCore_Cast": 16,
+        "_fill_verify_compress_rows_kernel": 16,
+        "MEMCPY_ASYNC": 48,
+        "_expand_index_page_table_kernel": 16,
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike": 16,
+        "aclnnSWhere_SelectV2AiCore_SelectV2": 16,
+        "_fill_cmp_lengths_kernel": 32
+      }
+    },
+    "tilelang": {
+      "graph": 63,
+      "steps": 16,
+      "median": {
+        "verify_to_attention_us": 209.69799999999998,
+        "engram_hash_span_us": 94.5825,
+        "engram_hash_tasks": 38.0,
+        "attention_wait_us": 0.027
+      },
+      "engram_kernel_us": 5.019500000000001,
+      "engram_task_names": {
+        "aclnnIndex_IndexAiCore_Index": 64,
+        "aclnnArange_ArangeAiCore_Range": 32,
+        "aclnnFloorDivides_FloorDivAiCore_FloorDiv": 16,
+        "aclnnMuls_MulAiCore_Mul": 16,
+        "aclnnSub_SubAiCore_Sub": 48,
+        "aclnnLeTensor_LessEqualAiCore_LessEqual": 16,
+        "aclnnClampMin_ClipByValueV2AiCore_ClipByValueV2": 16,
+        "aclnnSubs_SubAiCore_Sub": 16,
+        "aclnnRsubs_SubAiCore_Sub": 16,
+        "aclnnClamp_ClipByValueV2AiCore_ClipByValueV2": 16,
+        "aclnnInplaceCopy_CastAiCore_Cast": 32,
+        "aclnnGather_GatherElements_GatherElements": 16,
+        "aclnnSWhere_SelectV2AiCore_SelectV2": 32,
+        "aclnnLtTensor_LessAiCore_Less": 16,
+        "aclnnGeScalar_GreaterEqual_GreaterEqual": 16,
+        "MEMCPY_ASYNC": 16,
+        "aclnnInplaceMaskedFillScalar_MaskedFillAiCore_MaskedFill": 16,
+        "aclnnEqScalar_EqualAiCore_Equal": 16,
+        "aclnnBitwiseOrTensor_LogicalOrAiCore_LogicalOr": 48,
+        "aclnnBitwiseOrTensor_SliceAiCore_Slice": 64,
+        "aclnnInplaceCopy_ViewCopyAiCore_ViewCopy": 32,
+        "aclnnInplaceFillScalar_FillAiCore_Fill": 16,
+        "engram_hash_kernel_asc_kernel": 16,
+        "aclnnInplaceCopy_TransposeAiCore_Transpose": 16
+      },
+      "pre_attention_side_task_names": {
+        "aclnnInplaceCopy_CastAiCore_Cast": 16,
+        "_fill_verify_compress_rows_kernel": 16,
+        "MEMCPY_ASYNC": 48,
+        "_expand_index_page_table_kernel": 16,
+        "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike": 16,
+        "aclnnSWhere_SelectV2AiCore_SelectV2": 16,
+        "_fill_cmp_lengths_kernel": 32
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "base": "a8792016f31334b972b79617fee70f6262feb8e6",
+  "reference": "PR #137 original Triton Engram trace and timing",
+  "candidate": "PR #115 static Verify dual stream + PR #49 TileKernels Engram + PR #137 C1/C2 fusion",
+  "platform": "22022, 8x Ascend 950DT, CANN 9.3.0",
+  "configuration": "pure offline Decode, TP=DP=EP=8, BS=8 per DP, 1024 input, DSpark static Verify width 6, fixed accepted length 4, full ACL Graph",
+  "timing": "Same 59 scheduler intervals (60 through 119) in both runs, before profiler initialization",
+  "profile": "DP0,16 full-batch Verify steps; all eight capture logs confirmed TileKernels Engram dispatch"
+}
