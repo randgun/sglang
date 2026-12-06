@@ -8,7 +8,21 @@
 #   bash run_sweep.sh prefill <tag> <context_length> --sweep_values N... [参数...]      # Prefill Pareto 扫描 (steady-prefill)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORK_DIR="${WORK_DIR:-$SCRIPT_DIR/.work-cann930}"
+# The harness files (run_sweep.sh / benchmark.py / _config.py / plot_pareto.py)
+# come from the checkout the caller stands in; SGLANG_PATH only selects the
+# sglang package for the engines. Never look for harness files under SGLANG_PATH.
+BENCH_DIR="${SGLANG_BENCH_DIR:-}"
+if [[ -z "$BENCH_DIR" && -f "$PWD/run_sweep.sh" && -f "$PWD/benchmark.py" && -f "$PWD/_config.py" ]]; then
+    BENCH_DIR="$PWD"
+fi
+if [[ -z "$BENCH_DIR" ]]; then
+    BENCH_DIR="$SCRIPT_DIR"
+fi
+if [[ "$BENCH_DIR" != "$SCRIPT_DIR" ]]; then
+    echo "[run_sweep] harness=$BENCH_DIR (SGLANG_PATH=${SGLANG_PATH:-unset})" >&2
+fi
+export SGLANG_BENCH_DIR="$BENCH_DIR"
+WORK_DIR="${WORK_DIR:-$BENCH_DIR/.work-cann930}"
 [[ "$WORK_DIR" = /* ]] || WORK_DIR="$PWD/$WORK_DIR"
 
 _detect_cann_root() {
@@ -89,8 +103,8 @@ setup_cann93_env() {
     if [[ -d "$WORK_DIR/adapter" || -d "$WORK_DIR/deepgemm" ]]; then
         export PYTHONPATH="$WORK_DIR/adapter:$WORK_DIR/adapter/compat:$WORK_DIR/deepgemm${PYTHONPATH:+:$PYTHONPATH}"
     fi
-    if [[ -z "${SGLANG_PATH:-}" && -f "$SCRIPT_DIR/../../python/sglang/__init__.py" ]]; then
-        export SGLANG_PATH="$(cd "$SCRIPT_DIR/../.." && pwd)"
+    if [[ -z "${SGLANG_PATH:-}" && -f "$BENCH_DIR/../../python/sglang/__init__.py" ]]; then
+        export SGLANG_PATH="$(cd "$BENCH_DIR/../.." && pwd)"
     fi
     local sgl_py=""
     if [[ -n "${SGLANG_PATH:-}" ]]; then
@@ -157,17 +171,17 @@ prepare_cann93() {
         gh release download dsv41-pr41-cann930-repro -R AkiYangDev/profiling-artifacts -p cann93-v41-arch35-adapter.tgz -D "$WORK_DIR"
     fi
     printf '%s  %s\n' "$adapter_sha" "$archive" | sha256sum -c -
-    if git -C "$SCRIPT_DIR" rev-parse --show-toplevel >/dev/null 2>&1 && [[ ! -e "$WORK_DIR/sglang" ]]; then
+    if git -C "$BENCH_DIR" rev-parse --show-toplevel >/dev/null 2>&1 && [[ ! -e "$WORK_DIR/sglang" ]]; then
         local repo
-        repo=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)
+        repo=$(git -C "$BENCH_DIR" rev-parse --show-toplevel)
         git -C "$repo" worktree add --detach "$WORK_DIR/sglang" "$(git -C "$repo" rev-parse HEAD)"
-        [[ -f "$SCRIPT_DIR/cann93-mhc.patch" ]] && git -C "$WORK_DIR/sglang" apply "$SCRIPT_DIR/cann93-mhc.patch"
+        [[ -f "$BENCH_DIR/cann93-mhc.patch" ]] && git -C "$WORK_DIR/sglang" apply "$BENCH_DIR/cann93-mhc.patch"
     fi
     if [[ ! -e "$WORK_DIR/deepgemm" ]]; then
         mkdir -p "$WORK_DIR/deepgemm" && git -C "$WORK_DIR/deepgemm" init -q
         git -C "$WORK_DIR/deepgemm" fetch --depth=1 "${DEEPGEMM_GIT_REMOTE:-https://github.com/deepseek-ai/DeepGEMM-Ascend.git}" "$deepgemm_sha"
         git -C "$WORK_DIR/deepgemm" checkout -q --detach FETCH_HEAD
-        [[ -f "$SCRIPT_DIR/late-weight-dense.patch" ]] && git -C "$WORK_DIR/deepgemm" apply "$SCRIPT_DIR/late-weight-dense.patch"
+        [[ -f "$BENCH_DIR/late-weight-dense.patch" ]] && git -C "$WORK_DIR/deepgemm" apply "$BENCH_DIR/late-weight-dense.patch"
     fi
     if [[ ! -d "$WORK_DIR/adapter" ]]; then
         mkdir -p "$WORK_DIR/adapter" && tar -xzf "$archive" -C "$WORK_DIR/adapter"

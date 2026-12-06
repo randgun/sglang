@@ -158,6 +158,13 @@ def _install_sitecustomize_hook(py_root_str: str) -> str:
     return str(hook_dir.resolve())
 
 
+# Harness helpers are always read from SGLANG_BENCH_DIR (the checkout the
+# caller runs); SGLANG_PATH only selects the sglang package.
+HARNESS_DIR = Path(
+    os.environ.get("SGLANG_BENCH_DIR") or Path(__file__).resolve().parent
+)
+
+
 def configure_sglang_path(sglang_path: str | None = None) -> str | None:
     """支持通过 --sglang-path 或环境变量 SGLANG_PATH 指定 SGLang 源码目录，并透传给 Engine 所有子进程。"""
     raw = (sglang_path or os.environ.get("SGLANG_PATH", "")).strip()

@@ -558,6 +558,7 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
     written = False
 
     launches = 0
+    small_launches = 0
     captured = 0
     profiler = None
     profiler_active = False
@@ -582,7 +583,8 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
             (folder / f"profile-dp{dp_rank}.done").write_text(str(captured), encoding="utf-8")
 
     def profile_batch(self, batch, *b_args, **b_kwargs):
-        nonlocal launches, captured, profiler, profiler_active, profile_start_iter
+        nonlocal launches, small_launches, captured, profiler, profiler_active
+        nonlocal profile_start_iter
         dp_size = get_parallel().attn_dp_size
         dp_rank = get_parallel().attn_dp_rank
         target_ranks = _parse_profile_ranks(raw_ranks, dp_size)
@@ -628,6 +630,17 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
         launches += 1
         if launches <= profile_skip:
             return run_batch(self, batch, *b_args, **b_kwargs)
+
+        # Prefer a full chunk as the window start: encoder replay folds 128
+        # rows into the chunk (3968 + 128 = 4096), while the per-request
+        # remainder / SWA tail requests are only 128 tokens and would make the
+        # trace unrepresentative. Fall back to any extend after a few of them
+        # so the driver still gets its done marker.
+        full_chunk = tokens + replay_tokens >= target_chunk - 128
+        if not profiler_active and not full_chunk:
+            small_launches += 1
+            if small_launches <= 8:
+                return run_batch(self, batch, *b_args, **b_kwargs)
 
         import torch_npu
 
@@ -1197,6 +1210,18 @@ def main(argv=None):
             missing_prof = [
                 r for r in expected_prof_ranks if not (folder / f"profile-dp{r}.done").exists()
             ]
+            if missing_prof:
+                # The worker writes the marker when it closes the window, which
+                # can trail the last measured response under overlap scheduling
+                # or encoder SWA replay; poll briefly instead of failing the run.
+                prof_deadline = time.monotonic() + 30
+                while missing_prof and time.monotonic() < prof_deadline:
+                    time.sleep(0.1)
+                    missing_prof = [
+                        r
+                        for r in expected_prof_ranks
+                        if not (folder / f"profile-dp{r}.done").exists()
+                    ]
             if missing_prof:
                 raise RuntimeError(
                     f"Requested full-chunk NPU profile did not complete on DP ranks {missing_prof}"

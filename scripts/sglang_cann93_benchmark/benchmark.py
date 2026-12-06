@@ -14,6 +14,14 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any
+import sys as _sys
+
+# Resolve the sibling harness modules from SGLANG_BENCH_DIR (the checkout the
+# caller runs) instead of whatever happens to sit under SGLANG_PATH.
+_BENCH_DIR = os.environ.get("SGLANG_BENCH_DIR") or str(Path(__file__).resolve().parent)
+if _BENCH_DIR not in _sys.path:
+    _sys.path.insert(0, _BENCH_DIR)
+os.environ.setdefault("SGLANG_BENCH_DIR", _BENCH_DIR)
 
 from _config import DEFAULT_MODEL_NAME, build_offline_throughput_argv, setup_common_env
 from _launch import format_offline_cmd, run_offline_throughput
