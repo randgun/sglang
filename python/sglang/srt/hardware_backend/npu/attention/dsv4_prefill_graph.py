@@ -728,7 +728,14 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         )
 
     def _refresh_dispatch_metadata(self, backend) -> None:
-        """Rebuild the QLI/QSLI/candidate tables from the refreshed buffers."""
+        """Rebuild the dispatch tables the captured bucket allocated.
+
+        A bucket whose capture built the eager tail prunes the candidate/QSLI
+        tables from the full-chunk metadata (only the tail consumes them), so
+        the replay refresh must reproduce exactly the captured key set instead
+        of the whole dispatch.
+        """
+        captured = self.kernel_metadata
         dispatch = backend._dsv41_attention_dispatch_metadata(
             cu_seqlens_q=self.actual_q_pa,
             win_lengths=self.win_topk_length,
@@ -740,8 +747,16 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             kv_lens=self.actual_kv,
             positions=self.positions_token,
             batch_size=self.max_reqs,
+            needs_candidate_metadata=any(
+                key.endswith("_qli_candidate_metadata")
+                or key.endswith("_qsli_metadata")
+                for key in captured
+            ),
         )
-        self._copy_kernel_metadata(dispatch, strict=True)
+        self._copy_kernel_metadata(
+            {key: value for key, value in dispatch.items() if key in captured},
+            strict=True,
+        )
 
     def _refresh_index_page_tables(self, backend) -> None:
         from sglang.srt.layers.attention.dsv4.metadata import (
