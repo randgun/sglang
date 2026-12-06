@@ -7,9 +7,18 @@ from tile_kernels.engram.utils import load_f32
 from tilelang.ascend import language as T
 from tilelang.ascend.language import simd as S
 
+from sglang.srt.hardware_backend.npu.dsv41_engram_layout import ENGRAM_HC_MULT
 from sglang.srt.hardware_backend.npu.prefill_workspace import (
     PREFILL_WORKSPACE_TILE_ROWS,
 )
+
+
+# Each kernel task handles two of a token's HC copies.
+_HC_COPIES_PER_TASK = 2
+# The 950DT SIMD register holds 256 bytes, or 64 FP32 values.
+_FP32_VECTOR_LANES = 64
+# One 32-byte UB block holds the FP32 gates for one token.
+_FP32_VALUES_PER_UB_BLOCK = 8
 
 
 @tilelang.jit
@@ -18,12 +27,14 @@ def _pointwise(dim: int, num_cores: int, write_residual: bool):
     # (hidden * weight) * key. The BF16 path writes hidden + gate * value,
     # rounding the multiply and add separately, as in the eager gate.
     rows = T.dynamic("rows")
-    heads = 4
-    heads_per_task = 2
+    # A head here is one HC copy, as defined by the Engram layout.
+    heads = ENGRAM_HC_MULT
+    heads_per_task = _HC_COPIES_PER_TASK
     groups = heads // heads_per_task
-    vector_width = 64
+    vector_width = _FP32_VECTOR_LANES
     out_dtype = T.bfloat16 if write_residual else T.float32
     operand_shape = (rows, heads) if write_residual else (heads, dim)
+    gate_buffer_elements = _FP32_VALUES_PER_UB_BLOCK
 
     @T.prim_func
     def engram_pointwise(
@@ -39,7 +50,7 @@ def _pointwise(dim: int, num_cores: int, write_residual: bool):
             )
             out_ub = T.alloc_shared((heads_per_task, dim), out_dtype)
             if write_residual:
-                gates_ub = T.alloc_shared((8,), T.float32)
+                gates_ub = T.alloc_shared((gate_buffer_elements,), T.float32)
                 T.annotate_buffer_versions(
                     {x_ub: 2, right_ub: 2, out_ub: 2, gates_ub: 2}
                 )
@@ -93,12 +104,13 @@ def _pointwise(dim: int, num_cores: int, write_residual: bool):
 
 @tilelang.jit
 def _square(dim: int, num_cores: int, input_heads: int):
-    # The KV input has one extra head for the shared value. Square only the keys.
+    # The KV input carries the shared value after its HC keys. Square only the keys.
     rows = T.dynamic("rows")
-    heads = 4
-    heads_per_task = 2
+    # A head here is one HC copy, as defined by the Engram layout.
+    heads = ENGRAM_HC_MULT
+    heads_per_task = _HC_COPIES_PER_TASK
     groups = heads // heads_per_task
-    vector_width = 64
+    vector_width = _FP32_VECTOR_LANES
 
     @T.prim_func
     def engram_pointwise_square(
@@ -144,7 +156,7 @@ def prefill_gate(
 ) -> torch.Tensor:
     """Evaluate the eager Engram gate with one reusable FP32 scratch tile."""
     rows, heads, dim = hidden.shape
-    # KV rows contain one key per head followed by a value shared by all heads.
+    # KV rows contain one key per HC copy followed by the shared value.
     kv = kv.view(rows, heads + 1, dim)
     output = torch.empty_like(hidden)
     tile_rows = PREFILL_WORKSPACE_TILE_ROWS

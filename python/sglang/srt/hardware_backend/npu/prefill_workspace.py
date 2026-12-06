@@ -2,8 +2,10 @@
 
 from sglang.srt.runtime_context import get_schedule
 
-# Each staging buffer holds this many rows. The configured chunk can be larger.
+# Rows held by one physical buffer, independent of the logical chunk budget.
 PREFILL_WORKSPACE_TILE_ROWS = 4_096
+# Use the bounded workspaces from 16K onward. Smaller chunks keep their
+# existing kernels and avoid the extra launches or tile barriers.
 _MIN_TILED_PREFILL_CHUNK_ROWS = 16_384
 
 
