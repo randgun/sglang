@@ -1,0 +1,10 @@
+{
+  "base": "a8792016f31334b972b79617fee70f6262feb8e6",
+  "integrated_pr_commit": "d697191132a431a973d638ea08cc5a9d6c0f64ac",
+  "fused_kernel_sha256": "bc5dd1b07a1870c218ab3f0372cf881e04ed245766ec08dafd009040940f01b1",
+  "reference": "Previous PR #137 unfused TileLang run on 22022, same stack and decode shape",
+  "candidate": "22022 Ascend 950DT, CANN 9.3, same #115 dual stream and C1/C2 fusion",
+  "decode": "pure offline Decode, TP=DP=EP=8, BS=8 per DP, input=1024, DSpark Verify width=6, accept=4, ACL Graph",
+  "timing": "59 matched steady intervals before starting profiler; one run per implementation",
+  "trace": "16 full-batch DP0 Verify steps"
+}
