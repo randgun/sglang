@@ -2480,6 +2480,19 @@ class LowRatioCompressAscendBackendMixin:
                     )
                 )
             return indices, lengths
+        if (
+            self._is_dspark_draft_worker
+            and self._draft_swa_ring_size is not None
+            and getattr(fm, "ori_sparse_indices", None) is not None
+        ):
+            # DSpark draft on A5: the propose forward already published the
+            # block-noncausal logical window (_init_dspark_sparse_metadata)
+            # plus the per-request ring page table. FlashMLA's decode API
+            # takes explicit physical rows and no block table, so resolve
+            # the logical positions into draft-ring rows here. The generic
+            # fallback below would emit absolute positions, which address
+            # request 0's ring segment instead of the owning request.
+            return self._dsv41_draft_ring_window_indices(forward_batch)
         if indices is None or indices.shape[0] != t:
             indices = torch.empty(
                 (t, 1, topk), dtype=torch.int32, device=positions.device
@@ -2509,6 +2522,68 @@ class LowRatioCompressAscendBackendMixin:
         indices.copy_(ids.unsqueeze(1).to(torch.int32))
         lengths.copy_(valid_len.to(torch.int32).unsqueeze(1))
         return indices, lengths
+
+    def _dsv41_draft_ring_window_indices(self, forward_batch: ForwardBatch):
+        """Resolve DSpark draft logical window positions into ring rows (A5).
+
+        ``_init_dspark_sparse_metadata`` publishes the block-noncausal window
+        as logical positions (``fm.ori_sparse_indices``, -1 padding columns,
+        zero-length padding rows) alongside the per-request ring page table
+        (``fm.swa_page_table``). The FlashMLA decode API consumes explicit
+        physical flat rows, so gather ``page_table[req, pos // page] *
+        page_size + pos % page`` per column. -1 columns stay -1: the adapter
+        masks them, and zero-length rows are zeroed by the dead-row mask.
+        """
+        fm = self.forward_metadata
+        positions = fm.ori_sparse_indices
+        lengths = fm.ori_topk_length
+        t = int(positions.shape[0])
+        table = fm.swa_page_table
+        device = positions.device
+        buf = getattr(fm, "dsv41_win_sparse_indices", None)
+        if buf is None or tuple(buf.shape) != tuple(positions.shape):
+            buf = torch.empty(positions.shape, dtype=torch.int32, device=device)
+            setattr(fm, "dsv41_win_sparse_indices", buf)
+        lens_buf = getattr(fm, "dsv41_win_topk_length", None)
+        if lens_buf is None or int(lens_buf.shape[0]) != t:
+            lens_buf = torch.empty((t, 1), dtype=torch.int32, device=device)
+            setattr(fm, "dsv41_win_topk_length", lens_buf)
+
+        bs, table_width = int(table.shape[0]), int(table.shape[1])
+        if forward_batch.spec_info is not None:
+            block = int(forward_batch.spec_info.draft_token_num)
+        else:
+            # Some graph-replay views carry no spec_info (idle slots). Rows
+            # are request-major (t == bs * draft_token_num), so the block
+            # width follows from the shapes themselves.
+            block = max(1, t // bs)
+        # ``table`` rows are batch rows (ring_layout caches table[i] = the ring
+        # pages of req_pool_indices[i]), and ori_sparse_indices is request-major
+        # (block rows per request), so each token row must gather its own batch
+        # row. Indexing by the req_pool_index VALUE read another row's ring:
+        # slots are >= bs in steady state, so clamp_ silently mapped every row
+        # to batch row bs-1 and batch row 0 attended to a foreign request's KV.
+        req = torch.arange(bs, device=positions.device, dtype=torch.int64)
+        req = req.repeat_interleave(max(block, 1))
+        if req.numel() < t:
+            req = torch.cat([req, req.new_zeros(t - req.numel())])
+        req = req[:t].clamp_(max=bs - 1)
+
+        page = int(self.page_size)
+        pos = positions.reshape(t, -1).to(torch.int64)
+        live_col = pos >= 0
+        # Floor-div of a -1 column lands on the clamped edge column; the
+        # final where() restores -1 so the adapter's mask contract holds.
+        page_ids = (pos // page).clamp_(min=0, max=table_width - 1)
+        phys = torch.gather(table.to(torch.int64)[req], 1, page_ids)
+        phys = phys * page + (pos % page).clamp_(min=0)
+        buf.copy_(
+            torch.where(live_col, phys, phys.new_full((), -1))
+            .reshape(positions.shape)
+            .to(torch.int32)
+        )
+        lens_buf.copy_(lengths.reshape(t, -1)[:, :1].to(torch.int32))
+        return buf, lens_buf
 
     def _dsv41_cmp_topk_length(self, forward_batch: ForwardBatch, ratio: int):
         """Per-query valid compressed top-k length, ``min((p+1)//ratio, index_topk)``."""
@@ -2876,14 +2951,25 @@ class LowRatioCompressAscendBackendMixin:
         win_arange = torch.arange(
             win_pages, dtype=torch.int64, device=kv.device
         ).unsqueeze(1)
+        # Within-block row ranges: the load kernel's contract is
+        # [block, begin, end, dst] with begin/end block-local (the JIT kernel
+        # assumes src_end <= block_size and dst_offset + end - begin <=
+        # total_k). A global end here overruns the last partial page whenever
+        # the window spans pages (win_size=133 -> block 1 gets src_end=133 on
+        # a 128-row block), and the kernel then writes past the gather buffer
+        # -- the zero-cascade stomps. Keep end block-local.
+        win_end = (
+            torch.minimum(
+                (win_arange + 1) * page,
+                torch.full_like(win_arange, win_size),
+            )
+            - win_arange * page
+        )
         win_segments = torch.cat(
             (
                 win_arange,
                 torch.zeros_like(win_arange),
-                torch.minimum(
-                    (win_arange + 1) * page,
-                    torch.full_like(win_arange, win_size),
-                ),
+                win_end,
                 win_arange * page,
             ),
             dim=1,
@@ -3034,6 +3120,23 @@ class LowRatioCompressAscendBackendMixin:
 
     def _dsv41_low_ratios(self) -> list:
         return [r for r in self._dsv4_unique_compress_ratios if r in (1, 2)]
+
+    def _dsv41_use_flashmla_paths(self) -> bool:
+        """Whether the A5 FlashMLA metadata/attention bodies apply.
+
+        The target enables them whenever the model is V4.1 (low ratios
+        present). The DSpark draft worker empties the ratio list, but on
+        arch35 it must still take them: its pool rows are V41_SWA_FP8
+        (pinned alongside the target pool) and its propose batches run
+        TARGET_VERIFY mode through the FlashMLA decode API -- the legacy
+        V4 ``_forward_swa``/MQSMLA bodies cannot read that pool, and their
+        metadata producer hits the EZ0014 2048-vs-1024 ABI mismatch. On
+        A3 the draft keeps the legacy DSpark ABI instead
+        (``_is_dsv41_a3_dspark_draft``).
+        """
+        return self._dsv4_has_low_ratio or (
+            self._is_dspark_draft_worker and is_npu_arch35()
+        )
 
     def _dsv41_candidate_ratio(self) -> Optional[int]:
         """The compression ratio of the layer that publishes candidate blocks."""
@@ -3812,11 +3915,15 @@ class DeepseekV4AscendAttnBackend(
             )
 
     def _validate_draft_window_rows(self) -> None:
-        """A draft worker's window rows must match the V4 sparse-attention op.
+        """A draft worker's window rows must match the attention body reading them.
 
-        The pool builder pins a draft worker to the V4 generation while the
-        dispatch above infers it from the emptied ratio list; a mismatch otherwise
-        surfaces inside the op at the first graph capture.
+        The A3 draft forward reads rows through the V4 sparse-attention op, so
+        the pool builder pins a draft worker to the V4 generation (the 608B
+        arch35 row). The arch35 DSpark draft instead runs the FlashMLA decode
+        API (``_dsv41_use_flashmla_paths``), whose kernels only accept
+        V41_SWA_FP8 528B rows; the configurator pins ``v41`` for it and this
+        check accepts whichever pairing matches the dispatch. A mismatch
+        otherwise surfaces inside the kernel at the first forward.
         """
         if not is_npu_arch35():
             return
@@ -3827,13 +3934,21 @@ class DeepseekV4AscendAttnBackend(
             NPUDSV4KVLayout,
         )
 
-        expected = swa_pool.dsv4_arch35_packed_kv_dim
         layout = getattr(swa_pool, "layout", None)
         rows = getattr(swa_pool, "kv_cache_total_dim", None)
-        if layout is not NPUDSV4KVLayout.V4_FP8 or rows != expected:
+        if self._dsv41_use_flashmla_paths():
+            expected_layout = NPUDSV4KVLayout.V41_SWA_FP8
+            expected_rows = expected_layout.kv_info(
+                swa_pool.qk_nope_head_dim, swa_pool.qk_rope_head_dim
+            )[0]
+        else:
+            expected_layout = NPUDSV4KVLayout.V4_FP8
+            expected_rows = swa_pool.dsv4_arch35_packed_kv_dim
+        if layout is not expected_layout or rows != expected_rows:
             raise ValueError(
-                "draft SWA pool must use the V4 row format the V4 sparse-attention "
-                f"op reads (V4_FP8/{expected}B), got {layout} with {rows}B rows"
+                "draft SWA pool row format does not match the attention body: "
+                f"expected {expected_layout.name}/{expected_rows}B rows, "
+                f"got {layout} with {rows}B rows"
             )
 
     def _is_dspark_draft_block(self, forward_batch: ForwardBatch) -> bool:
@@ -4306,6 +4421,28 @@ class DeepseekV4AscendAttnBackend(
                 dtype=torch.int32,
                 device=device,
             )
+            if is_npu_arch35():
+                # A5 FlashMLA decode consumes physicalized ring rows resolved
+                # from ori_sparse_indices + swa_page_table. Provision the
+                # graph-stable output buffers here so the replay resolver
+                # copies in place instead of lazily allocating fresh tensors
+                # (which would break the captured kernel addresses). A3 kernels
+                # read ori_sparse_indices directly and skip these.
+                self.graph_metadata["dsv41_win_sparse_indices"] = torch.full(
+                    (
+                        max_bs * block_size,
+                        self._dsv4_kv_head_num,
+                        sparse_width,
+                    ),
+                    -1,
+                    dtype=torch.int32,
+                    device=device,
+                )
+                self.graph_metadata["dsv41_win_topk_length"] = torch.zeros(
+                    (max_bs * block_size, 1),
+                    dtype=torch.int32,
+                    device=device,
+                )
 
     def init_forward_metadata_out_graph(
         self,
@@ -4542,6 +4679,20 @@ class DeepseekV4AscendAttnBackend(
             # kernel adapter selects the released or legacy operator ABI.
             metadata.ori_win_left = self._dsv4_sliding_window_size + tokens_per_req - 1
             metadata.ori_win_right = 0
+            if is_npu_arch35():
+                # Bind the FlashMLA physical-row buffers to the same graph
+                # storage. Capture reads the neutral seed (all -1 columns,
+                # zero lengths -> zero attention work, matching the ori seed
+                # above); every replay re-resolves both in place from the
+                # refreshed logical window + ring page table.
+                metadata.dsv41_win_sparse_indices = self.graph_metadata[
+                    "dsv41_win_sparse_indices"
+                ][:T]
+                metadata.dsv41_win_topk_length = self.graph_metadata[
+                    "dsv41_win_topk_length"
+                ][:T]
+                metadata.dsv41_win_sparse_indices.fill_(-1)
+                metadata.dsv41_win_topk_length.zero_()
 
         if self._is_dsv41_a3_dspark_draft:
             metadata.kernel_metadata["c1a_metadata"].copy_(
@@ -5042,6 +5193,7 @@ class DeepseekV4AscendAttnBackend(
             dst.fill_(-1)
             dst[:, :, 0] = 0
             topk_dst.zero_()
+            self._refresh_graph_dspark_win_rows(ctx)
             return
 
         # The graph replay view leaves ``out_cache_loc`` unpadded, so metadata is
@@ -5081,12 +5233,35 @@ class DeepseekV4AscendAttnBackend(
             )
             self._copy_page_table_into_graph("swa_page_table", table)
 
+        self._refresh_graph_dspark_win_rows(ctx)
+
+    def _refresh_graph_dspark_win_rows(self, ctx) -> None:
+        """Physicalize the refreshed draft window for A5 FlashMLA decode.
+
+        The captured graph kernels read ``dsv41_win_sparse_indices`` (flat
+        ring rows) rather than the logical ``ori_sparse_indices`` the generic
+        consumers use. The resolver copies in place into the graph-stable
+        buffers allocated at capture; idle replays pass the neutralized
+        (-1/zero-length) rows through the same arithmetic and stay zero-work.
+        """
+        if not (is_npu_arch35() and self._draft_swa_ring_size is not None):
+            return
+        self._dsv41_draft_ring_window_indices(ctx.forward_batch)
+
     def _refresh_graph_kernel_metadata(self, ctx) -> None:
         fm = ctx.fm
         if self._dsv4_has_low_ratio:
             # V4.1: the ds41 metadata ops recompute and refresh the graph
             # buffers in place (kernel_metadata.get(key) refresh).
             self._refresh_graph_dsv41_kernel_metadata(ctx)
+            return
+        if is_npu_arch35():
+            # A5 FlashMLA reads the fm geometry buffers directly and consumes
+            # no dispatch tables. The only no-low-ratio graph bucket on this
+            # arch is the DSpark draft, whose lone kernel-metadata entry is
+            # the A3/V4 c1a artifact: the generic refresh below drives the
+            # mixed-quant metadata op, whose output ABI (1024) disagrees with
+            # the A5 size helper (2048) on this stack. Skip it entirely.
             return
         kernel_metadata_new = self._kernel_metadata_from_parts(
             bs=ctx.bs,
@@ -5742,7 +5917,14 @@ class DeepseekV4AscendAttnBackend(
         # kernel_metadata must exist before init_forward_metadata assigns it.
         if getattr(fm, "kernel_metadata", None) is None:
             fm.kernel_metadata = {}
-        if self._dsv4_has_low_ratio:
+        if self._dsv41_use_flashmla_paths():
+            # A5 FlashMLA consumes no kernel_metadata tables: the attention
+            # kernels read the geometry buffers on the forward metadata
+            # directly (win/cmp indices + lengths). The arch35 DSpark draft
+            # worker joins this branch for the same reason -- falling through
+            # to _kernel_metadata_from_parts would invoke the MQSMLA metadata
+            # producer, whose 2048-row allocation EZ0014-crashes against the
+            # 1024-row C++ ABI on this form.
             if is_npu_arch35():
                 # Segment-scoped: the prefill gather cache is rebuilt per
                 # forward, keyed by the source layer's QLI output.
@@ -5920,9 +6102,12 @@ class DeepseekV4AscendAttnBackend(
             self.store_cache(
                 layer_id=layer.layer_id, swa_k=k, forward_batch=forward_batch
             )
-        if self._dsv4_has_low_ratio:
+        if self._dsv41_use_flashmla_paths():
             # V4.1 runs every ratio through the low-ratio body (A5 FlashMLA /
             # A3 SMLA): both sides are explicit sparse indices, ratio 0 included.
+            # The arch35 DSpark draft worker joins them: its V41_SWA_FP8 pool
+            # and TARGET_VERIFY propose batches are FlashMLA-only (the V4
+            # _forward_swa body cannot read that pool layout).
             out = self._forward_low_ratio_attention(
                 q, layer, forward_batch, attn_sink, compress_ratio
             )
