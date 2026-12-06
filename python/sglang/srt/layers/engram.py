@@ -2038,14 +2038,23 @@ class EngramEmbedding(nn.Module):
         return local.view(*indices.shape, self.dim)
 
 
+# Validated hidden layout for both Ascend Engram gate implementations.
+_NPU_ENGRAM_HC_MULT = 4
+_NPU_ENGRAM_HIDDEN_SIZE = 5_120
+_NPU_ENGRAM_HIDDEN_SHAPE = (_NPU_ENGRAM_HC_MULT, _NPU_ENGRAM_HIDDEN_SIZE)
+# The KV projection stores one key per HC copy and one shared value.
+_NPU_ENGRAM_KV_COPIES = _NPU_ENGRAM_HC_MULT + 1
+_NPU_ENGRAM_KV_WIDTH = _NPU_ENGRAM_KV_COPIES * _NPU_ENGRAM_HIDDEN_SIZE
+
+
 def _engram_gate_fused_supported(forward_batch, x: torch.Tensor) -> bool:
     """Whether the tile-kernel gate covers this step's shape.
 
     Decode and target verify on the decode server are the shapes it was
     validated on. A prefill chunk runs the identical per-row math and the kernel
     tiles rows, so extend is allowed up to
-    ``SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS``; larger chunks keep the unfused
-    reference path, and prefill disaggregation is untouched.
+    ``SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS``. Larger chunks and disaggregated
+    prefill skip this fused gate.
     """
     mode = forward_batch.forward_mode
     if get_disagg().disaggregation_mode == "decode":
@@ -2092,7 +2101,7 @@ def engram_gate(
         x.device.type == "npu"
         and gate_basis is None
         and forward_batch is not None
-        and x.shape[1:] == (4, 5120)
+        and x.shape[1:] == _NPU_ENGRAM_HIDDEN_SHAPE
         and x.dtype == kv.dtype == torch.bfloat16
         and x.is_contiguous()
         and kv.is_contiguous()
@@ -2107,7 +2116,7 @@ def engram_gate(
             image_mask = None if input_ids is None else input_ids == image_token_id
             return op(
                 x,
-                kv.view(x.shape[0], 5, 5120),
+                kv.view(x.shape[0], _NPU_ENGRAM_KV_COPIES, _NPU_ENGRAM_HIDDEN_SIZE),
                 q_weight.float() * k_weight.float(),
                 None,
                 eps,
@@ -2125,8 +2134,8 @@ def engram_gate(
         and forward_batch.forward_mode.is_extend_without_speculative()
         and gate_basis is None
         and x.shape[0] >= PREFILL_WORKSPACE_TILE_ROWS
-        and x.shape[1:] == (4, 5120)
-        and kv.shape == (x.shape[0], 5 * 5120)
+        and x.shape[1:] == _NPU_ENGRAM_HIDDEN_SHAPE
+        and kv.shape == (x.shape[0], _NPU_ENGRAM_KV_WIDTH)
         and x.dtype == kv.dtype == torch.bfloat16
         and x.is_contiguous()
         and kv.is_contiguous()

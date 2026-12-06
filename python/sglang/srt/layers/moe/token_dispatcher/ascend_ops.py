@@ -55,6 +55,11 @@ from sglang.srt.utils import is_npu
 if is_npu():
     import torch_npu
 
+# Only this group size has been validated for tiled DeepGEMM Prefill.
+_DEEPGEMM_TILED_PREFILL_EP_SIZE = 8
+# The vendor low-latency limit is independent of the Prefill workspace size.
+_DEEPGEMM_DECODE_MAX_ROWS = 4_096
+
 # Routing and MC2 use different quant-mode enums.
 _MC2_QUANT_MODE = {
     DispatcherOutputDtype.BF16: 0,
@@ -275,11 +280,11 @@ class AscendOpsDispatcher(BaseDispatcher):
             and is_large_prefill_chunk()
         ):
             parallel = get_parallel()
-            # Tiled buffer reuse has been validated with EP8. The untiled
-            # DeepGEMM path above also supports EP32.
-            if self.ep_size != 8:
+            # The untiled DeepGEMM path above also supports EP32.
+            if self.ep_size != _DEEPGEMM_TILED_PREFILL_EP_SIZE:
                 raise ValueError(
-                    f"DeepGEMM Prefill tiling currently supports EP=8, got EP={self.ep_size}. "
+                    "DeepGEMM Prefill tiling currently supports "
+                    f"EP={_DEEPGEMM_TILED_PREFILL_EP_SIZE}, got EP={self.ep_size}. "
                     "Set SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING=0 "
                     "to use the untiled path."
                 )
@@ -387,7 +392,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             self.moe_ascend_ops_config.fused_op_provider == "deepgemm"
             and not is_prefill
         ):
-            capacity = min(capacity, 4096)
+            capacity = min(capacity, _DEEPGEMM_DECODE_MAX_ROWS)
         if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"
             raise ValueError(
