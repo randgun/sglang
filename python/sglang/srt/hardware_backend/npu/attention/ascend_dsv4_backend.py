@@ -2802,9 +2802,12 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch: ForwardBatch,
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """The V4.1 attention body: window side always, compressed side when
-        ``compress_ratio > 0``.
+        ``compress_ratio > 0``. ``out`` lets a caller hand over the destination
+        buffer (the replay tail graph's output view), which skips the caller's
+        copy back; it is used only when the shape matches exactly.
         """
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
@@ -2855,7 +2858,12 @@ class LowRatioCompressAscendBackendMixin:
             return attn_out
         if not self.use_dsv41_flashmla:
             return self._dsv41_mqsmla_attention(
-                q, layer, forward_batch, attn_sink, compress_ratio
+                q,
+                layer,
+                forward_batch,
+                attn_sink,
+                compress_ratio,
+                **({"out": out} if out is not None else {}),
             )
         # A5 FlashMLA: decode/verify flatten the query rows into the paged
         # decode API over both quantized pools; prefill gathers both sides
@@ -2883,7 +2891,7 @@ class LowRatioCompressAscendBackendMixin:
         return attn_out
 
     def _dsv41_mqsmla_attention(
-        self, q, layer, forward_batch, attn_sink, compress_ratio
+        self, q, layer, forward_batch, attn_sink, compress_ratio, out=None
     ) -> torch.Tensor:
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
@@ -2949,10 +2957,19 @@ class LowRatioCompressAscendBackendMixin:
             )
         # The DSL attention is caller-allocated: pass the output and the
         # (unused, empty) softmax-lse tensors explicitly.
-        attn_out = torch.empty(
-            attention_q.shape, dtype=torch.bfloat16, device=attention_q.device
+        attn_out = (
+            out
+            if out is not None
+            and out.shape == attention_q.shape
+            and out.dtype == torch.bfloat16
+            else torch.empty(
+                attention_q.shape, dtype=torch.bfloat16, device=attention_q.device
+            )
         )
-        lse = torch.empty((0,), dtype=torch.float32, device=attention_q.device)
+        lse = getattr(self, "_dsv41_empty_lse", None)
+        if lse is None or lse.device != attention_q.device:
+            lse = torch.empty((0,), dtype=torch.float32, device=attention_q.device)
+            self._dsv41_empty_lse = lse
         _dsv41_mqsmla_ops().mixed_quant_sparse_flash_mla_dsl(
             attention_q, out=attn_out, lse=lse, **attn_kwargs
         )
@@ -5663,14 +5680,14 @@ class DeepseekV4AscendAttnBackend(
     def _init_extend_and_tail_metadata(
         self, forward_batch: ForwardBatch, *, for_prefill_graph_refresh: bool = False
     ) -> None:
-        self.forward_metadata = self._build_npu_forward_metadata(
-            forward_batch, for_prefill_graph_refresh=for_prefill_graph_refresh
-        )
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
             and forward_batch.forward_mode.is_extend_without_speculative()
             else None
+        )
+        self.forward_metadata = self._build_npu_forward_metadata(
+            forward_batch, for_prefill_graph_refresh=for_prefill_graph_refresh
         )
         # Building the tail metadata activates its request-window layout as a
         # side effect; rebind the full one before any layer's SWA prewrite.
@@ -5779,6 +5796,7 @@ class DeepseekV4AscendAttnBackend(
             out_cache_loc=out_cache_loc,
             tail_lens_cpu=tail_lens_cpu,
             tail_start_lens=tail_start_lens,
+            whole_extend=whole_extend,
         )
         # Tail rows may read only from swa_replay_start (decoder + fold floor);
         # without this floor the layout stages never-written ring rows.
@@ -6538,6 +6556,7 @@ class DeepseekV4AscendAttnBackend(
         compress_ratio: int = 0,
         attn_sink: Optional[torch.Tensor] = None,
         save_kv_cache: bool = True,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Generation-exclusive: V4.1 declares compress_ratios in (0, 1, 2),
         # V4 in (0, 4, 128); mixing them would route a ratio to an operator
@@ -6563,13 +6582,13 @@ class DeepseekV4AscendAttnBackend(
         if self._dsv4_has_low_ratio:
             # V4.1 runs every ratio through the low-ratio body (A5 FlashMLA /
             # A3 SMLA): both sides are explicit sparse indices, ratio 0 included.
-            out = self._forward_low_ratio_attention(
-                q, layer, forward_batch, attn_sink, compress_ratio
+            result = self._forward_low_ratio_attention(
+                q, layer, forward_batch, attn_sink, compress_ratio, out=out
             )
         elif compress_ratio == 0:
-            out = self._forward_swa(q, layer, forward_batch, attn_sink)
+            result = self._forward_swa(q, layer, forward_batch, attn_sink)
         else:
-            out = self._forward_compressed(
+            result = self._forward_compressed(
                 q, layer, forward_batch, attn_sink, compress_ratio
             )
         layout = getattr(self.forward_metadata, "request_window_layout", None)
@@ -6577,7 +6596,7 @@ class DeepseekV4AscendAttnBackend(
             # Persist the new rows in the request ring.
             local = self.token_to_kv_pool._swa_local_layer_id(layer.layer_id)
             self.request_window.commit(local)
-        return out
+        return result
 
     def _dsv41_a3_draft_attention_kwargs(self, metadata=None):
         fm = self.forward_metadata if metadata is None else metadata

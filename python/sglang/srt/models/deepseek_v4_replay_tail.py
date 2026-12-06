@@ -7,6 +7,12 @@ eager break, through bridge buffers; smaller shapes keep the tail captured.
 Under DP attention every rank replays the largest rank's bucket. In an eager step
 MegaMoE agrees on it through a host gather; the prefill-graph break reads every
 rank's rows from the pre-forward exchange.
+
+On NPU the graphs are opt-in (``SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU``). There
+the layers go through the platform HcState stack and both attention and its KV
+store stay eager breaks: the tail metadata is rebuilt for the live rows every
+step, so no captured tensor may bind it. DP attention, encoder replay and DSpark
+aux capture use the same paths as on CUDA.
 """
 
 from __future__ import annotations
@@ -136,6 +142,15 @@ def bcg_tail_npu_kv_store(layer_id: int, swa_k: torch.Tensor) -> None:
         )
 
 
+def _npu_moe_capture_supported() -> bool:
+    """Ascend Ops AllToAllV reads expert counts on the host during prefill."""
+    if not get_moe_a2a_backend().is_ascend_ops():
+        return True
+    from sglang.srt.hardware_backend.npu.moe.config import get_moe_ascend_ops_config
+
+    return get_moe_ascend_ops_config(is_draft=False).prefill != "alltoallv"
+
+
 def _flatten_state(state: HcState):
     """The state's row tensors, whether ``pre`` is among them, and the inverse.
     The normed input and mix stats are dropped (the first tail layer rebuilds
@@ -181,6 +196,15 @@ class DecoderReplayTail:
             if envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
             else envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.get()
         )
+        if is_npu():
+            if not envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU.get():
+                max_rows = 0
+            elif max_rows > 0 and not _npu_moe_capture_supported():
+                logger.warning(
+                    "Decoder tail graph cannot capture Ascend Ops AllToAllV; "
+                    "keeping the tail eager."
+                )
+                max_rows = 0
         if is_npu() and check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
             # Keep the outer graph's live tail break even when its inner graph
             # is disabled. Capture only the exact, unpadded SWA window on NPU.
@@ -300,6 +324,27 @@ class DecoderReplayTail:
             or get_is_capture_mode()
         ):
             return None
+        if is_npu():
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            # A3 keeps the full-extend fallback for some batches (paged SWA cannot
+            # express the tail floor), so its tail rows are not a graph block
+            # every rank agrees on; only A5 takes the exchanged shortcut.
+            exchanged = forward_batch.global_late_layer_num_tokens_cpu
+            if is_npu_arch35() and exchanged is not None:
+                # prepare_mlp_sync_batch already gathered these counts and the
+                # tail-graph votes before the model forward. Reuse them instead
+                # of a second blocking CPU-group gather mid-forward, which
+                # overlap scheduling turns into the slowest rank's jitter. The
+                # warm gate needs the group's largest token count, exactly what
+                # `scattered_dp_counts` used to return, or one rank can start
+                # capturing while a peer still runs eagerly.
+                counts = forward_batch.global_num_tokens_cpu
+                return (
+                    max(counts) if counts else num_tokens,
+                    exchanged,
+                    bool(forward_batch.global_late_layer_tail_graph_compatible),
+                )
         return scattered_dp_counts(
             num_tokens,
             0 if tail is None else tail.positions.shape[0],
@@ -359,7 +404,7 @@ class DecoderReplayTail:
         if not gather:
             live.append(input_ids_global)
         ids_global = (
-            self._ids_global_buffer(input_ids.dtype, len(dp_rows))
+            self._ids_global_buffer(input_ids.dtype, len(dp_rows), input_ids.device)
             if gather_ids
             else None
         )
@@ -392,8 +437,11 @@ class DecoderReplayTail:
             rows = inputs[0].shape[0]
             graph_count = batch.num_token_non_padded
             saved = enter_late_layer_dp(batch, [rows] * layout)
-            if layout == 1 and graph_count is not None:
+            if not gather and graph_count is not None:
                 # A local MoE masks pad rows by the graph's count, not the bucket.
+                # `enter_late_layer_dp` republishes the count as a fresh clamp
+                # tensor, which a captured segment would bind by address, so hand
+                # back the graph-owned buffer the runner refills every replay.
                 batch.global_num_token_non_padded = graph_count
                 batch.num_token_non_padded = graph_count
             try:
@@ -453,7 +501,18 @@ class DecoderReplayTail:
             may_capture=may_capture,
         )
         if outputs is None:
-            return None
+            # No graph for this bucket -- not warm yet, may_capture withheld, or
+            # the bucket is not captured. Run the same stack eagerly for this
+            # step.
+            return self._run_layers_eagerly(
+                state=state,
+                positions=positions,
+                input_ids=input_ids,
+                input_ids_global=input_ids_global,
+                forward_batch=forward_batch,
+                capture_dspark=capture_dspark,
+                dp_rows=dp_rows,
+            )
         residual, pre, *aux = outputs
         return residual, pre, aux
 
@@ -617,11 +676,13 @@ class DecoderReplayTail:
             )
             buf[: t.shape[0]].copy_(t)
 
-    def _ids_global_buffer(self, dtype: torch.dtype, dp_size: int) -> torch.Tensor:
+    def _ids_global_buffer(
+        self, dtype: torch.dtype, dp_size: int, device: torch.device
+    ) -> torch.Tensor:
         buf = self._static_ids_global.get(dtype)
         if buf is None:
             buf = self._static_ids_global[dtype] = torch.zeros(
-                (self.runner.max_rows * dp_size,), dtype=dtype, device="cuda"
+                (self.runner.max_rows * dp_size,), dtype=dtype, device=device
             )
         return buf
 
@@ -668,6 +729,15 @@ class DecoderReplayTail:
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
         """The graphs' body; mirrors the model loop past the tail switch."""
         model = self._model
+        if is_npu():
+            return self._layer_stack_npu(
+                state,
+                positions=positions,
+                input_ids=input_ids,
+                input_ids_global=input_ids_global,
+                forward_batch=forward_batch,
+                capture_dspark=capture_dspark,
+            )
         aux: List[torch.Tensor] = []
         cuda = is_cuda()
         if cuda:
@@ -723,6 +793,111 @@ class DecoderReplayTail:
                 residual_batch.clear(forward_batch)
         state = state.materialized(model.layers[self._layer_ids[-1]].hc_cfg)
         return state.residual, state.pre, aux
+
+    def _layer_stack_npu(
+        self,
+        state: HcState,
+        *,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor,
+        input_ids_global: torch.Tensor,
+        forward_batch: ForwardBatch,
+        capture_dspark: bool,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
+        """``_layer_stack`` over the platform HcState loop.
+
+        NPU threads mHC through ``forward_hc_pre_from_prev``: each call returns
+        the next layer's state, so no residual-batch bookkeeping is involved.
+        The draft's aux rows come off the same state, exactly as the model loop
+        reads them.
+        """
+        model = self._model
+        aux: List[torch.Tensor] = []
+        with self._single_stream_tail():
+            if is_npu():
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
+                    prime_rope_cos_sin,
+                )
+
+                # One position gather for the whole tail. Without it every layer
+                # records its own gather into the graph (four gathers plus a neg,
+                # per layer), and only the first layer's copy is ever reused.
+                prime_rope_cos_sin(
+                    (model.layers[i].self_attn for i in self._layer_ids),
+                    forward_batch,
+                    positions,
+                )
+            for i in self._layer_ids:
+                layer = model.layers[i]
+                assert layer.engram is None
+                if capture_dspark and i in model.dspark_layers_to_capture:
+                    from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
+
+                    # The draft head reads the attention input of its target layers.
+                    aux.append(mhc_stream_mean(state.residual))
+                state = layer.forward_hc_pre_from_prev(
+                    positions=positions,
+                    state=state,
+                    input_ids=input_ids,
+                    forward_batch=forward_batch,
+                    input_ids_global=input_ids_global,
+                )
+            state = state.materialized(model.layers[self._layer_ids[-1]].hc_cfg)
+        return state.residual, state.pre, aux
+
+    @contextmanager
+    def _single_stream_tail(self):
+        """Keep the tail layers' work on the current stream.
+
+        A captured segment freezes every fork and join as graph events, and one
+        bucket captures about three breaks per layer, so the graphs replay a
+        stream switch per break. At 128 rows per layer the overlap cannot hide
+        much, so the default runs the tail single-stream; the environment switch
+        restores the eager layout for an A/B.
+
+        Dropping each holder's stream to ``None`` is what actually removes the
+        cost: the model's overlap branches are all guarded by ``is not None``,
+        so they take their plain single-stream path instead of issuing
+        ``wait_stream`` / ``record_event`` / ``wait_event`` against the stream it
+        is already on. The one exception is a fused-SBO MoE, whose combine hooks
+        fork ``alt_stream`` without a guard; there the stream is rebound to the
+        current one so those hooks stay legal.
+        """
+        if envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_MULTI_STREAM.get():
+            yield
+            return
+        model = self._model
+        if not is_npu() or not getattr(model, "alt_streams", None):
+            yield
+            return
+        current = torch.cuda.current_stream()
+        saved = []
+        for i in self._layer_ids:
+            layer = model.layers[i]
+            attn = getattr(layer, "self_attn", None)
+            owners = (
+                (attn, ("alt_streams", "alt_streams_indexer")),
+                # The indexer keeps its own reference to the pair.
+                (getattr(attn, "indexer", None), ("alt_streams",)),
+                (getattr(layer, "mlp", None), ("alt_stream", "routed_quant_stream")),
+            )
+            for owner, attrs in owners:
+                if owner is None:
+                    continue
+                sbo_fused = getattr(owner, "_fuse_shared_experts_inside_sbo", False)
+                for attr in attrs:
+                    value = getattr(owner, attr, None)
+                    if isinstance(value, (list, tuple)):
+                        saved.append((owner, attr, value))
+                        setattr(owner, attr, None)
+                    elif hasattr(value, "wait_stream"):
+                        saved.append((owner, attr, value))
+                        setattr(owner, attr, current if sbo_fused else None)
+        try:
+            yield
+        finally:
+            for owner, attr, value in saved:
+                setattr(owner, attr, value)
 
 
 def _unpadded_batch(forward_batch: ForwardBatch) -> ForwardBatch:

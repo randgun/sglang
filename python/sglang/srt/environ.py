@@ -2152,6 +2152,15 @@ class Envs:
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
     SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION = EnvBool(False)
+    # Opt-in NPU port of the tail graphs: the CUDA path above is always on, while
+    # the NPU capture is still validated operator by operator, so it stays off
+    # unless asked for.  A failed capture disables it and falls back to eager.
+    SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU = EnvBool(False)
+    # Keep the tail layers' side streams (MoE / attention overlap) inside the
+    # row-bucket graphs.  Off by default: a captured segment freezes every fork
+    # and join as graph events, and at 128 rows per layer the overlap cannot pay
+    # for the stream switch each break replays.  Set to 1 for an A/B.
+    SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_MULTI_STREAM = EnvBool(False)
     # Paged KV layout of the DeepSeek-V4 family pools: "v4" (584 B/token, every
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for

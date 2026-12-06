@@ -838,16 +838,18 @@ def deepseek_v4_attention_with_output(
             compress_ratio=compress_ratio,
             attn_sink=attn_sink,
             save_kv_cache=save_kv_cache,
+            **out_kwargs,
         )
     finally:
         forward_batch.out_cache_loc = original_out_cache_loc
 
-    assert output[:real_num_tokens].numel() == ret.numel(), (
-        f"Output tensor element mismatch: {output[:real_num_tokens].numel()} != {ret.numel()}"
-    )
-
-    output[:real_num_tokens].view(ret.shape).copy_(ret)
-    output[real_num_tokens:].zero_()
+    if ret is not out_rows:
+        assert out_rows.numel() == ret.numel(), (
+            f"Output tensor element mismatch: {out_rows.numel()} != {ret.numel()}"
+        )
+        out_rows.view(ret.shape).copy_(ret)
+    if real_num_tokens < output.shape[0]:
+        output[real_num_tokens:].zero_()
     return
 
 
