@@ -116,6 +116,9 @@ setup_cann93_env() {
     elif [[ -d "$WORK_DIR/sglang/python" ]]; then
         sgl_py="$WORK_DIR/sglang/python"
     fi
+    if [[ -f "$BENCH_DIR/../../python/sglang/benchmark/__init__.py" ]]; then
+        export SGLANG_BENCH_PYTHON_ROOT="$(cd "$BENCH_DIR/../.." && pwd)/python"
+    fi
     if [[ -n "$sgl_py" ]]; then
         local hook_dir="$WORK_DIR/bench_site"
         mkdir -p "$hook_dir"
@@ -126,6 +129,20 @@ if _sgl_py := os.environ.get("SGLANG_PYTHON_ROOT"):
         sys.path.remove(_sgl_py)
     sys.path.insert(0, _sgl_py)
     sys.meta_path[:] = [f for f in sys.meta_path if not ("editable" in type(f).__name__.lower() and "sglang" in getattr(f, "__module__", "").lower())]
+_bench_py = os.environ.get("SGLANG_BENCH_PYTHON_ROOT")
+if _bench_py and _bench_py != os.environ.get("SGLANG_PYTHON_ROOT"):
+    _bench_pkg = os.path.join(_bench_py, "sglang", "benchmark")
+    if os.path.isfile(os.path.join(_bench_pkg, "__init__.py")):
+        class _BenchmarkFinder:
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname != "sglang.benchmark":
+                    return None
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    os.path.join(_bench_pkg, "__init__.py"),
+                    submodule_search_locations=[_bench_pkg],
+                )
+        sys.meta_path.insert(0, _BenchmarkFinder())
 if _raw_env := os.environ.get("BENCH_BISHENG_ENV_JSON"):
     for _k, _v in json.loads(_raw_env).items():
         if _v:

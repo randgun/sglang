@@ -73,6 +73,27 @@ if _sgl_py := os.environ.get("SGLANG_PYTHON_ROOT"):
         )
     ]
 
+# Benchmark helpers (sglang.benchmark.*) come from the caller's harness
+# checkout while the rest of the package (sglang.srt, kernels) comes from
+# SGLANG_PYTHON_ROOT; load just that subpackage from the harness tree.
+_bench_py = os.environ.get("SGLANG_BENCH_PYTHON_ROOT")
+_sgl_root = os.environ.get("SGLANG_PYTHON_ROOT")
+if _bench_py and _bench_py != _sgl_root:
+    _bench_pkg = os.path.join(_bench_py, "sglang", "benchmark")
+
+    class _BenchmarkFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != "sglang.benchmark":
+                return None
+            init_py = os.path.join(_bench_pkg, "__init__.py")
+            if not os.path.isfile(init_py):
+                return None
+            return importlib.util.spec_from_file_location(
+                fullname, init_py, submodule_search_locations=[_bench_pkg]
+            )
+
+    sys.meta_path.insert(0, _BenchmarkFinder())
+
 if _raw_env := os.environ.get("BENCH_BISHENG_ENV_JSON"):
     for _k, _v in json.loads(_raw_env).items():
         if _v:
@@ -184,6 +205,10 @@ def configure_sglang_path(sglang_path: str | None = None) -> str | None:
             f"SGLANG_PATH={raw!r} 下未找到 sglang/__init__.py 或 python/sglang/__init__.py"
         )
     py_root_str = str(py_root)
+    # The harness checkout owns sglang/benchmark; keep server code at SGLANG_PATH.
+    bench_py_root = HARNESS_DIR.parents[1] / "python"
+    if (bench_py_root / "sglang" / "benchmark" / "__init__.py").is_file():
+        os.environ["SGLANG_BENCH_PYTHON_ROOT"] = str(bench_py_root)
     hook_dir_str = _install_sitecustomize_hook(py_root_str)
     os.environ["SGLANG_PATH"] = py_root_str
     cur_pp = [
