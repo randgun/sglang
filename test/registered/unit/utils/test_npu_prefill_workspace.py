@@ -26,9 +26,7 @@ class TestPrefillWorkspaceCutoff(unittest.TestCase):
                 with patch.object(
                     prefill_workspace, "get_schedule", return_value=schedule
                 ):
-                    self.assertIs(
-                        prefill_workspace.uses_large_prefill_workspace(), expected
-                    )
+                    self.assertIs(prefill_workspace.is_large_prefill_chunk(), expected)
 
 
 if __name__ == "__main__":

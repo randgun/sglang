@@ -14,6 +14,9 @@ from sglang.srt.hardware_backend.npu.prefill_workspace import (
 
 @tilelang.jit
 def _pointwise(dim: int, num_cores: int, write_residual: bool):
+    # TileLang specializes this kernel at compile time. The FP32 path writes
+    # (hidden * weight) * key. The BF16 path writes hidden + gate * value,
+    # rounding the multiply and add separately, as in the eager gate.
     rows = T.dynamic("rows")
     heads = 4
     heads_per_task = 2
@@ -90,6 +93,7 @@ def _pointwise(dim: int, num_cores: int, write_residual: bool):
 
 @tilelang.jit
 def _square(dim: int, num_cores: int, input_heads: int):
+    # The KV input has one extra head for the shared value. Square only the keys.
     rows = T.dynamic("rows")
     heads = 4
     heads_per_task = 2
@@ -138,33 +142,37 @@ def prefill_gate(
     input_ids: torch.Tensor | None,
     image_token_id: int | None,
 ) -> torch.Tensor:
-    """Reuse one FP32 tile across the eager gate's original reduction order."""
+    """Evaluate the eager Engram gate with one reusable FP32 scratch tile."""
     rows, heads, dim = hidden.shape
+    # KV rows contain one key per head followed by a value shared by all heads.
     kv = kv.view(rows, heads + 1, dim)
     output = torch.empty_like(hidden)
     tile_rows = PREFILL_WORKSPACE_TILE_ROWS
-    workspace = torch.empty_like(hidden[:tile_rows], dtype=torch.float32)
+    fp32_workspace = torch.empty_like(hidden[:tile_rows], dtype=torch.float32)
     num_cores = get_num_vec_cores()
     square_hidden = _square(dim, num_cores, heads)
     square_keys = _square(dim, num_cores, heads + 1)
-    weighted_product = _pointwise(dim, num_cores, False)
-    add_residual = _pointwise(dim, num_cores, True)
+    write_weighted_keys = _pointwise(dim, num_cores, False)
+    write_gated_residual = _pointwise(dim, num_cores, True)
 
     for start in range(0, rows, tile_rows):
         tile = slice(start, start + tile_rows)
         hidden_tile, kv_tile, output_tile = hidden[tile], kv[tile], output[tile]
-        workspace_tile = workspace[: hidden_tile.shape[0]]
+        workspace_tile = fp32_workspace[: hidden_tile.shape[0]]
         # All producers and reductions use this stream. Each read completes
         # before the following producer reuses the same FP32 tile.
         square_hidden(hidden_tile, workspace_tile)
         hidden_rstd = torch.rsqrt(workspace_tile.mean(-1) + eps)
         square_keys(kv_tile, workspace_tile)
         key_rstd = torch.rsqrt(workspace_tile.mean(-1) + eps)
-        weighted_product(hidden_tile, kv_tile, weight, workspace_tile)
+        # Match the eager gate's multiply and reduction order before applying
+        # the signed square root and sigmoid.
+        write_weighted_keys(hidden_tile, kv_tile, weight, workspace_tile)
         score = workspace_tile.sum(-1) * (hidden_rstd * key_rstd) * dim**-0.5
         magnitude = score.abs().clamp_min(clamp).sqrt()
         gate = torch.sigmoid(torch.where(score < 0, -magnitude, magnitude))
-        add_residual(hidden_tile, kv_tile, gate, output_tile)
+        write_gated_residual(hidden_tile, kv_tile, gate, output_tile)
+        # Image tokens bypass the Engram update and keep their input hidden states.
         if input_ids is not None and image_token_id is not None:
             torch.where(
                 (input_ids[tile] == image_token_id)[:, None, None],

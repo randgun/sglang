@@ -2,13 +2,12 @@
 
 from sglang.srt.runtime_context import get_schedule
 
-# Workspace tiling is useful only when a full Prefill chunk is much larger
-# than the physical staging buffer. Keep the threshold separate from its size.
+# Each staging buffer holds this many rows. The configured chunk can be larger.
 PREFILL_WORKSPACE_TILE_ROWS = 4_096
-_MIN_PREFILL_ROWS_PER_RANK = 16_384
+_MIN_TILED_PREFILL_CHUNK_ROWS = 16_384
 
 
-def uses_large_prefill_workspace() -> bool:
-    """Keep 4K and 8K chunk configurations on their existing kernels."""
-    rows = get_schedule().chunked_prefill_size
-    return rows is not None and rows >= _MIN_PREFILL_ROWS_PER_RANK
+def is_large_prefill_chunk() -> bool:
+    """Check the configured prefill token budget per attention-DP rank."""
+    chunk_rows = get_schedule().chunked_prefill_size
+    return chunk_rows is not None and chunk_rows >= _MIN_TILED_PREFILL_CHUNK_ROWS

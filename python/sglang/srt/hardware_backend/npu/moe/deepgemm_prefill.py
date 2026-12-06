@@ -214,55 +214,54 @@ def run_deepgemm_mega_moe(
             shared_routed_post_scale=1.0 if prescaled else shared.routed_post_scale,
         )
 
-    def run_tile(activations, ids, weights, out, workspace) -> None:
-        _stage_tile(activations, ids, weights, workspace)
+    def run_tile(tile_input, tile_ids, tile_weights, tile_output) -> None:
+        _stage_tile(tile_input, tile_ids, tile_weights, sym_buffer)
         mega_moe(
-            out,
+            tile_output,
             gate_up,
             down,
-            workspace,
+            sym_buffer,
             **shared_args,
             activation_clamp=config.swiglu_limit,
             low_latency=state.low_latency,
         )
 
     if state.tile_count == 1:
-        run_tile(x, state.topk_ids, state.topk_weights, output, sym_buffer)
+        run_tile(x, state.topk_ids, state.topk_weights, output)
         return output if rows else output[:0]
 
     stream = torch.npu.current_stream(x.device)
-    rows_per_tile = state.buffer_capacity
-    idle_tile = None
+    tile_rows = state.buffer_capacity
+    idle_buffers = None
     for tile_index in range(state.tile_count):
-        start = tile_index * rows_per_tile
+        start = tile_index * tile_rows
         if start < rows:
-            part = slice(start, start + rows_per_tile)
+            tile = slice(start, start + tile_rows)
             run_tile(
-                x[part],
-                state.topk_ids[part],
-                state.topk_weights[part],
-                output[part],
-                sym_buffer,
+                x[tile],
+                state.topk_ids[tile],
+                state.topk_weights[tile],
+                output[tile],
             )
         else:
             # Idle ranks still serve peer experts. Reuse a sentinel output
             # and an empty activation view for all remaining calls.
-            if idle_tile is None:
+            if idle_buffers is None:
                 empty_activations = x[:0] if rows else x
                 sentinel_output = (
                     x.new_empty((1, config.hidden_size)) if rows else output
                 )
-                idle_tile = (empty_activations, sentinel_output)
-            empty_activations, sentinel_output = idle_tile
+                idle_buffers = (empty_activations, sentinel_output)
+            empty_activations, sentinel_output = idle_buffers
             run_tile(
                 empty_activations,
                 state.topk_ids,
                 state.topk_weights,
                 sentinel_output,
-                sym_buffer,
             )
-        # Peers can still access this workspace after our own launch returns.
-        # Keep the fence at the layer boundary as well as between tiles.
+        # Finish the local kernel, then wait for every peer to finish reading
+        # the shared buffer. The next layer can reuse it too, so the last tile
+        # needs the same fence as the earlier tiles.
         stream.synchronize()
-        dist.barrier(group=state.tile_cpu_group)
+        dist.barrier(group=state.tile_barrier_group)
     return output if rows else output[:0]

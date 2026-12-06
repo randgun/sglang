@@ -55,7 +55,7 @@ from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.prefill_workspace import (
     PREFILL_WORKSPACE_TILE_ROWS,
-    uses_large_prefill_workspace,
+    is_large_prefill_chunk,
 )
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.layers.dp_attention import (
@@ -2116,6 +2116,8 @@ def engram_gate(
                 image_token_mask=image_mask,
                 inplace=False,
             )[0]
+    # The fused gate above takes precedence. This fallback keeps the eager
+    # FP32 gate arithmetic and bounds the scratch space for large prefill chunks.
     if (
         envs.SGLANG_NPU_PREFILL_ENGRAM_EXACT_WORKSPACE.get()
         and x.device.type == "npu"
@@ -2128,7 +2130,7 @@ def engram_gate(
         and x.dtype == kv.dtype == torch.bfloat16
         and x.is_contiguous()
         and kv.is_contiguous()
-        and uses_large_prefill_workspace()
+        and is_large_prefill_chunk()
         and not is_in_breakable_cuda_graph()
         and not torch.cuda.is_current_stream_capturing()
     ):
