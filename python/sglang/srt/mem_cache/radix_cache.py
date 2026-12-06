@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 class RadixKey:
     """is_bigram=True: token_ids holds raw tokens (N+1 for N bigrams); slices share one boundary token."""
 
-    __slots__ = ("token_ids", "extra_key", "cache_salt", "is_bigram", "limit")
+    __slots__ = ("_tokens", "start", "extra_key", "cache_salt", "is_bigram", "limit")
 
     def __init__(
         self,
@@ -69,9 +69,13 @@ class RadixKey:
         is_bigram: bool = False,
         limit: Optional[int] = None,
         cache_salt: Optional[str] = None,
+        start: int = 0,
     ):
-        # token ids sequence (raw ints in both modes)
-        self.token_ids = token_ids
+        # token ids sequence (raw ints in both modes); ``start``/``limit`` window
+        # it without copying, so a tree walk can drop a matched prefix in O(1)
+        # instead of re-slicing the whole array at every node.
+        self._tokens = token_ids
+        self.start = start
         # Namespaces the tree and storage; KV events see only its LoRA name.
         self.extra_key = extra_key
         # Namespaces the tree, storage and KV events.
@@ -82,17 +86,29 @@ class RadixKey:
         # token_ids[:limit], without the O(n) copy. None = use all tokens.
         self.limit = limit
 
+    @property
+    def token_ids(self) -> array:
+        """This key's own raw tokens (copies only when a window is active)."""
+        t = self._tokens
+        s = self.start
+        n = self._raw_len()
+        if s == 0 and n == len(t):
+            return t
+        return t[s : s + n]
+
     def _raw_len(self) -> int:
-        n = len(self.token_ids)
+        n = len(self._tokens)
         if self.limit is not None and self.limit < n:
-            return self.limit
-        return n
+            n = self.limit
+        return n - self.start if n > self.start else 0
 
     def raw_token_ids(self) -> array:
-        """token_ids honoring `limit` (copies only when capped)."""
+        """token_ids honoring start/`limit` (copies only when windowed)."""
         n = self._raw_len()
-        t = self.token_ids
-        return t if n == len(t) else t[:n]
+        t = self._tokens
+        if self.start == 0 and n == len(t):
+            return t
+        return t[self.start : self.start + n]
 
     def __len__(self) -> int:
         n = self._raw_len()
@@ -102,16 +118,17 @@ class RadixKey:
 
     # TODO(Jialin): vectorize with numpy without PyLong boxing
     def __iter__(self) -> Iterator:
-        t = self.token_ids
+        t = self._tokens
+        s = self.start
         n = self._raw_len()
         if self.is_bigram:
             for i in range(n - 1 if n > 0 else 0):
-                yield (t[i], t[i + 1])
-        elif n == len(t):
+                yield (t[s + i], t[s + i + 1])
+        elif s == 0 and n == len(t):
             yield from t
         else:
             for i in range(n):
-                yield t[i]
+                yield t[s + i]
 
     def __getitem__(self, idx: Union[int, slice]) -> RadixKey:
         # Normalize int -> 1-element slice so the rest handles one shape.
@@ -125,25 +142,33 @@ class RadixKey:
         if step != 1:
             raise ValueError("RadixKey slice step must be 1")
 
+        # A slice is a view: only the start/limit window moves, no token copy.
+        # The radix walk drops the matched prefix at every node, so copying the
+        # whole array there dominated the host-side insert cost.
+        base = self.start
         if self.is_bigram:
             # bigrams [start, stop) span raw tokens [start, stop + 1);
             # empty slice -> empty raw tokens (not a dangling boundary token).
-            raw = self.token_ids[start : stop + 1] if stop > start else array("q")
             return RadixKey(
-                raw,
+                self._tokens,
                 self.extra_key,
                 is_bigram=True,
+                limit=base + stop + (1 if stop > start else 0),
                 cache_salt=self.cache_salt,
+                start=base + start,
             )
         return RadixKey(
-            self.token_ids[start:stop],
+            self._tokens,
             self.extra_key,
             cache_salt=self.cache_salt,
+            limit=base + stop,
+            start=base + start,
         )
 
     def __repr__(self) -> str:
-        preview = self.token_ids[:10]
-        return f"RadixKey(extra_key={self.extra_key!r}, cache_salt={self.cache_salt!r}, token_ids={preview}{'...' if len(self.token_ids) > 10 else ''}, is_bigram={self.is_bigram})"
+        raw = self.raw_token_ids()
+        preview = raw[:10]
+        return f"RadixKey(extra_key={self.extra_key!r}, cache_salt={self.cache_salt!r}, token_ids={preview}{'...' if len(raw) > 10 else ''}, is_bigram={self.is_bigram})"
 
     def page_aligned(self, page_size: int) -> RadixKey:
         if page_size == 1:
@@ -187,8 +212,11 @@ class RadixKey:
             raise ValueError("RadixKey operations require matching bigram modes")
         if offset < 0 or offset > len(other):
             raise IndexError(f"RadixKey offset out of range: {offset}")
-        t0, t1 = self.token_ids, other.token_ids
+        t0, t1 = self._tokens, other._tokens
         assert type(t0) is type(t1), (type(t0), type(t1))
+        # Both keys may carry a window; compare at the absolute token bases.
+        b0 = self.start
+        b1 = other.start + offset
         n = min(self._raw_len(), other._raw_len() - offset)
 
         # Exponential search for the first diverging token: gallop in doubling
@@ -199,10 +227,10 @@ class RadixKey:
         step = 1
         while lo < n:
             hi = lo + step if lo + step < n else n
-            if t0[lo:hi] != t1[offset + lo : offset + hi]:
+            if t0[b0 + lo : b0 + hi] != t1[b1 + lo : b1 + hi]:
                 while hi - lo > 1:
                     mid = (lo + hi) // 2
-                    if t0[lo:mid] == t1[offset + lo : offset + mid]:
+                    if t0[b0 + lo : b0 + mid] == t1[b1 + lo : b1 + mid]:
                         lo = mid
                     else:
                         hi = mid
@@ -231,17 +259,18 @@ class RadixKey:
                 f"RadixKey child range out of bounds: offset={offset}, "
                 f"page_size={page_size}, len={len(self)}"
             )
-        t = self.token_ids
+        t = self._tokens
+        base = self.start + offset
         if self.is_bigram:
             if page_size == 1:
-                plain = (t[offset], t[offset + 1])
+                plain = (t[base], t[base + 1])
             else:
                 plain = tuple(
-                    (t[j], t[j + 1]) for j in range(offset, offset + page_size)
+                    (t[j], t[j + 1]) for j in range(base, base + page_size)
                 )
         else:
             plain = (
-                t[offset] if page_size == 1 else tuple(t[offset : offset + page_size])
+                t[base] if page_size == 1 else tuple(t[base : base + page_size])
             )
         if self.cache_salt is not None:
             return ((self.extra_key, self.cache_salt), plain)

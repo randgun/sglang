@@ -158,7 +158,7 @@ class UnifiedTreeNode:
         # host slots; such host copies must not be reclaimed until the ack.
         self.load_back_pending_id: Optional[int] = None
         # Logical-page KV sharding: rotation base of the chain this node's Full
-        # KV pages belong to — the owner rank of position-page P along the chain
+        # KV pages belong to 鈥?the owner rank of position-page P along the chain
         # is (rotation_base + P) % shard_size. A host-side mirror of the
         # loc-derived owners (the Full value is a device tensor; reading it
         # would put a D2H sync on the alloc path): set at insert from the
@@ -468,6 +468,9 @@ class _InsertWalkState(msgspec.Struct):
     priority: int
     result: InsertResult
     total_prefix_length: int = 0
+    # The walk consumes the front of ``value`` as it descends; advancing this
+    # offset keeps one retained tensor instead of re-slicing it per node.
+    value_offset: int = 0
     is_new_leaf: bool = False
     target_node: Optional[UnifiedTreeNode] = None
     overlap_node: Optional[UnifiedTreeNode] = None
@@ -476,6 +479,13 @@ class _InsertWalkState(msgspec.Struct):
     pending_actions: list[CacheAction | ComponentAction] = []
     # The node the walk's last buffer-only backup ended on; later chains stop there.
     backup_chain_tail: Optional[NodeId] = None
+
+    def value_prefix(self, length: int) -> torch.Tensor:
+        start = self.value_offset
+        return self.value[start : start + length]
+
+    def value_rest(self) -> torch.Tensor:
+        return self.value[self.value_offset :]
 
 
 class UnifiedTreeCore(UnifiedTreeCoreInterface):
@@ -1062,7 +1072,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         while key_offset < len(key) and child_key in node.children:
             child = node.children[child_key]
 
-            # HiCache: dead node (evicted + not backuped) — stop traversal
+            # HiCache: dead node (evicted + not backuped) 鈥?stop traversal
             if child.evicted and not child.backuped:
                 break
 
@@ -1357,8 +1367,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         request's pages, else None.
 
         Grafting across a base discontinuity would create a cached path whose
-        page owners are not one cyclic run — the padded-allgather / ``k // N``
-        translation contract — so later readers would crash on a negative pad or
+        page owners are not one cyclic run 鈥?the padded-allgather / ``k // N``
+        translation contract 鈥?so later readers would crash on a negative pad or
         silently read the wrong rank's scratch rows. Such a discontinuity means
         two requests sharing a prefix were planned in pipelined batches before
         either's insert landed, or the match was capped below the cached prefix.
@@ -1370,7 +1380,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         matched node's Full value at the request's pages
         (``update_component_on_insert_overlap``). All three are downstream of
         this same predicate, so it is evaluated once, up front, and declines the
-        whole insert — which also keeps the walk's duplicate frees from running,
+        whole insert 鈥?which also keeps the walk's duplicate frees from running,
         as the declined request stays on its own pages.
         """
         node = self.root_node
@@ -1466,7 +1476,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if node.evicted:
             self._unevict_node_on_insert(
                 node,
-                state.value[:prefix_len],
+                state.value_prefix(prefix_len),
                 session_id=state.params.session_id,
             )
             state.result.record_adopted_range(
@@ -1501,7 +1511,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         node = state.overlap_node
         assert node is not None
         prefix_len = state.overlap_prefix_len
-        value_slice = state.value[:prefix_len]
+        value_slice = state.value_prefix(prefix_len)
         consumed_from = prefix_len
         for component in self.components:
             comp_consumed_from = component.update_component_on_insert_overlap(
@@ -1551,7 +1561,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         state.node = node
         state.total_prefix_length += prefix_len
         state.key = state.key[prefix_len:]
-        state.value = state.value[prefix_len:]
+        state.value_offset += prefix_len
         state.overlap_node = None
         state.overlap_prefix_len = 0
         state.phase = _InsertPhase.WALK
@@ -1571,7 +1581,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.target_node = self._add_new_node(
                 state.node,
                 state.key,
-                state.value,
+                state.value_rest(),
                 priority=state.priority,
                 session_id=state.params.session_id,
                 rotation_base=state.params.rotation_base,
@@ -2586,9 +2596,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Walk up from *deleted_node* and cascade-delete childless ancestors.
 
         Only the Full (base) component decides whether a node survives:
-          - Full device present  → keep as D-leaf
-          - Full host present    → keep as H-leaf
-          - neither              → evict all remaining data, delete, continue up
+          - Full device present  鈫?keep as D-leaf
+          - Full host present    鈫?keep as H-leaf
+          - neither              鈫?evict all remaining data, delete, continue up
         """
         self._iteratively_delete_tombstone_ancestors(
             deleted_node.parent,
@@ -2621,7 +2631,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 self._update_evictable_leaf_sets(cur)
                 break
 
-            # Full device absent — clean up orphaned aux device data.
+            # Full device absent 鈥?clean up orphaned aux device data.
             for comp in self.components_by_type.values():
                 if comp.node_has_component_data(cur):
                     self._evict_component_and_detach_lru(
@@ -2638,7 +2648,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 self._update_evictable_leaf_sets(cur)
                 break
 
-            # Full absent on both layers — evict remaining host data, delete.
+            # Full absent on both layers 鈥?evict remaining host data, delete.
             for comp in self.components_by_type.values():
                 if comp.node_has_component_data(cur, target=EvictLayer.HOST):
                     self._evict_component_and_detach_lru(
@@ -3403,7 +3413,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         all_node_set = set(all_nodes)
         FCT = BASE_COMPONENT_TYPE
 
-        # ── PART 1: Tree Structure ──
+        # 鈹€鈹€ PART 1: Tree Structure 鈹€鈹€
         # Root state
         if self.root_node.component_data[FCT].value is None:
             E("[Root] root missing Full device value")
@@ -3413,7 +3423,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
         if self.root_node.parent is not None:
             E("[Root] root has a parent pointer")
-        # Parent ↔ child bidirectional consistency
+        # Parent 鈫?child bidirectional consistency
         for node in all_nodes:
             for child in node.children.values():
                 if child.parent is not node:
@@ -3422,7 +3432,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 if child.key is None:
                     E(f"[Tree] node {child.id} has no key")
 
-        # ── PART 2: Per-node state machine and leaf qualification ──
+        # 鈹€鈹€ PART 2: Per-node state machine and leaf qualification 鈹€鈹€
         expected_dev_leaves: set[UnifiedTreeNode] = set()
         expected_hst_leaves: set[UnifiedTreeNode] = set()
         expected_duplicates: set[UnifiedTreeNode] = set()
@@ -3487,7 +3497,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if self._is_settled_full_host_duplicate(node):
                 expected_duplicates.add(node)
 
-        # ── PART 3: Tracking structures ──
+        # 鈹€鈹€ PART 3: Tracking structures 鈹€鈹€
 
         # Device leaf set must match the expected leaves.
         if self.evictable_device_leaves != expected_dev_leaves:
@@ -3517,7 +3527,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if ghost_ids:
             E(f"Duplicate ghosts: {list(ghost_ids)[:5]}")
 
-        # D-leaf ∩ H-leaf = ∅
+        # D-leaf 鈭?H-leaf = 鈭?
         overlap = self.evictable_device_leaves & self.evictable_host_leaves
         if overlap:
             E(
@@ -3590,7 +3600,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 self._check_lru_linked_list(lru, ct, "device", errors)
                 self._check_lru_linked_list(host_lru, ct, "host", errors)
 
-        # ── PART 4: Size Accounting ──
+        # 鈹€鈹€ PART 4: Size Accounting 鈹€鈹€
         for ct in self.component_types:
             evictable = 0
             protected = 0
@@ -3615,7 +3625,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     f"!= recomputed={protected}"
                 )
 
-        # ── PART 5: Ongoing Operations ──
+        # 鈹€鈹€ PART 5: Ongoing Operations 鈹€鈹€
         for nid, node_id in ongoing_write_through:
             n = self._node_arena.get(node_id)
             if n is None or n not in all_node_set:
