@@ -124,3 +124,22 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
                 )
             x = F.pad(x, padding)
         return self.kernel.apply(layer, x, bias)
+
+    def apply_pre_quantized(
+        self,
+        layer: torch.nn.Module,
+        qx: torch.Tensor,
+        input_scale: torch.Tensor,
+        input_shape,
+    ) -> torch.Tensor:
+        """Matmul half for an activation the caller already MXFP8-quantized.
+
+        Used when two projections read the same activation and one
+        ``npu_dynamic_mx_quant`` serves both (see MQALayer's wq_a/wkv pair).
+        """
+        if getattr(layer, "mxfp8_tp_padding", None):
+            raise ValueError(
+                "ModelSlim MXFP8 with unaligned TP shards requires "
+                "unquantized inputs for block alignment."
+            )
+        return self.kernel.apply_pre_quantized(layer, qx, input_scale, input_shape)

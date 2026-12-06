@@ -93,6 +93,13 @@ class EngramOffloadManager:
         self.owner_index = owner_ranks.index(rank) if rank in owner_ranks else None
         self.rows_per_slot = sum(table.rows for table in tables)
         self._owners: Optional[torch.Tensor] = None
+        self._prefetch_stream: Optional[torch.npu.Stream] = None
+
+    def prefetch_stream(self) -> torch.npu.Stream:
+        """One shared side stream so earlier Engram layers finish before later ones."""
+        if self._prefetch_stream is None:
+            self._prefetch_stream = torch.npu.Stream()
+        return self._prefetch_stream
 
     def prepare_owners(self, device: torch.device) -> None:
         if self._owners is None and self.owner_ranks != list(
@@ -324,6 +331,8 @@ class NpuEngramOffloadBackend:
         self._buffers: Optional[_OffloadForwardBuffers] = None
         self._scale: Optional[torch.Tensor] = None
         self._mapped_bases: Optional[torch.Tensor] = None
+        # Cross-layer async prefetch (prefetch()/gather() handshake).
+        self._pending: Optional[tuple] = None
 
     def install_params(self, embed: nn.Module) -> None:
         """Install checkpoint loaders; codes are loaded directly into pool DRAM."""
@@ -490,6 +499,55 @@ class NpuEngramOffloadBackend:
 
     def gather(self, indices: torch.Tensor) -> torch.Tensor:
         """indices [T, n_hash_cols] -> bf16 [T, n_hash_cols, head_dim]."""
+        pending = self._pending
+        self._pending = None
+        if pending is not None:
+            out, event, shape = pending
+            if shape == tuple(indices.shape):
+                stream = torch.npu.current_stream()
+                stream.wait_event(event)
+                # The tensor was allocated on the prefetch stream; tell the
+                # allocator the consumer's stream so its block is not reused
+                # under the kernels still reading it.
+                record = getattr(out, "record_stream", None)
+                if record is not None:
+                    record(stream)
+                return out
+        return self._gather_now(indices)
+
+    def prefetch(self, indices: torch.Tensor) -> bool:
+        """Start this layer's host lookup on a side stream.
+
+        ``entry_gather`` reads host DRAM through the MemFabric pool and only
+        needs the hash ids, which the model has before layer 0. Running it on a
+        dedicated stream lets one Engram layer's lookup (~6 ms) hide under the
+        dense layers in front of it. Returns False when the normal inline path
+        must run instead (empty batch, capture, frozen-buffer overflow).
+        """
+        assert self._finalized, "engram offload rows are not flushed yet"
+        self._pending = None
+        if self._mapped_bases is not None:
+            return False
+        if indices.numel() == 0:
+            return False
+        buffers = self._buffers
+        if buffers is None or indices.numel() > buffers.capacity:
+            return False
+        if is_device_stream_capturing(indices.device):
+            return False
+        stream = self._manager.prefetch_stream()
+        current = torch.npu.current_stream()
+        if current is stream:
+            return False
+        # The hash ids come from the main stream (they may be a fresh slice).
+        stream.wait_stream(current)
+        with torch.npu.stream(stream):
+            out = self._gather_now(indices)
+            event = stream.record_event()
+        self._pending = (out, event, tuple(indices.shape))
+        return True
+
+    def _gather_now(self, indices: torch.Tensor) -> torch.Tensor:
         assert self._finalized, "engram offload rows are not flushed yet"
         if self._mapped_bases is not None:
             from sglang.kernels.ops.embeddings.engram_mapped_gather import (

@@ -497,6 +497,8 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.metadata.c1_topk_indices = None
         self.metadata.c2_topk_indices = None
         self.metadata.dsv41_candidate_blocks = None
+        self.metadata.dsv41_cmp_lens_c1 = None
+        self.metadata.dsv41_cmp_lens_c2 = None
 
     def refresh_exact_tail(self, live: ForwardMetadata) -> None:
         # These dispatch tables describe the exact query shape, not an outer
@@ -516,10 +518,12 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             _copy_table(self.swa_page_table, live.swa_page_table, "tail SWA page table")
         _copy_1d(self.cycle_state_block_table, live.dsv4_cycle_state_block_table)
         for ratio in self.ratios:
-            self.positions[ratio].copy_(
-                getattr(live, f"positions_cmp_padding_c{ratio}")
-            )
-            self.locs[ratio].copy_(getattr(live, f"c{ratio}_loc"))
+            pos_src = getattr(live, f"positions_cmp_padding_c{ratio}")
+            if pos_src.numel():
+                self.positions[ratio].copy_(pos_src)
+            loc_src = getattr(live, f"c{ratio}_loc")
+            if loc_src.numel():
+                self.locs[ratio].copy_(loc_src)
             self.cmp_topk_length[ratio].copy_(
                 getattr(live, f"dsv41_cmp_topk_length_c{ratio}")
             )

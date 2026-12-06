@@ -61,6 +61,12 @@ def _pack_token_counts(local_rows: int, global_rows: int) -> int:
     return (global_rows << 32) | local_rows
 
 
+def _device_free_bytes() -> Optional[int]:
+    """Free accelerator memory, when the device module reports it."""
+    mem_get_info = getattr(get_device_module(), "mem_get_info", None)
+    return None if mem_get_info is None else int(mem_get_info()[0])
+
+
 class _Graph:
     __slots__ = (
         "graph",
@@ -222,7 +228,7 @@ class RowBucketGraphRunner:
         global_num_rows: Optional[int] = None,
     ) -> _Graph:
         start = time.perf_counter()
-        free_before = torch.cuda.mem_get_info()[0] if is_cuda() else 0
+        free_before = _device_free_bytes()
         inputs = [buf[:rows] for buf in static]
         # The layers read the step's batch; the copy's count tensor is the graph's.
         # Host-side row counts read during capture cover the whole bucket.
@@ -331,18 +337,24 @@ class RowBucketGraphRunner:
             (capture_batch, get_attn_backend().forward_metadata),
         )
         seconds = time.perf_counter() - start
-        used = free_before - (torch.cuda.mem_get_info()[0] if is_cuda() else 0)
+        free_after = _device_free_bytes()
+        used = (
+            None
+            if free_before is None or free_after is None
+            else max(0, free_before - free_after)
+        )
         self.capture_seconds += seconds
-        self.capture_bytes += used
+        if used is not None:
+            self.capture_bytes += used
         if get_parallel().tp_rank == 0:
             logger.info(
-                "%s: captured %d rows (%d segments) in %.2f s, %.3f GiB; "
+                "%s: captured %d rows (%d segments) in %.2f s, %s; "
                 "%d graphs, %.2f s, %.3f GiB",
                 self.label,
                 rows,
                 len(graph._segments),
                 seconds,
-                used / 2**30,
+                "unknown GiB" if used is None else f"{used / 2**30:.3f} GiB",
                 len(self._graphs) + 1,
                 self.capture_seconds,
                 self.capture_bytes / 2**30,

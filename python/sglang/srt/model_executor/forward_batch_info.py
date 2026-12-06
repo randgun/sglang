@@ -742,6 +742,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # the exchange.
     global_late_layer_num_tokens_cpu: Optional[List[int]] = None
     global_late_layer_tail_graph_compatible: bool = False
+    global_late_layer_exact_single_req: bool = False
 
     # For Qwen2-VL
     mrope_positions: torch.Tensor = None
@@ -2021,21 +2022,34 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         ):
             local_late_rows = model_runner.attn_backend.late_layer_num_tokens(self)
             if local_late_rows is not None:
+                from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
+
                 tail_graph_compatible = (
                     self.forward_mode.is_idle()
                     or self.forward_mode.is_extend_without_speculative()
                 )
+                exact_single_req = (
+                    tail_graph_compatible
+                    and self.batch_size == 1
+                    and local_late_rows == SWA_WINDOW
+                )
+                vote_bits = int(tail_graph_compatible) | (int(exact_single_req) << 1)
                 late_layout = torch.empty(2 * sync_group_size, dtype=torch.int64)
                 all_gather_single(
                     late_layout,
                     torch.tensor(
-                        [local_late_rows, tail_graph_compatible], dtype=torch.int64
+                        [local_late_rows, vote_bits], dtype=torch.int64
                     ),
                     group=get_parallel().tp_group.cpu_group,
                 )
                 late_rows, tail_graph_votes = late_layout.view(-1, 2).T.tolist()
                 self.global_late_layer_num_tokens_cpu = late_rows
-                self.global_late_layer_tail_graph_compatible = all(tail_graph_votes)
+                self.global_late_layer_tail_graph_compatible = all(
+                    v & 1 for v in tail_graph_votes
+                )
+                self.global_late_layer_exact_single_req = all(
+                    v & 2 for v in tail_graph_votes
+                )
 
         TboForwardBatchPreparer.prepare(
             batch=self, is_draft_worker=model_runner.is_draft_worker
