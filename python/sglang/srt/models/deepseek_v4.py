@@ -4941,6 +4941,16 @@ class DeepseekV4Model(nn.Module):
                 bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
+        if hash_ids is not None and not is_in_breakable_cuda_graph():
+            # The Engram tables are read from host DRAM through the offload pool
+            # and the lookup only needs the hash ids, which are ready before
+            # layer 0. Start every Engram layer's gather on its own stream now;
+            # the layer's forward joins it before its wkv projection and the
+            # deferred result hides under the dense layers in between.
+            for engram_layer_id in self.engram_layout.layer_ids:
+                engram = self.layers[engram_layer_id].engram
+                if engram is not None:
+                    engram.prefetch(hash_ids, forward_batch)
         tail = None
         if (
             self.late_layer_start is not None

@@ -1724,6 +1724,22 @@ class EngramEmbedding(nn.Module):
             *indices.shape, self.dim, dtype=torch.bfloat16, device=indices.device
         )
 
+    def prefetch(
+        self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch] = None
+    ) -> bool:
+        """Start the host-offload lookup early, on its own stream.
+
+        The model calls this for every Engram layer as soon as the hash ids
+        exist, so a layer's host table gather overlaps the dense layers in
+        front of it; ``forward``/``gather`` joins the stream before consuming
+        the rows. Only the full-replica host offload path has work to hide.
+        """
+        if self._offload_backend is None or forward_batch is None:
+            return False
+        if self.staged_by_scheduler or forward_batch.engram_staged_rows is not None:
+            return False
+        return self._offload_backend.prefetch(indices)
+
     def _owned_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.rows == 0:
@@ -2018,6 +2034,27 @@ class EngramEmbedding(nn.Module):
         return local.view(*indices.shape, self.dim)
 
 
+def _engram_gate_fused_supported(
+    forward_batch, x: torch.Tensor
+) -> bool:
+    """Whether the tile-kernel gate covers this step's shape.
+
+    Decode and target verify on the decode server are the shapes it was
+    validated on. A prefill chunk runs the identical per-row math and the kernel
+    tiles rows, so extend is allowed up to
+    ``SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS``; larger chunks keep the unfused
+    reference path, and prefill disaggregation is untouched.
+    """
+    mode = forward_batch.forward_mode
+    if get_disagg().disaggregation_mode == "decode":
+        return mode.is_decode() or mode.is_target_verify()
+    return (
+        get_disagg().disaggregation_mode == "null"
+        and mode.is_extend_without_speculative()
+        and x.shape[0] <= envs.SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS.get()
+    )
+
+
 def engram_gate(
     x: torch.Tensor,
     kv: torch.Tensor,
@@ -2051,17 +2088,13 @@ def engram_gate(
         )
     if (
         x.device.type == "npu"
-        and get_disagg().disaggregation_mode == "decode"
         and gate_basis is None
         and forward_batch is not None
-        and (
-            forward_batch.forward_mode.is_decode()
-            or forward_batch.forward_mode.is_target_verify()
-        )
         and x.shape[1:] == (4, 5120)
         and x.dtype == kv.dtype == torch.bfloat16
         and x.is_contiguous()
         and kv.is_contiguous()
+        and _engram_gate_fused_supported(forward_batch, x)
     ):
         from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
             get_tile_kernels_op,
@@ -2219,6 +2252,12 @@ class Engram(nn.Module):
             gate_basis,
             forward_batch=forward_batch,
         )
+
+    def prefetch(
+        self, hash_ids: torch.Tensor, forward_batch: Optional[ForwardBatch] = None
+    ) -> bool:
+        """Start this layer's table lookup early (see EngramEmbedding.prefetch)."""
+        return self.embed.prefetch(hash_ids, forward_batch)
 
     def embed_rows(
         self,
