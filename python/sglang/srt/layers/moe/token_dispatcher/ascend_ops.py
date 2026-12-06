@@ -275,17 +275,26 @@ class AscendOpsDispatcher(BaseDispatcher):
             and is_large_prefill_chunk()
         ):
             parallel = get_parallel()
-            # The TP device group is the DeepGEMM communicator. Its host
-            # counterpart must fence the same ordered ranks before buffer reuse.
+            # Tiled buffer reuse has been validated with EP8. The untiled
+            # DeepGEMM path above also supports EP32.
+            if self.ep_size != 8:
+                raise ValueError(
+                    f"DeepGEMM Prefill tiling currently supports EP=8, got EP={self.ep_size}. "
+                    "Set SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING=0 "
+                    "to use the untiled path."
+                )
+
+            # Each attention DP rank supplies a row count at the corresponding
+            # EP index. The TP CPU group fences the matching device group.
             if (
-                self.ep_size != 8
-                or parallel.attn_dp_size != self.ep_size
+                parallel.attn_dp_size != self.ep_size
                 or parallel.attn_cp_size != 1
                 or parallel.attn_tp_size != 1
                 or parallel.attn_dp_rank != self.ep_rank
             ):
                 raise ValueError(
-                    "DeepGEMM Prefill tiling requires matching DP/EP ranks"
+                    "DeepGEMM Prefill tiling requires matching attention DP and "
+                    "MoE EP ranks, with attention TP=1 and CP=1"
                 )
             cpu_group = parallel.tp_group.cpu_group
             if cpu_group is None:
