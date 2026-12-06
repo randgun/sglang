@@ -972,15 +972,21 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
     if real_num_tokens == 0:
         return
+
+    def _narrow(tensor: torch.Tensor) -> torch.Tensor:
+        return (
+            tensor if real_num_tokens >= tensor.shape[0] else tensor[:real_num_tokens]
+        )
+
     get_attn_backend().forward_low_ratio_sources(
         layer=layer,
-        x=x[:real_num_tokens],
+        x=_narrow(x),
         q_lora=(
             _hip.live_rows(q_lora, real_num_tokens)
             if _is_hip
-            else q_lora[:real_num_tokens]
+            else _narrow(q_lora)
         ),
-        positions=positions[:real_num_tokens],
+        positions=_narrow(positions),
         forward_batch=forward_batch,
     )
 
@@ -3804,7 +3810,15 @@ class MQALayer(MqaAttentionBase):
                 # blocks, so the fused kernel applies unchanged; the gate is the
                 # row count, not the forward mode, which stays EXTEND there.
                 or (
-                    in_replay_tail_graph()
+                    (
+                        in_replay_tail_graph()
+                        or getattr(
+                            get_attn_backend().forward_metadata,
+                            "dsv41_win_floor",
+                            None,
+                        )
+                        is not None
+                    )
                     and forward_batch.forward_mode.is_extend_without_speculative()
                     and o.shape[0] <= _V41F_TAIL_MAX_TOKENS
                 )
@@ -4950,7 +4964,9 @@ class DeepseekV4Model(nn.Module):
             for engram_layer_id in self.engram_layout.layer_ids:
                 engram = self.layers[engram_layer_id].engram
                 if engram is not None:
-                    engram.prefetch(hash_ids, forward_batch)
+                    engram.prefetch(
+                        hash_ids[:, engram.layer_hash_index], forward_batch
+                    )
         tail = None
         if (
             self.late_layer_start is not None

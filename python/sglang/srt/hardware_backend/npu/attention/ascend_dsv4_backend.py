@@ -1983,7 +1983,9 @@ class LowRatioCompressAscendBackendMixin:
             storage_mode=0,
         )
 
-    def _dsv41_index_q(self, layer, x, q_lora, pos, index_q_b=None):
+    def _dsv41_index_q(
+        self, layer, x, q_lora, pos, index_q_b=None, forward_batch=None
+    ):
         """Packed MXFP4 Q, its E8M0 scales and the head weights, for both
         indexers (QLI and QSLI share the same Q side).
         """
@@ -2000,20 +2002,16 @@ class LowRatioCompressAscendBackendMixin:
             q, _ = indexer.wq_b(q_lora)
         packed_dim = indexer.index_head_dim // 2
         q = q.view(t, indexer.n_heads, indexer.index_head_dim)
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
-
         # DeepseekV41Indexer is built without its own freqs_cis/rotary_emb, so
         # the layer's own table (compress_rope_theta + YaRN) ropes its Q and
-        # the index K.
-        table = Dsv4NpuRoPE.for_freqs(
-            layer.freqs_cis, getattr(layer, "rotary_emb", None)
-        )
-        cos, sin = table.get_cos_sin(
+        # the index K. Reuse prime_rope_cos_sin's memo when active (tail graph).
+        cos, sin = rope_cos_sin(
+            layer.freqs_cis,
+            getattr(layer, "rotary_emb", None),
+            forward_batch,
             pos,
             torch.bfloat16,
-            view_4d=True,
-            allow_build=False,
-            cache_dtype=torch.bfloat16,
+            inverse=False,
         )
         Dsv4NpuRoPE.apply_rotary_mul_inplace(
             q,
@@ -2056,7 +2054,7 @@ class LowRatioCompressAscendBackendMixin:
         t = (index_q_b if index_q_b is not None else q_lora).shape[0]
         packed_dim = indexer.index_head_dim // 2
         q_packed, descale_q, w = self._dsv41_index_q(
-            layer, x, q_lora, pos, index_q_b=index_q_b
+            layer, x, q_lora, pos, index_q_b=index_q_b, forward_batch=forward_batch
         )
 
         k = pool.get_index_k(layer.layer_id)
@@ -2185,7 +2183,7 @@ class LowRatioCompressAscendBackendMixin:
                 f"{candidate_indices.shape[0]} rows published, {t} needed."
             )
         q_packed, descale_q, w = self._dsv41_index_q(
-            layer, x, q_lora, pos, index_q_b=index_q_b
+            layer, x, q_lora, pos, index_q_b=index_q_b, forward_batch=forward_batch
         )
         if not is_npu_arch35():
             indices, _ = _dsv41_a3_ops().sparse_indexer(
@@ -6418,6 +6416,52 @@ class DeepseekV4AscendAttnBackend(
             and batch.original_global_num_tokens_cpu == [outer_rows] * dp_size
             and batch.global_late_layer_tail_graph_compatible
             and batch.global_late_layer_num_tokens_cpu == [SWA_WINDOW] * dp_size
+        )
+
+    def can_capture_eager_tail_attention(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        dp_rows: Optional[list[int]] = None,
+    ) -> bool:
+        """Whether an eager-prefill NPU tail step can capture KV store, QLI/QSLI
+        and attention into one unbroken graph over fixed exact-tail metadata."""
+        if not envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION.get():
+            return False
+        if (
+            not self._dsv4_is_v41_model
+            or not is_npu_arch35()
+            or self._is_dspark_algorithm
+            or self.request_window is not None
+            or self.token_to_kv_pool.layer_transfer_counter is not None
+        ):
+            return False
+        parallel = get_parallel()
+        dp_size = parallel.attn_dp_size
+        if (
+            parallel.attn_tp_size != 1
+            or parallel.attn_cp_size != 1
+            or parallel.attn_dcp_size != 1
+            or parallel.pp_size != 1
+        ):
+            return False
+        if dp_size > 1:
+            return (
+                parallel.tp_size == dp_size == parallel.moe_ep_size
+                and dp_rows == [SWA_WINDOW] * dp_size
+                and bool(
+                    getattr(
+                        forward_batch, "global_late_layer_tail_graph_compatible", False
+                    )
+                )
+                and bool(
+                    getattr(forward_batch, "global_late_layer_exact_single_req", False)
+                )
+            )
+        tail = getattr(self.forward_metadata, "late_layer_tail", None)
+        return (
+            tail is not None
+            and getattr(tail, "extend_seq_lens_cpu", None) == [SWA_WINDOW]
         )
 
     def refresh_prefill_tail_graph_metadata(

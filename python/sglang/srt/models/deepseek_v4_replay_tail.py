@@ -138,7 +138,9 @@ def bcg_tail_npu_kv_store(layer_id: int, swa_k: torch.Tensor) -> None:
     num_rows = batch.global_num_token_non_padded_cpu
     if num_rows:
         get_attn_backend().store_cache(
-            layer_id=layer_id, swa_k=swa_k[:num_rows], forward_batch=batch
+            layer_id=layer_id,
+            swa_k=swa_k if num_rows >= swa_k.shape[0] else swa_k[:num_rows],
+            forward_batch=batch,
         )
 
 
@@ -250,7 +252,11 @@ class DecoderReplayTail:
         )
 
         dp = get_parallel().attn_dp_size > 1
-        if is_npu():
+        if is_npu() and (
+            tail_in_graph
+            or not envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU.get()
+            or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+        ):
             # The tail graph runs from the prefill graph's break; feed its warm
             # gate here and leave the inline eager tail path unchanged.
             counts = forward_batch.global_num_tokens_cpu
@@ -279,6 +285,10 @@ class DecoderReplayTail:
             or not self.runner.warm
             or (tail is not None and tail.cp_metadata is not None)
             or not self._can_capture_moe_bound(forward_batch)
+            or (
+                is_npu()
+                and getattr(get_attn_backend(), "request_window", None) is not None
+            )
         ):
             return False, None
         if not dp:
@@ -380,12 +390,23 @@ class DecoderReplayTail:
         dp_rows: Optional[List[int]] = None,
         out_rows: Optional[int] = None,
         may_capture: bool = True,
-        capture_attention: bool = False,
+        capture_attention: Optional[bool] = None,
     ) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]]:
         """Returns views of graph buffers valid until the next replay, cut to
         ``out_rows`` rows. Under DP every rank replays the bucket of the largest
         ``dp_rows``. Returns None when the graph is missing and ``may_capture``
         is false."""
+        eager_npu_tail = is_npu() and get_tc_piecewise_forward_context() is None
+        if capture_attention is None:
+            capture_attention = (
+                eager_npu_tail
+                and not capture_dspark
+                and getattr(
+                    get_attn_backend(),
+                    "can_capture_eager_tail_attention",
+                    lambda *args, **kwargs: False,
+                )(forward_batch, dp_rows=dp_rows)
+            )
         if forward_batch.forward_mode.is_idle():
             # An idle DP rank runs the extend's graph, with no rows of its own.
             forward_batch = copy.copy(forward_batch)
@@ -500,6 +521,17 @@ class DecoderReplayTail:
             ),
             may_capture=may_capture,
         )
+        if (
+            eager_npu_tail
+            and envs.SGLANG_LOG_FORWARD_ITERS.get()
+            and get_parallel().tp_rank == 0
+        ):
+            logger.info(
+                "Eager prefill tail rows=%d, tail npu graph: %s, tail attention in graph: %s",
+                positions.shape[0],
+                outputs is not None,
+                outputs is not None and bool(capture_attention),
+            )
         if outputs is None:
             # No graph for this bucket -- not warm yet, may_capture withheld, or
             # the bucket is not captured. Run the same stack eagerly for this
@@ -811,9 +843,11 @@ class DecoderReplayTail:
         The draft's aux rows come off the same state, exactly as the model loop
         reads them.
         """
+        from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
+
         model = self._model
         aux: List[torch.Tensor] = []
-        with self._single_stream_tail():
+        with self._single_stream_tail(), mega_gate_forward_scope(forward_batch):
             if is_npu():
                 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
                     prime_rope_cos_sin,

@@ -2161,6 +2161,10 @@ class Envs:
     # the NPU capture is still validated operator by operator, so it stays off
     # unless asked for.  A failed capture disables it and falls back to eager.
     SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU = EnvBool(False)
+    # Capture V4.1 tail KV store, QLI/QSLI indexers and MQSMLA attention inside
+    # the eager NPU tail graph over fixed exact-window replay metadata (1 unbroken
+    # segment instead of 20 per-layer breaks). Set to 0 to keep attention at breaks.
+    SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION = EnvBool(True)
     # Keep the tail layers' side streams (MoE / attention overlap) inside the
     # row-bucket graphs.  Off by default: a captured segment freezes every fork
     # and join as graph events, and at 128 rows per layer the overlap cannot pay

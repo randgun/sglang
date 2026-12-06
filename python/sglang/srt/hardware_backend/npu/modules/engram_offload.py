@@ -93,6 +93,13 @@ class EngramOffloadManager:
         self.owner_index = owner_ranks.index(rank) if rank in owner_ranks else None
         self.rows_per_slot = sum(table.rows for table in tables)
         self._owners: Optional[torch.Tensor] = None
+        self._prefetch_stream: Optional[torch.npu.Stream] = None
+
+    def prefetch_stream(self) -> torch.npu.Stream:
+        """One shared side stream so earlier Engram layers finish before later ones."""
+        if self._prefetch_stream is None:
+            self._prefetch_stream = torch.npu.Stream()
+        return self._prefetch_stream
 
     def prepare_owners(self, device: torch.device) -> None:
         if self._owners is None and self.owner_ranks != list(
@@ -325,7 +332,6 @@ class NpuEngramOffloadBackend:
         self._scale: Optional[torch.Tensor] = None
         self._mapped_bases: Optional[torch.Tensor] = None
         # Cross-layer async prefetch (prefetch()/gather() handshake).
-        self._prefetch_stream: Optional[torch.npu.Stream] = None
         self._pending: Optional[tuple] = None
 
     def install_params(self, embed: nn.Module) -> None:
@@ -529,10 +535,7 @@ class NpuEngramOffloadBackend:
             return False
         if is_device_stream_capturing(indices.device):
             return False
-        stream = self._prefetch_stream
-        if stream is None:
-            stream = torch.npu.Stream()
-            self._prefetch_stream = stream
+        stream = self._manager.prefetch_stream()
         current = torch.npu.current_stream()
         if current is stream:
             return False

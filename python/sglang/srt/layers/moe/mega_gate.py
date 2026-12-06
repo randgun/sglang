@@ -142,9 +142,13 @@ def mega_gate_forward_scope(forward_batch):
     if forward_batch is None or not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
         yield
         return
+    sentinel = object()
+    prev_masks = getattr(forward_batch, _ROW_MASKS_ATTR, sentinel)
+    prev_capturing = getattr(forward_batch, _ROW_MASKS_CAPTURING_ATTR, sentinel)
     try:
         setattr(forward_batch, _ROW_MASKS_ATTR, {})
-        # One driver query per forward instead of one per MoE layer.
+        # One driver query per scope instead of one per MoE layer; nested scopes
+        # (e.g. decoder replay tail warmup vs capture) sample their own mode.
         setattr(forward_batch, _ROW_MASKS_CAPTURING_ATTR, _stream_is_capturing())
     except (AttributeError, TypeError):
         yield
@@ -152,9 +156,15 @@ def mega_gate_forward_scope(forward_batch):
     try:
         yield
     finally:
-        for attr in (_ROW_MASKS_ATTR, _ROW_MASKS_CAPTURING_ATTR):
+        for attr, prev in (
+            (_ROW_MASKS_ATTR, prev_masks),
+            (_ROW_MASKS_CAPTURING_ATTR, prev_capturing),
+        ):
             try:
-                delattr(forward_batch, attr)
+                if prev is sentinel:
+                    delattr(forward_batch, attr)
+                else:
+                    setattr(forward_batch, attr, prev)
             except AttributeError:
                 pass
 
