@@ -250,12 +250,84 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         # Cache FP32 bias once to avoid a per-forward dtype conversion + alloc.
         cache_linear_bias_fp32(layer)
 
+        # The model flags Wq_a/Wkv in post_load_weights, which runs before this
+        # method; the MXFP8 weight/scale pair only exists now.
+        if getattr(layer, "_want_deepgemm_fp8", False):
+            self.prepare_deepgemm_fp8_gemm(layer)
+
+    def prepare_deepgemm_fp8_gemm(self, layer: torch.nn.Module) -> bool:
+        """Repack an MXFP8 weight/scale pair for ``deep_gemm.fp8_fp4_gemm_nt``.
+
+        The kernel is the one behind DeepInfer's ``ReplicatedLinear(use_fp8_gemm)``
+        (symbol ``deep_gemm::fp8_gemm_impl``): block-32 ue8m0 scales, B in [N, K]
+        and a packed int16 activation scale. The loaded MXFP8 layout is
+        ``weight [K, N]`` with ``weight_scale_inv [K/64, N, 2]``; DeepGEMM wants
+        ``[N, K]`` and one int16 word per two adjacent block-32 scales.
+        """
+        if not envs.SGLANG_NPU_WQA_WKV_DEEPGEMM.get():
+            return False
+        try:
+            import deep_gemm
+        except Exception:
+            return False
+        if not hasattr(deep_gemm, "fp8_fp4_gemm_nt"):
+            return False
+        weight = layer.weight.data
+        scale = getattr(layer, "weight_scale_inv", None)
+        if weight.dtype != torch.float8_e4m3fn or scale is None:
+            return False
+        k, n = weight.shape
+        if n % 64 != 0 or k % 64 != 0:
+            return False
+        # [K/64, N, 2] uint8 -> [N, K/64] int16 packed ue8m0x2. The vendor word
+        # already holds two adjacent block-32 E8M0 bytes, so a dtype view keeps
+        # the pair together (little-endian: low byte = first block).
+        weight_scale = (
+            scale.data.transpose(0, 1).contiguous().view(torch.int16).reshape(n, k // 64)
+        )
+        layer._deepgemm_fp8_w = (weight.t().contiguous(), weight_scale)
+        return True
+
+    def _apply_deepgemm_fp8(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        weight: Tuple[torch.Tensor, torch.Tensor],
+        bias: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        import deep_gemm
+
+        original_dtype = x.dtype
+        if original_dtype not in (torch.float16, torch.bfloat16):
+            x = x.to(torch.bfloat16)
+            original_dtype = torch.bfloat16
+        input_shape = x.shape
+        x_2d = x.reshape(-1, input_shape[-1])
+        if x_2d.shape[0] == 0:
+            return _empty_quant_matmul_output(x, layer, original_dtype)
+        qx, x_scale = torch.ops.npu.npu_dynamic_mx_quant(
+            x_2d, dst_type=torch.float8_e4m3fn
+        )
+        # [M, K/64, 2] uint8 -> [M, K/64] int16 packed ue8m0x2.
+        x_sf = x_scale.contiguous().view(torch.int16).reshape(x_2d.shape[0], -1)
+        n = weight[0].shape[0]
+        output = torch.empty(
+            (x_2d.shape[0], n), dtype=original_dtype, device=x.device
+        )
+        deep_gemm.fp8_fp4_gemm_nt((qx, x_sf), weight, output, recipe=(1, 1, 32))
+        if bias is not None:
+            output += get_linear_bias_fp32(layer, bias)
+        return output.reshape(list(input_shape[:-1]) + [n])
+
     def apply(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        deepgemm_w = getattr(layer, "_deepgemm_fp8_w", None)
+        if deepgemm_w is not None and not isinstance(x, tuple):
+            return self._apply_deepgemm_fp8(layer, x, deepgemm_w, bias)
         if isinstance(x, tuple):
             # MLAProlog supplies a [tokens, hidden] quantized query norm.
             qx, input_scale = x
@@ -316,6 +388,20 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         for the same flattened bf16 input ``apply`` would have quantized, so the
         result is bit-identical while two projections share one quantization.
         """
+        deepgemm_w = getattr(layer, "_deepgemm_fp8_w", None)
+        if deepgemm_w is not None:
+            import deep_gemm
+
+            x_sf = input_scale.contiguous().view(torch.int16).reshape(
+                qx.shape[0], -1
+            )
+            n = deepgemm_w[0].shape[0]
+            output = torch.empty(
+                (qx.shape[0], n), dtype=torch.bfloat16, device=qx.device
+            )
+            deep_gemm.fp8_fp4_gemm_nt((qx, x_sf), deepgemm_w, output, recipe=(1, 1, 32))
+            output_shape = list(input_shape[:-1]) + [n]
+            return output.reshape(output_shape)
         quant_bias = get_linear_bias_fp32(layer, None)
         e8m0_dtype = _get_float8_e8m0fnu_dtype()
         output = torch.ops.npu.npu_quant_matmul(

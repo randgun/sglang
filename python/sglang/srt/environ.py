@@ -1330,6 +1330,10 @@ class Envs:
     # row and a full 32-core Ascend 950; layers that own an indexer keep the
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
+    # Route the DSV4.1 Wq_a / Wkv (or fused Wqkv_a) MXFP8 projections through
+    # DeepGEMM's fp8_gemm_impl (deep_gemm.fp8_fp4_gemm_nt) instead of aclnn
+    # QuantBatchMatmulV3, matching DeepInfer's ReplicatedLinear(use_fp8_gemm).
+    SGLANG_NPU_WQA_WKV_DEEPGEMM = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill
