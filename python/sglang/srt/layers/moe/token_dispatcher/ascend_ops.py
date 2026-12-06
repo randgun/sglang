@@ -11,7 +11,6 @@ from typing import Any, NamedTuple, Optional
 
 import torch
 import torch.distributed as dist
-
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.routing import (
     INT8_QUANT_MODE,
@@ -20,6 +19,9 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
     normalize_mxfp_scale,
     npu_moe_finalize_routing,
     npu_moe_init_routing,
+)
+from sglang.srt.hardware_backend.npu.prefill_workspace import (
+    uses_large_prefill_workspace,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -264,7 +266,10 @@ class AscendOpsDispatcher(BaseDispatcher):
         )
 
         self._deepgemm_tile_cpu_group = None
-        if envs.SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING.get():
+        if (
+            envs.SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING.get()
+            and uses_large_prefill_workspace()
+        ):
             parallel = get_parallel()
             # The TP device group is the DeepGEMM communicator. Its host
             # counterpart must fence the same ordered ranks before buffer reuse.
