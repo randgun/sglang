@@ -1,0 +1,26 @@
+{
+  "base": "a8792016f31334b972b79617fee70f6262feb8e6",
+  "pr115_head": "8184ad638d61be11bc351e598ca49907fa5d81b9",
+  "pr115_runtime_patch_sha256": "e99bf85149b87a5a7d4e6cd997928b09c844be4c0a965e1e3b0eae7667cfcfcd",
+  "pr131_head": "a28cded8cd83e82d081483c76081a56970e3f26f",
+  "swa_window_triton": "Previous A5 fixed-Verify request-window kernel, enabled in both arms",
+  "device_host": "22022",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "bench_guard": "Opt-in PR 131 dispatch for equal-device, nonempty NPU tensors",
+  "profile": {
+    "dp_ranks": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "first_iter": 121,
+    "last_iter": 136,
+    "step_count": 16,
+    "scope": "Full offline Decode window (CPU and NPU, Level1)"
+  }
+}
