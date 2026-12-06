@@ -1,0 +1,18 @@
+{
+  "base": "a8792016f31334b972b79617fee70f6262feb8e6",
+  "pr115_head": "8184ad638d61be11bc351e598ca49907fa5d81b9",
+  "pr115_runtime_patch_sha256": "e99bf85149b87a5a7d4e6cd997928b09c844be4c0a965e1e3b0eae7667cfcfcd",
+  "pr131_head": "a28cded8cd83e82d081483c76081a56970e3f26f",
+  "swa_window_triton": "Previous A5 fixed-Verify request-window kernel, enabled in both arms",
+  "device_host": "22022",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "timing": "One 60-step full-batch window per arm after 50 warmup steps; profiling disabled",
+  "bench_guard": "Opt-in PR 131 dispatch for equal-device, nonempty NPU tensors",
+  "pr133_head": "16c4c442bef34ee7b2cf7be2b83d2152d3da4fbc",
+  "pr133_port": "PR 133 kernels and capture guard preserved. Dispatch integration retains the base branch's plain-QLI filtering and conditional candidate metadata.",
+  "profile": "Separate 16-step full-batch DP0 captures for both arms.",
+  "mhc_both_arms": "CANN 9.3.0, SGLANG_MHC_IMPL=cann_ops_transformers_cann920_v2 with library default HF32",
+  "both_arms": "PR 115 dual-stream, PR 131, PR 133, fused SWA request-window, and CANN mHC V2",
+  "baseline_trace": "Previously verified on-dp0 from fusion-stack-ab on this exact baseline",
+  "candidate": "Static Verify Triton Engram hash and C1/C2 compressed row preparation"
+}

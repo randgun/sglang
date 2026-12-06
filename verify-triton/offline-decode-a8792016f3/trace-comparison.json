@@ -1,0 +1,74 @@
+{
+  "baseline": {
+    "graph": 63,
+    "steps": 16,
+    "median": {
+      "verify_to_attention_us": 302.332,
+      "engram_hash_us": 125.758,
+      "engram_tasks": 51.0,
+      "engram_compute_tasks": 50.0,
+      "compress_rows_us": 122.607,
+      "compress_tasks": 51.0,
+      "compress_compute_tasks": 48.0,
+      "compress_cumsum": 2.0,
+      "compress_scatter_add": 2.0,
+      "attention_join_wait_us": 60.945
+    },
+    "observed_counts": {
+      "engram_tasks": {
+        "51": 16
+      },
+      "engram_compute_tasks": {
+        "50": 16
+      },
+      "compress_tasks": {
+        "51": 16
+      },
+      "compress_compute_tasks": {
+        "48": 16
+      },
+      "compress_cumsum": {
+        "2": 16
+      },
+      "compress_scatter_add": {
+        "2": 16
+      }
+    }
+  },
+  "candidate": {
+    "graph": 63,
+    "steps": 16,
+    "median": {
+      "verify_to_attention_us": 123.193,
+      "engram_hash_us": 8.732,
+      "engram_tasks": 1.0,
+      "engram_compute_tasks": 1.0,
+      "compress_rows_us": 6.537,
+      "compress_tasks": 3.0,
+      "compress_compute_tasks": 2.0,
+      "compress_cumsum": 0.0,
+      "compress_scatter_add": 0.0,
+      "attention_join_wait_us": 0.027
+    },
+    "observed_counts": {
+      "engram_tasks": {
+        "1": 16
+      },
+      "engram_compute_tasks": {
+        "1": 16
+      },
+      "compress_tasks": {
+        "3": 16
+      },
+      "compress_compute_tasks": {
+        "2": 16
+      },
+      "compress_cumsum": {
+        "0": 16
+      },
+      "compress_scatter_add": {
+        "0": 16
+      }
+    }
+  }
+}
