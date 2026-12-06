@@ -2,6 +2,9 @@
 
 from sglang.srt.runtime_context import get_schedule
 
+# Workspace tiling is useful only when a full Prefill chunk is much larger
+# than the physical staging buffer. Keep the threshold separate from its size.
+PREFILL_WORKSPACE_TILE_ROWS = 4_096
 _MIN_PREFILL_ROWS_PER_RANK = 16_384
 
 

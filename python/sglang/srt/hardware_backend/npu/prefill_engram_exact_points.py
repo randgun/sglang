@@ -7,6 +7,10 @@ from tile_kernels.engram.utils import load_f32
 from tilelang.ascend import language as T
 from tilelang.ascend.language import simd as S
 
+from sglang.srt.hardware_backend.npu.prefill_workspace import (
+    PREFILL_WORKSPACE_TILE_ROWS,
+)
+
 
 @tilelang.jit
 def _pointwise(dim: int, num_cores: int, write_residual: bool):
@@ -125,60 +129,43 @@ def _square(dim: int, num_cores: int, input_heads: int):
     return engram_pointwise_square
 
 
-def square_into(operand, output):
-    _square(operand.shape[-1], get_num_vec_cores(), operand.shape[-2])(operand, output)
-
-
-def weighted_product(hidden, kv, weight, output=None):
-    if output is None:
-        output = torch.empty_like(hidden, dtype=torch.float32)
-    _pointwise(hidden.shape[-1], get_num_vec_cores(), False)(hidden, kv, weight, output)
-    return output
-
-
-def add_residual(hidden, kv, gate, output=None):
-    if output is None:
-        output = torch.empty_like(hidden)
-    _pointwise(hidden.shape[-1], get_num_vec_cores(), True)(hidden, kv, gate, output)
-    return output
-
-
-def gate_with_workspace(hidden, kv, weight, eps, clamp, output=None, workspace=None):
-    """Reuse one FP32 workspace across the original mean and sum reductions."""
-    if workspace is None:
-        workspace = torch.empty_like(hidden, dtype=torch.float32)
-    # Producers and reductions use the same stream, so each reuse follows its consumer.
-    square_into(hidden, workspace)
-    rstd_hidden = torch.rsqrt(workspace.mean(-1) + eps)
-    square_into(kv, workspace)
-    rstd_key = torch.rsqrt(workspace.mean(-1) + eps)
-    weighted_product(hidden, kv, weight, workspace)
-    score = workspace.sum(-1) * (rstd_hidden * rstd_key) * hidden.shape[-1] ** -0.5
-    magnitude = score.abs().clamp_min(clamp).sqrt()
-    gate = torch.sigmoid(torch.where(score < 0, -magnitude, magnitude))
-    return add_residual(hidden, kv, gate, output)
-
-
-def prefill_gate(hidden, kv, weight, eps, clamp, input_ids, image_token_id):
-    """Keep the FP32 workspace bounded and write directly to the BF16 output."""
-    rows = hidden.shape[0]
-    kv = kv.view(rows, 5, 5120)
+def prefill_gate(
+    hidden: torch.Tensor,
+    kv: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    clamp: float,
+    input_ids: torch.Tensor | None,
+    image_token_id: int | None,
+) -> torch.Tensor:
+    """Reuse one FP32 tile across the eager gate's original reduction order."""
+    rows, heads, dim = hidden.shape
+    kv = kv.view(rows, heads + 1, dim)
     output = torch.empty_like(hidden)
-    workspace = torch.empty_like(hidden[:4096], dtype=torch.float32)
-    for start in range(0, rows, 4096):
-        tile = slice(start, start + 4096)
-        hidden_tile = hidden[tile]
-        output_tile = output[tile]
-        gate_with_workspace(
-            hidden_tile,
-            kv[tile],
-            weight,
-            eps,
-            clamp,
-            output_tile,
-            workspace=workspace[: hidden_tile.shape[0]],
-        )
-        if input_ids is not None:
+    tile_rows = PREFILL_WORKSPACE_TILE_ROWS
+    workspace = torch.empty_like(hidden[:tile_rows], dtype=torch.float32)
+    num_cores = get_num_vec_cores()
+    square_hidden = _square(dim, num_cores, heads)
+    square_keys = _square(dim, num_cores, heads + 1)
+    weighted_product = _pointwise(dim, num_cores, False)
+    add_residual = _pointwise(dim, num_cores, True)
+
+    for start in range(0, rows, tile_rows):
+        tile = slice(start, start + tile_rows)
+        hidden_tile, kv_tile, output_tile = hidden[tile], kv[tile], output[tile]
+        workspace_tile = workspace[: hidden_tile.shape[0]]
+        # All producers and reductions use this stream. Each read completes
+        # before the following producer reuses the same FP32 tile.
+        square_hidden(hidden_tile, workspace_tile)
+        hidden_rstd = torch.rsqrt(workspace_tile.mean(-1) + eps)
+        square_keys(kv_tile, workspace_tile)
+        key_rstd = torch.rsqrt(workspace_tile.mean(-1) + eps)
+        weighted_product(hidden_tile, kv_tile, weight, workspace_tile)
+        score = workspace_tile.sum(-1) * (hidden_rstd * key_rstd) * dim**-0.5
+        magnitude = score.abs().clamp_min(clamp).sqrt()
+        gate = torch.sigmoid(torch.where(score < 0, -magnitude, magnitude))
+        add_residual(hidden_tile, kv_tile, gate, output_tile)
+        if input_ids is not None and image_token_id is not None:
             torch.where(
                 (input_ids[tile] == image_token_id)[:, None, None],
                 hidden_tile,

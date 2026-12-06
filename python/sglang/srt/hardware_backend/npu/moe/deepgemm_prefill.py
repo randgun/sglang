@@ -232,8 +232,9 @@ def run_deepgemm_mega_moe(
 
     stream = torch.npu.current_stream(x.device)
     rows_per_tile = state.buffer_capacity
-    idle_output = None
-    for start in range(0, state.tile_count * rows_per_tile, rows_per_tile):
+    idle_tile = None
+    for tile_index in range(state.tile_count):
+        start = tile_index * rows_per_tile
         if start < rows:
             part = slice(start, start + rows_per_tile)
             run_tile(
@@ -246,13 +247,19 @@ def run_deepgemm_mega_moe(
         else:
             # Idle ranks still serve peer experts. Reuse a sentinel output
             # and an empty activation view for all remaining calls.
-            if idle_output is None:
-                idle_output = (
-                    output if rows == 0 else x.new_empty((1, config.hidden_size))
+            if idle_tile is None:
+                empty_activations = x[:0] if rows else x
+                sentinel_output = (
+                    x.new_empty((1, config.hidden_size)) if rows else output
                 )
-                empty_x = x[:0] if rows else x
+                idle_tile = (empty_activations, sentinel_output)
+            empty_activations, sentinel_output = idle_tile
             run_tile(
-                empty_x, state.topk_ids, state.topk_weights, idle_output, sym_buffer
+                empty_activations,
+                state.topk_ids,
+                state.topk_weights,
+                sentinel_output,
+                sym_buffer,
             )
         # Peers can still access this workspace after our own launch returns.
         # Keep the fence at the layer boundary as well as between tiles.

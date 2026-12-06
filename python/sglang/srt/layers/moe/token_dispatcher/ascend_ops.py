@@ -21,6 +21,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
     npu_moe_init_routing,
 )
 from sglang.srt.hardware_backend.npu.prefill_workspace import (
+    PREFILL_WORKSPACE_TILE_ROWS,
     uses_large_prefill_workspace,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -268,6 +269,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         self._deepgemm_tile_cpu_group = None
         if (
             envs.SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING.get()
+            and self.moe_ascend_ops_config.prefill == "fused_op"
+            and self.moe_ascend_ops_config.fused_op_provider == "deepgemm"
             and uses_large_prefill_workspace()
         ):
             parallel = get_parallel()
@@ -287,11 +290,9 @@ class AscendOpsDispatcher(BaseDispatcher):
             if cpu_group is None:
                 raise ValueError("DeepGEMM Prefill tiling requires the TP CPU group")
             self._deepgemm_tile_cpu_group = cpu_group
-            if self.moe_ascend_ops_config.fused_op_provider != "deepgemm":
-                raise ValueError(
-                    "DeepGEMM Prefill tiling requires the DeepGEMM provider"
-                )
-            self._fused_buffer_capacity = min(self._fused_buffer_capacity, 4096)
+            self._fused_buffer_capacity = min(
+                self._fused_buffer_capacity, PREFILL_WORKSPACE_TILE_ROWS
+            )
 
     def set_quant_config(self, quant_config: dict) -> None:
         """Store quantization settings used by the routing kernels."""
@@ -383,28 +384,22 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         tile_count = 1
         tile_cpu_group = None
-        if self._deepgemm_tile_cpu_group is not None and is_prefill:
-            max_peer_rows = max(dp_rows)
-            rows_per_tile = self._fused_buffer_capacity
-            # The busiest peer determines the number of launches. A rank
-            # that runs out of rows still serves remote experts in later tiles.
-            if max_peer_rows > rows_per_tile:
-                tile_cpu_group = self._deepgemm_tile_cpu_group
-                if dp_rows[self.ep_rank] != num_tokens or min(dp_rows) < 0:
-                    raise ValueError(
-                        "DeepGEMM Prefill tiling requires unpadded DP row counts"
-                    )
-                if torch.npu.is_current_stream_capturing():
-                    raise RuntimeError(
-                        "DeepGEMM Prefill tiling requires eager execution"
-                    )
-                tile_count = (max_peer_rows + rows_per_tile - 1) // rows_per_tile
-            elif num_tokens > rows_per_tile:
+        rows_per_tile = self._fused_buffer_capacity
+        if (
+            self._deepgemm_tile_cpu_group is not None
+            and is_prefill
+            and max_rows > rows_per_tile
+        ):
+            # Dispatch has already checked that every DeepGEMM rank received DP counts.
+            # Validate the local count before using the largest peer count for tile order.
+            if dp_rows[self.ep_rank] != num_tokens or min(dp_rows) < 0:
                 raise ValueError(
-                    f"DeepGEMM Prefill rank {self.ep_rank} has {num_tokens} rows, "
-                    f"but DP reports a maximum of {max_peer_rows} for a "
-                    f"{rows_per_tile}-row workspace"
+                    "DeepGEMM Prefill tiling requires unpadded DP row counts"
                 )
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("DeepGEMM Prefill tiling requires eager execution")
+            tile_count = (max_rows + rows_per_tile - 1) // rows_per_tile
+            tile_cpu_group = self._deepgemm_tile_cpu_group
         return AscendOpsDispatchOutput(
             hidden_states=hidden_states,
             hidden_states_scale=None,

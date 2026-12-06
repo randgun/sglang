@@ -29,6 +29,7 @@ from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 import msgspec
 import torch
 import torch.nn.functional as F
+
 from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     MAX_ROWS as DECODE_POST_COMBINE_MAX_ROWS,
@@ -42,9 +43,6 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.prefill_workspace import (
-    uses_large_prefill_workspace,
-)
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
@@ -554,7 +552,6 @@ def _mhc_pre_impl() -> str:
         return override
     try:
         from sgl_kernel_npu.operators.utils.cann import detect_cann_version
-
         version = detect_cann_version()
     except Exception:
         return "auto"
@@ -585,33 +582,6 @@ def _npu_combine_premix(
         # one-hot (stream 0 on its own).
         apply_pre = x.new_zeros((x.shape[0], cfg.mult), dtype=torch.float32)
         apply_pre[:, 0] = 1.0
-    impl = _mhc_pre_impl()
-    if (
-        envs.SGLANG_NPU_PREFILL_BOUNDED_MHC.get()
-        and impl == "torch_native"
-        and x.shape[0] > 4096
-        and x.device.type == "npu"
-        and is_npu_arch35()
-        and uses_large_prefill_workspace()
-        and not torch.npu.is_current_stream_capturing()
-    ):
-        from sglang.srt.hardware_backend.npu.large_prefill_mhc import (
-            mhc_pre_with_bounded_premix,
-        )
-
-        y, post_mix, comb, pre = mhc_pre_with_bounded_premix(
-            x,
-            hc.fn,
-            hc.scale,
-            hc.base,
-            cfg.mult,
-            cfg.sinkhorn_iters,
-            cfg.eps,
-            cfg.rms_eps,
-            apply_pre,
-        )
-        state.stats = (pre, post_mix, comb)
-        return hc.norm(y)
     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 
     y, post_mix, comb, pre = mhc_pre_dpskv4(
@@ -625,7 +595,7 @@ def _npu_combine_premix(
         cfg.rms_eps,
         pre_mix=apply_pre,
         return_pre=True,
-        impl=impl,
+        impl=_mhc_pre_impl(),
     )
     state.stats = (pre, post_mix, comb)
     return hc.norm(y)

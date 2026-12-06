@@ -54,6 +54,7 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.prefill_workspace import (
+    PREFILL_WORKSPACE_TILE_ROWS,
     uses_large_prefill_workspace,
 )
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
@@ -2037,9 +2038,7 @@ class EngramEmbedding(nn.Module):
         return local.view(*indices.shape, self.dim)
 
 
-def _engram_gate_fused_supported(
-    forward_batch, x: torch.Tensor
-) -> bool:
+def _engram_gate_fused_supported(forward_batch, x: torch.Tensor) -> bool:
     """Whether the tile-kernel gate covers this step's shape.
 
     Decode and target verify on the decode server are the shapes it was
@@ -2123,7 +2122,7 @@ def engram_gate(
         and forward_batch is not None
         and forward_batch.forward_mode.is_extend_without_speculative()
         and gate_basis is None
-        and x.shape[0] >= 4096
+        and x.shape[0] >= PREFILL_WORKSPACE_TILE_ROWS
         and x.shape[1:] == (4, 5120)
         and kv.shape == (x.shape[0], 5 * 5120)
         and x.dtype == kv.dtype == torch.bfloat16
