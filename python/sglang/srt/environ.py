@@ -2161,6 +2161,8 @@ class Envs:
     # the NPU capture is still validated operator by operator, so it stays off
     # unless asked for.  A failed capture disables it and falls back to eager.
     SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU = EnvBool(False)
+    # Optional per-rank parent chunk limit for eager Ascend tail capture.
+    SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS = EnvInt(0)
     # Capture V4.1 tail KV store, QLI/QSLI indexers and MQSMLA attention inside
     # the eager NPU tail graph over fixed exact-window replay metadata (1 unbroken
     # segment instead of 20 per-layer breaks). Set to 0 to keep attention at breaks.

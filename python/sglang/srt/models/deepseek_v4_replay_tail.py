@@ -69,7 +69,7 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     exit_late_layer_dp,
 )
 from sglang.srt.models.deepseek_v4_mhc import HcNormed, HcState
-from sglang.srt.runtime_context import get_flags, get_parallel
+from sglang.srt.runtime_context import get_flags, get_parallel, get_schedule
 from sglang.srt.utils import is_cuda, is_npu
 
 if TYPE_CHECKING:
@@ -284,6 +284,12 @@ class DecoderReplayTail:
             counts = forward_batch.global_num_tokens_cpu
             self.runner.ready(max(counts) if dp and counts else num_tokens)
             return False, None
+        if is_npu():
+            chunk_limit = envs.SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS.get()
+            if chunk_limit > 0:
+                chunk_rows = get_schedule().chunked_prefill_size
+                if chunk_rows is None or chunk_rows > chunk_limit:
+                    return False, None
         if not (tail is not None or (dp and forward_batch.is_extend_in_batch)):
             return False, None
         if forward_batch.dp_spec_prefill_coordination_applied:
