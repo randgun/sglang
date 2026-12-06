@@ -2303,6 +2303,9 @@ class LowRatioCompressAscendBackendMixin:
             kv_lens=kv_lens,
             positions=forward_batch.positions.reshape(-1),
             batch_size=int(forward_batch.batch_size),
+            needs_candidate_metadata=self._dsv41_needs_candidate_metadata(
+                forward_batch
+            ),
         )
         kept: dict = {}
         for key, value in out.items():
@@ -2321,6 +2324,7 @@ class LowRatioCompressAscendBackendMixin:
         kv_lens: torch.Tensor,
         positions: torch.Tensor,
         batch_size: int,
+        needs_candidate_metadata: bool = True,
     ) -> dict:
         """Build the QLI/QSLI/candidate dispatch tables from explicit tensors.
 
@@ -2331,7 +2335,7 @@ class LowRatioCompressAscendBackendMixin:
         """
         ds41 = _ds41_ops()
         out: dict = {}
-        for ratio in self._dsv41_low_ratios():
+        for ratio in self._dsv41_plain_qli_ratios():
             cmp_lens = (kv_lens // ratio).to(torch.int32)
             out[f"c{ratio}a_qli_metadata"] = ds41.quant_lightning_indexer_metadata_dsl(
                 cu_seqlens_q=cu_seqlens_q,
@@ -2351,6 +2355,10 @@ class LowRatioCompressAscendBackendMixin:
                 layout_q="TND",
                 layout_k="PA_BBND",
             )
+        if not needs_candidate_metadata:
+            # The full prefill chunk only runs the layers before the candidate
+            # source; its candidate/QSLI tables would be pure dead compute.
+            return out
         candidate_ratio = self._dsv41_candidate_ratio()
         if candidate_ratio is None:
             return out
@@ -2907,7 +2915,9 @@ class LowRatioCompressAscendBackendMixin:
             ori_kv=pool.get_swa_buffer(layer.layer_id).view(torch.uint8),
             ori_sparse_indices=win_indices,
             ori_topk_length=win_lengths,
-            ori_block_table=fm.swa_page_table.to(torch.int32),
+            ori_block_table=self._int32_metadata(
+                fm, "swa_page_table", fm.swa_page_table
+            ),
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             seqused_q=None,
             # Reserved by the operator: accepted, not consumed.
@@ -2936,13 +2946,24 @@ class LowRatioCompressAscendBackendMixin:
                 )
             if query_tokens is not None:
                 topk = topk[:query_tokens]
-            # Reserved by the operator; derived so the value stays live.
+            # Reserved by the operator; derived so the value stays live. Derive
+            # it once per step and ratio and hand the same tensor to every late
+            # layer: the lengths do not change between layers, and re-deriving
+            # them per layer re-issued a floor-divide and cast on the critical
+            # path into the DSL call (the operator does not read it).
             kv_lens = getattr(fm, "dsv41_cp_kv_lens", None)
             if kv_lens is None:
                 kv_lens = forward_batch.seq_lens
-            compressed_lens = (kv_lens // compress_ratio).to(torch.int32)
+            lens_key = f"dsv41_cmp_lens_c{compress_ratio}"
+            compressed_lens = getattr(fm, lens_key, None)
+            if compressed_lens is None:
+                compressed_lens = (kv_lens // compress_ratio).to(torch.int32)
+                setattr(fm, lens_key, compressed_lens)
             cmp_kv = pool.get_compress_buffer(layer.layer_id, False).view(torch.uint8)
-            cmp_bt = getattr(fm, f"c{compress_ratio}_page_table").to(torch.int32)
+            page_table_key = f"c{compress_ratio}_page_table"
+            cmp_bt = self._int32_metadata(
+                fm, page_table_key, getattr(fm, page_table_key)
+            )
             attn_kwargs.update(
                 cmp_kv=cmp_kv,
                 cmp_sparse_indices=topk.view(-1, 1, topk.shape[-1]).to(torch.int32),
@@ -3232,6 +3253,26 @@ class LowRatioCompressAscendBackendMixin:
 
     _DSV41_SLOT_SKIP = -1
 
+    @staticmethod
+    def _int32_metadata(fm, key: str, tensor: torch.Tensor) -> torch.Tensor:
+        """Return ``tensor`` as int32, converting at most once per forward.
+
+        The DSL takes int32 metadata, and the same page table serves every late
+        layer of a step; converting per layer re-issued the cast for each of
+        them. Sources are int32 today, so this is normally a no-op.
+        """
+        if tensor.dtype == torch.int32:
+            return tensor
+        cache = getattr(fm, "_dsv41_int32_metadata", None)
+        if cache is None:
+            cache = {}
+            setattr(fm, "_dsv41_int32_metadata", cache)
+        entry = cache.get(key)
+        if entry is None or entry[0] is not tensor:
+            entry = (tensor, tensor.to(torch.int32))
+            cache[key] = entry
+        return entry[1]
+
     def _dsv41_low_ratios(self) -> list:
         return [r for r in self._dsv4_unique_compress_ratios if r in (1, 2)]
 
@@ -3267,6 +3308,46 @@ class LowRatioCompressAscendBackendMixin:
             topk = getattr(fm, f"c{ratio}_topk_indices", None)
         return topk
 
+    def _dsv41_plain_qli_ratios(self) -> list:
+        """Ratios whose QLI source layer consumes the plain per-ratio table.
+
+        The candidate source publishes candidate blocks (its own table) and the
+        source layers after it rescore through QSLI, so neither reads
+        ``c{ratio}a_qli_metadata``. Building it per low ratio regardless is dead
+        device work on every step (an AI-Core metadata kernel each).
+        """
+        index_sources = getattr(self, "_dsv41_index_source_layers", ())
+        if not index_sources:
+            return self._dsv41_low_ratios()
+        candidate_source = self._dsv41_candidate_source_layer
+        ratios: list = []
+        for layer_id in index_sources:
+            if candidate_source >= 0 and layer_id >= candidate_source:
+                continue
+            if not (0 <= layer_id < len(self._dsv4_compress_ratios)):
+                continue
+            ratio = self._dsv4_compress_ratios[layer_id]
+            if ratio in (1, 2) and ratio not in ratios:
+                ratios.append(ratio)
+        return ratios
+
+    def _dsv41_needs_candidate_metadata(self, forward_batch: ForwardBatch) -> bool:
+        """Whether this build serves a layer that reads the candidate/QSLI tables.
+
+        Decode and target verify always can (the candidate source and its
+        rescorers are in every batch). For prefill, the tail metadata is the
+        build that reaches the candidate source, so the full chunk may skip
+        those tables -- unless this step has no tail at all and the full
+        metadata has to serve the late layers itself.
+        """
+        mode = forward_batch.forward_mode
+        if mode.is_decode() or mode.is_target_verify():
+            return True
+        if getattr(self.forward_metadata, "dsv41_win_floor", None) is not None:
+            # This is the tail build; it always serves the candidate source.
+            return True
+        return getattr(self, "tail_forward_metadata", None) is None
+
     def _dsv41_candidate_ratio(self) -> Optional[int]:
         """The compression ratio of the layer that publishes candidate blocks."""
         layer_id = self._dsv41_candidate_source_layer
@@ -3281,7 +3362,9 @@ class LowRatioCompressAscendBackendMixin:
             layer > source for layer in self._dsv41_index_source_layers
         )
 
-    def _build_low_ratio_compress_metadata(self, forward_batch: ForwardBatch) -> None:
+    def _build_low_ratio_compress_metadata(
+        self, forward_batch: ForwardBatch, *, skip_rows: bool = False
+    ) -> None:
         """Eager half of the V4.1 metadata contract (V4 ``_compute_compress_locs``
         counterpart). aclgraph allocates these buffers at capture and refreshes
         them in place on replay, so this runs eager-only.
@@ -3289,6 +3372,8 @@ class LowRatioCompressAscendBackendMixin:
         Target verify is included (same request-major row layout; start_pos and
         seqused come from _build_seq_metadata_verify). draft_extend is excluded:
         its producers never run, so the locs would anchor on a stale chunk start.
+        ``skip_rows`` keeps the page tables but drops the ratio row compaction
+        (bounded-replay tail: its compressors do not run).
         """
         ratios = self._dsv41_low_ratios()
         if not ratios:
@@ -3300,7 +3385,9 @@ class LowRatioCompressAscendBackendMixin:
             or forward_mode.is_target_verify()
         ):
             for ratio in ratios:
-                self._build_dsv41_ratio_metadata(forward_batch, ratio)
+                self._build_dsv41_ratio_metadata(
+                    forward_batch, ratio, skip_rows=skip_rows
+                )
 
     def _dsv41_ratio_row_values(
         self,
@@ -3397,7 +3484,7 @@ class LowRatioCompressAscendBackendMixin:
         self._stable_compact_1d(loc_dst, slot_values, keep, fill=self._DSV41_SLOT_SKIP)
 
     def _build_dsv41_ratio_metadata(
-        self, forward_batch: ForwardBatch, ratio: int
+        self, forward_batch: ForwardBatch, ratio: int, *, skip_rows: bool = False
     ) -> None:
         fm = self.forward_metadata
         device = forward_batch.positions.device
@@ -3438,6 +3525,21 @@ class LowRatioCompressAscendBackendMixin:
             safe_req = req.clamp(max=bs - 1)
             valid = (req < bs) & (rows % width < fm.seqused[safe_req])
             out_loc = torch.where(valid, out_loc, torch.zeros_like(out_loc))
+        if skip_rows:
+            # Bounded-replay tail: no compressor runs there, so nothing reads the
+            # compacted rows. Keep the attributes well-typed and empty and still
+            # publish both page tables, which the tail's compressed attention and
+            # indexer-K writes address the pools through.
+            setattr(
+                fm,
+                f"positions_cmp_padding_c{ratio}",
+                torch.empty(0, dtype=torch.int64, device=device),
+            )
+            setattr(
+                fm, f"c{ratio}_loc", torch.empty(0, dtype=torch.int32, device=device)
+            )
+            self._set_dsv41_ratio_tables(fm, ratio)
+            return
         if ratio == 1:
             # Ratio 1 has no fused compressor: one row per token.
             pos_row = torch.empty(n, dtype=torch.int64, device=device)
@@ -3459,6 +3561,10 @@ class LowRatioCompressAscendBackendMixin:
             )
         setattr(fm, f"positions_cmp_padding_c{ratio}", pos_row)
         setattr(fm, f"c{ratio}_loc", slot_row)
+        self._set_dsv41_ratio_tables(fm, ratio)
+
+    def _set_dsv41_ratio_tables(self, fm, ratio: int) -> None:
+        """Publish the compressed and indexer-K page tables for one ratio."""
         # Compressed pages carry the full pool's page ids (compressed page j is
         # full page j), so the full page table doubles as the compressed page
         # table read with page_size // ratio.
@@ -5651,7 +5757,9 @@ class DeepseekV4AscendAttnBackend(
             else None
         )
 
-    def _build_npu_compress_metadata(self, forward_batch: ForwardBatch) -> None:
+    def _build_npu_compress_metadata(
+        self, forward_batch: ForwardBatch, *, skip_rows: bool = False
+    ) -> None:
         """Eager compress-metadata dispatch: shared fm fields first, then the
         compression-owning generation's builder."""
         fm = self.forward_metadata
@@ -5672,7 +5780,7 @@ class DeepseekV4AscendAttnBackend(
             self._build_seq_metadata_prefill(forward_batch)
         elif forward_mode.is_target_verify():
             self._build_seq_metadata_verify(forward_batch)
-        self._build_low_ratio_compress_metadata(forward_batch)
+        self._build_low_ratio_compress_metadata(forward_batch, skip_rows=skip_rows)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
         self._init_extend_and_tail_metadata(forward_batch)
@@ -6202,7 +6310,13 @@ class DeepseekV4AscendAttnBackend(
         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
 
         if self._dsv4_compress_ratios:
-            self._build_npu_compress_metadata(forward_batch)
+            self._build_npu_compress_metadata(
+                forward_batch,
+                # The bounded-replay tail runs no compressor, so its ratio
+                # rows have no consumer; the page tables still do.
+                skip_rows=win_floor is not None
+                and envs.SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS.get(),
+            )
 
         return self.forward_metadata
 

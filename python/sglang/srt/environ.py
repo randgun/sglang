@@ -2259,6 +2259,12 @@ class Envs:
     # FlashMLA prefill/decode kernels. Pure-prefill deployments set this to
     # keep the pre-cutover operator and skip the request-window contract.
     SGLANG_NPU_DSV41_MQSMLA = EnvBool(False)
+    # DeepSeek-V4.1 bounded-replay tail: the tail runs no compressor (the source
+    # layer's compressed KV / index K is written before the tail starts), so the
+    # ratio row compaction that only feeds the compress kernels is dead work.
+    # Skip it and keep the page tables the tail attention and indexers read.
+    # On by default: 950 prefill is neutral within noise and curl outputs match.
+    SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
