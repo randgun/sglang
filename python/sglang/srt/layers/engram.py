@@ -507,8 +507,12 @@ class EngramHasher(nn.Module):
                 if commit_last is not None:
                     out_loc = out_loc[commit_last]
                 commit_rows = torch.where(out_loc == 0, self.pad_row, commit_rows)
-            self.history[commit_rows] = (
-                last_tokens[:, : n - 1].flip(-1).to(self.history.dtype)
+            # ``index_copy_`` keeps the scatter on the device; a boolean/advanced
+            # assignment goes through IndexPut, which syncs the stream on NPU.
+            self.history.index_copy_(
+                0,
+                commit_rows,
+                last_tokens[:, : n - 1].flip(-1).to(self.history.dtype),
             )
         return hash_ids
 
@@ -576,12 +580,14 @@ class EngramHasher(nn.Module):
                 tokens >= MM_PAD_SHIFT_VALUE, self.image_token_id
             )
             # Once a lookback hits an image, every older predecessor is PAD.
-            blocked = (
-                (blocked | (tokens == self.image_token_id))
-                .to(torch.int32)
-                .cummax(-1)
-                .values.bool()
-            )
+            # A prefix OR over the (short) lookback columns; ``cummax`` lowers to
+            # an AI-CPU kernel on NPU and stalls the compute stream.
+            flags = (blocked | (tokens == self.image_token_id)).bool()
+            step = 1
+            while step < flags.shape[-1]:
+                flags[..., step:] = flags[..., step:] | flags[..., :-step]
+                step *= 2
+            blocked = flags
         params = (self.token_map, self.multipliers, self.primes, self.offsets)
         if tokens.device != self.token_map.device:
             if self._cpu_hash_params is None:
@@ -610,7 +616,7 @@ class EngramHasher(nn.Module):
         cols = commit_lens.to(torch.int64).unsqueeze(-1) + torch.arange(
             n1, device=window.device
         )
-        self.history[req] = window.gather(1, cols)
+        self.history.index_copy_(0, req, window.gather(1, cols))
 
 
 _THP_DIR = "/sys/kernel/mm/transparent_hugepage"

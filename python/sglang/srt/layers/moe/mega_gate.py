@@ -22,6 +22,17 @@ from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
+# Whether this forward runs under graph capture, sampled once per forward: the
+# driver query behind it shows up as an AscendCL call on every MoE layer.
+_ROW_MASKS_CAPTURING_ATTR = "_mega_gate_row_masks_capturing"
+
+
+def _stream_is_capturing() -> bool:
+    return (
+        torch.npu.is_current_stream_capturing()
+        if _is_npu
+        else torch.cuda.is_current_stream_capturing()
+    )
 
 
 class MegaGateRouting(NamedTuple):
@@ -133,16 +144,19 @@ def mega_gate_forward_scope(forward_batch):
         return
     try:
         setattr(forward_batch, _ROW_MASKS_ATTR, {})
+        # One driver query per forward instead of one per MoE layer.
+        setattr(forward_batch, _ROW_MASKS_CAPTURING_ATTR, _stream_is_capturing())
     except (AttributeError, TypeError):
         yield
         return
     try:
         yield
     finally:
-        try:
-            delattr(forward_batch, _ROW_MASKS_ATTR)
-        except AttributeError:
-            pass
+        for attr in (_ROW_MASKS_ATTR, _ROW_MASKS_CAPTURING_ATTR):
+            try:
+                delattr(forward_batch, attr)
+            except AttributeError:
+                pass
 
 
 def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_batch):
@@ -155,10 +169,10 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
         # A graph captured inside a forward (decoder replay tail) builds its own
         # masks; ones from its eager warm-up runs would not be rebuilt on replay.
         isinstance(cache, dict)
-        and (
-            torch.npu.is_current_stream_capturing()
-            if _is_npu
-            else torch.cuda.is_current_stream_capturing()
+        and getattr(
+            forward_batch,
+            _ROW_MASKS_CAPTURING_ATTR,
+            None,
         ),
     )
     if isinstance(cache, dict):
