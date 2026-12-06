@@ -7,59 +7,58 @@ from tile_kernels.engram.utils import load_f32
 from tilelang.ascend import language as T
 from tilelang.ascend.language import simd as S
 
+from sglang.srt.hardware_backend.npu.dsv41_engram_layout import ENGRAM_HC_MULT
 from sglang.srt.hardware_backend.npu.prefill_workspace import (
     PREFILL_WORKSPACE_TILE_ROWS,
 )
 
 
-# Both kernels split one token's HC copies across tasks.
+# Each kernel task handles two of a token's HC copies.
 _HC_COPIES_PER_TASK = 2
-# On Ascend 950DT, one 256-byte vector holds 64 FP32 values.
+# The 950DT SIMD register holds 256 bytes, or 64 FP32 values.
 _FP32_VECTOR_LANES = 64
-# Reserve one 32-byte UB block for the FP32 gates of a token.
+# One 32-byte UB block holds the FP32 gates for one token.
 _FP32_VALUES_PER_UB_BLOCK = 8
 
 
 @tilelang.jit
-def _pointwise(dim: int, num_cores: int, hc_mult: int, write_residual: bool):
+def _pointwise(dim: int, num_cores: int, write_residual: bool):
     # TileLang specializes this kernel at compile time. The FP32 path writes
     # (hidden * weight) * key. The BF16 path writes hidden + gate * value,
     # rounding the multiply and add separately, as in the eager gate.
     rows = T.dynamic("rows")
-    copies_per_task = _HC_COPIES_PER_TASK
-    groups = hc_mult // copies_per_task
+    # A head here is one HC copy, as defined by the Engram layout.
+    heads = ENGRAM_HC_MULT
+    heads_per_task = _HC_COPIES_PER_TASK
+    groups = heads // heads_per_task
     vector_width = _FP32_VECTOR_LANES
     out_dtype = T.bfloat16 if write_residual else T.float32
-    operand_shape = (rows, hc_mult) if write_residual else (hc_mult, dim)
+    operand_shape = (rows, heads) if write_residual else (heads, dim)
     gate_buffer_elements = _FP32_VALUES_PER_UB_BLOCK
 
     @T.prim_func
     def engram_pointwise(
-        hidden: T.Tensor[(rows, hc_mult, dim), T.bfloat16],
-        kv: T.Tensor[(rows, hc_mult + 1, dim), T.bfloat16],
+        hidden: T.Tensor[(rows, heads, dim), T.bfloat16],
+        kv: T.Tensor[(rows, heads + 1, dim), T.bfloat16],
         operand: T.Tensor[operand_shape, T.float32],
-        output: T.Tensor[(rows, hc_mult, dim), out_dtype],
+        output: T.Tensor[(rows, heads, dim), out_dtype],
     ):
         with T.Kernel(num_cores) as core:
-            x_ub = T.alloc_shared((copies_per_task, dim), T.bfloat16)
+            x_ub = T.alloc_shared((heads_per_task, dim), T.bfloat16)
             right_ub = T.alloc_shared(
-                (1 if write_residual else copies_per_task, dim), T.bfloat16
+                (1 if write_residual else heads_per_task, dim), T.bfloat16
             )
-            out_ub = T.alloc_shared((copies_per_task, dim), out_dtype)
+            out_ub = T.alloc_shared((heads_per_task, dim), out_dtype)
             if write_residual:
                 gates_ub = T.alloc_shared((gate_buffer_elements,), T.float32)
-                # Double-buffer the row inputs and outputs for the pipeline.
                 T.annotate_buffer_versions(
                     {x_ub: 2, right_ub: 2, out_ub: 2, gates_ub: 2}
                 )
             else:
-                weight_ub = T.alloc_shared((copies_per_task, dim), T.float32)
+                weight_ub = T.alloc_shared((heads_per_task, dim), T.float32)
                 T.annotate_buffer_versions({x_ub: 2, right_ub: 2, out_ub: 2})
-                core_copy_start = (core % groups) * copies_per_task
-                T.copy(
-                    operand[core_copy_start : core_copy_start + copies_per_task, :],
-                    weight_ub,
-                )
+                core_head = (core % groups) * heads_per_task
+                T.copy(operand[core_head : core_head + heads_per_task, :], weight_ub)
 
             for row, group in T.Persistent(
                 [rows, groups],
@@ -68,58 +67,59 @@ def _pointwise(dim: int, num_cores: int, hc_mult: int, write_residual: bool):
                 group_size=groups,
                 num_stages=2,
             ):
-                start = group * copies_per_task
-                T.copy(hidden[row, start : start + copies_per_task, :], x_ub)
+                start = group * heads_per_task
+                T.copy(hidden[row, start : start + heads_per_task, :], x_ub)
                 if write_residual:
-                    T.copy(kv[row, hc_mult, :], right_ub[0, :])
-                    T.copy(operand[row, :], gates_ub[:hc_mult])
+                    T.copy(kv[row, heads, :], right_ub[0, :])
+                    T.copy(operand[row, :], gates_ub[:heads])
                 else:
-                    T.copy(kv[row, start : start + copies_per_task, :], right_ub)
+                    T.copy(kv[row, start : start + heads_per_task, :], right_ub)
 
                 with T.SimdVF():
                     if write_residual:
-                        gates = S.alloc_local((copies_per_task,), T.float32)
-                        for copy in T.unroll(copies_per_task, explicit=True):
-                            gates[copy] = S.vld(gates_ub[start + copy], dist="BRC_B32")
+                        gates = S.alloc_local((heads_per_task,), T.float32)
+                        for head in T.unroll(heads_per_task, explicit=True):
+                            gates[head] = S.vld(gates_ub[start + head], dist="BRC_B32")
                     for chunk in T.serial(dim // vector_width):
                         offset = chunk * vector_width
-                        for copy in T.unroll(copies_per_task, explicit=True):
-                            x = load_f32(x_ub[copy, offset])
+                        for head in T.unroll(heads_per_task, explicit=True):
+                            x = load_f32(x_ub[head, offset])
                             if write_residual:
                                 val = load_f32(right_ub[0, offset])
-                                product = S.vmul(val, gates[copy])
+                                product = S.vmul(val, gates[head])
                                 result = S.vadd(x, product)
                                 S.vsts(
-                                    out_ub[copy, offset],
+                                    out_ub[head, offset],
                                     S.vcvt(result, T.bfloat16),
                                     dist="PK_B32",
                                 )
                             else:
-                                key = load_f32(right_ub[copy, offset])
-                                weighted = S.vmul(x, S.vld(weight_ub[copy, offset]))
-                                S.vsts(out_ub[copy, offset], S.vmul(weighted, key))
-                T.copy(out_ub, output[row, start : start + copies_per_task, :])
+                                key = load_f32(right_ub[head, offset])
+                                weighted = S.vmul(x, S.vld(weight_ub[head, offset]))
+                                S.vsts(out_ub[head, offset], S.vmul(weighted, key))
+                T.copy(out_ub, output[row, start : start + heads_per_task, :])
 
     return engram_pointwise
 
 
 @tilelang.jit
-def _square(dim: int, num_cores: int, hc_mult: int, input_has_value: bool):
-    # The KV input carries the shared value after its keys. Square only the keys.
-    input_copies = hc_mult + 1 if input_has_value else hc_mult
+def _square(dim: int, num_cores: int, input_heads: int):
+    # The KV input carries the shared value after its HC keys. Square only the keys.
     rows = T.dynamic("rows")
-    copies_per_task = _HC_COPIES_PER_TASK
-    groups = hc_mult // copies_per_task
+    # A head here is one HC copy, as defined by the Engram layout.
+    heads = ENGRAM_HC_MULT
+    heads_per_task = _HC_COPIES_PER_TASK
+    groups = heads // heads_per_task
     vector_width = _FP32_VECTOR_LANES
 
     @T.prim_func
     def engram_pointwise_square(
-        operand: T.Tensor[(rows, input_copies, dim), T.bfloat16],
-        output: T.Tensor[(rows, hc_mult, dim), T.float32],
+        operand: T.Tensor[(rows, input_heads, dim), T.bfloat16],
+        output: T.Tensor[(rows, heads, dim), T.float32],
     ):
         with T.Kernel(num_cores) as core:
-            input_ub = T.alloc_shared((copies_per_task, dim), T.bfloat16)
-            output_ub = T.alloc_shared((copies_per_task, dim), T.float32)
+            input_ub = T.alloc_shared((heads_per_task, dim), T.bfloat16)
+            output_ub = T.alloc_shared((heads_per_task, dim), T.float32)
             T.annotate_buffer_versions({input_ub: 2, output_ub: 2})
             for row, group in T.Persistent(
                 [rows, groups],
@@ -128,18 +128,18 @@ def _square(dim: int, num_cores: int, hc_mult: int, input_has_value: bool):
                 group_size=groups,
                 num_stages=2,
             ):
-                copy_start = group * copies_per_task
+                head_start = group * heads_per_task
                 T.copy(
-                    operand[row, copy_start : copy_start + copies_per_task, :], input_ub
+                    operand[row, head_start : head_start + heads_per_task, :], input_ub
                 )
                 with T.SimdVF():
                     for chunk in T.serial(dim // vector_width):
                         offset = chunk * vector_width
-                        for copy in T.unroll(copies_per_task, explicit=True):
-                            value = load_f32(input_ub[copy, offset])
-                            S.vsts(output_ub[copy, offset], S.vmul(value, value))
+                        for head in T.unroll(heads_per_task, explicit=True):
+                            value = load_f32(input_ub[head, offset])
+                            S.vsts(output_ub[head, offset], S.vmul(value, value))
                 T.copy(
-                    output_ub, output[row, copy_start : copy_start + copies_per_task, :]
+                    output_ub, output[row, head_start : head_start + heads_per_task, :]
                 )
 
     return engram_pointwise_square
@@ -155,17 +155,17 @@ def prefill_gate(
     image_token_id: int | None,
 ) -> torch.Tensor:
     """Evaluate the eager Engram gate with one reusable FP32 scratch tile."""
-    rows, hc_mult, dim = hidden.shape
+    rows, heads, dim = hidden.shape
     # KV rows contain one key per HC copy followed by the shared value.
-    kv = kv.view(rows, hc_mult + 1, dim)
+    kv = kv.view(rows, heads + 1, dim)
     output = torch.empty_like(hidden)
     tile_rows = PREFILL_WORKSPACE_TILE_ROWS
     fp32_workspace = torch.empty_like(hidden[:tile_rows], dtype=torch.float32)
     num_cores = get_num_vec_cores()
-    square_hidden = _square(dim, num_cores, hc_mult, False)
-    square_keys = _square(dim, num_cores, hc_mult, True)
-    write_weighted_keys = _pointwise(dim, num_cores, hc_mult, False)
-    write_gated_residual = _pointwise(dim, num_cores, hc_mult, True)
+    square_hidden = _square(dim, num_cores, heads)
+    square_keys = _square(dim, num_cores, heads + 1)
+    write_weighted_keys = _pointwise(dim, num_cores, False)
+    write_gated_residual = _pointwise(dim, num_cores, True)
 
     for start in range(0, rows, tile_rows):
         tile = slice(start, start + tile_rows)
