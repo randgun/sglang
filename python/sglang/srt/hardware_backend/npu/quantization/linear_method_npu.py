@@ -303,6 +303,35 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         output_shape = list(input_shape[:-1]) + [output.shape[-1]]
         return output.reshape(output_shape)
 
+    def apply_pre_quantized(
+        self,
+        layer: torch.nn.Module,
+        qx: torch.Tensor,
+        input_scale: torch.Tensor,
+        input_shape: torch.Size,
+    ) -> torch.Tensor:
+        """``apply``'s matmul half for an activation the caller quantized once.
+
+        ``qx``/``input_scale`` must be the pair ``npu_dynamic_mx_quant`` returns
+        for the same flattened bf16 input ``apply`` would have quantized, so the
+        result is bit-identical while two projections share one quantization.
+        """
+        quant_bias = get_linear_bias_fp32(layer, None)
+        e8m0_dtype = _get_float8_e8m0fnu_dtype()
+        output = torch.ops.npu.npu_quant_matmul(
+            qx,
+            layer.weight,
+            layer.weight_scale_inv,
+            scale_dtype=e8m0_dtype,
+            pertoken_scale=input_scale,
+            pertoken_scale_dtype=e8m0_dtype,
+            bias=quant_bias,
+            output_dtype=torch.bfloat16,
+            group_sizes=[1, 1, MXFP8_BLOCK_SIZE],
+        )
+        output_shape = list(input_shape[:-1]) + [output.shape[-1]]
+        return output.reshape(output_shape)
+
 
 def npu_w8a8_mxfp8_linear(
     input: torch.Tensor,
