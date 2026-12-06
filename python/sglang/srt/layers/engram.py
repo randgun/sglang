@@ -1734,6 +1734,8 @@ class EngramEmbedding(nn.Module):
         front of it; ``forward``/``gather`` joins the stream before consuming
         the rows. Only the full-replica host offload path has work to hide.
         """
+        if not envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get():
+            return False
         if self._offload_backend is None or forward_batch is None:
             return False
         if self.staged_by_scheduler or forward_batch.engram_staged_rows is not None:

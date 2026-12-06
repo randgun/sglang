@@ -2228,6 +2228,10 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE = EnvBool(False)
     SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBool(False)
+    # Start NPU MemFabric Engram host-table lookups on a side stream before
+    # layer 0. Off by default: pre-staging every Engram layer holds extra HBM
+    # across the front layers and contends with compute for AIV cores.
+    SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH = EnvBool(False)
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)

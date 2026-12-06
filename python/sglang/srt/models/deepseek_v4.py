@@ -4961,7 +4961,11 @@ class DeepseekV4Model(nn.Module):
                 bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
-        if hash_ids is not None and not is_in_breakable_cuda_graph():
+        if (
+            hash_ids is not None
+            and envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
+            and not is_in_breakable_cuda_graph()
+        ):
             # The Engram tables are read from host DRAM through the offload pool
             # and the lookup only needs the hash ids, which are ready before
             # layer 0. Start every Engram layer's gather on its own stream now;
