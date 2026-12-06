@@ -152,6 +152,8 @@ class _MegaMoEState:
     buffer_capacity: int
     provider: str = "cann"
     low_latency: bool = False
+    tile_count: int = 1
+    tile_cpu_group: Any = None
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -261,6 +263,31 @@ class AscendOpsDispatcher(BaseDispatcher):
             if capacity
         )
 
+        self._deepgemm_tile_cpu_group = None
+        if envs.SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING.get():
+            parallel = get_parallel()
+            # The TP device group is the DeepGEMM communicator. Its host
+            # counterpart must fence the same ordered ranks before buffer reuse.
+            if (
+                self.ep_size != 8
+                or parallel.attn_dp_size != self.ep_size
+                or parallel.attn_cp_size != 1
+                or parallel.attn_tp_size != 1
+                or parallel.attn_dp_rank != self.ep_rank
+            ):
+                raise ValueError(
+                    "DeepGEMM Prefill tiling requires matching DP/EP ranks"
+                )
+            cpu_group = parallel.tp_group.cpu_group
+            if cpu_group is None:
+                raise ValueError("DeepGEMM Prefill tiling requires the TP CPU group")
+            self._deepgemm_tile_cpu_group = cpu_group
+            if self.moe_ascend_ops_config.fused_op_provider != "deepgemm":
+                raise ValueError(
+                    "DeepGEMM Prefill tiling requires the DeepGEMM provider"
+                )
+            self._fused_buffer_capacity = min(self._fused_buffer_capacity, 4096)
+
     def set_quant_config(self, quant_config: dict) -> None:
         """Store quantization settings used by the routing kernels."""
 
@@ -331,12 +358,17 @@ class AscendOpsDispatcher(BaseDispatcher):
         )
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
-        if self.moe_ascend_ops_config.fused_op_provider == "deepgemm" and is_prefill and (
-            dp_rows is None or len(dp_rows) != self.ep_size
+        if (
+            self.moe_ascend_ops_config.fused_op_provider == "deepgemm"
+            and is_prefill
+            and (dp_rows is None or len(dp_rows) != self.ep_size)
         ):
             raise RuntimeError("AscendOps DeepGEMM requires the full DP row counts")
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
-        if self.moe_ascend_ops_config.fused_op_provider == "deepgemm" and not is_prefill:
+        if (
+            self.moe_ascend_ops_config.fused_op_provider == "deepgemm"
+            and not is_prefill
+        ):
             capacity = min(capacity, 4096)
         if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"
@@ -344,6 +376,30 @@ class AscendOpsDispatcher(BaseDispatcher):
                 f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
                 f"per rank, exceeding the MegaMoE capacity of {capacity}"
             )
+        tile_count = 1
+        tile_cpu_group = None
+        if self._deepgemm_tile_cpu_group is not None and is_prefill:
+            max_peer_rows = max(dp_rows)
+            rows_per_tile = self._fused_buffer_capacity
+            # The busiest peer determines the number of launches. A rank
+            # that runs out of rows still serves remote experts in later tiles.
+            if max_peer_rows > rows_per_tile:
+                tile_cpu_group = self._deepgemm_tile_cpu_group
+                if dp_rows[self.ep_rank] != num_tokens or min(dp_rows) < 0:
+                    raise ValueError(
+                        "DeepGEMM Prefill tiling requires unpadded DP row counts"
+                    )
+                if torch.npu.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "DeepGEMM Prefill tiling requires eager execution"
+                    )
+                tile_count = (max_peer_rows + rows_per_tile - 1) // rows_per_tile
+            elif num_tokens > rows_per_tile:
+                raise ValueError(
+                    f"DeepGEMM Prefill rank {self.ep_rank} has {num_tokens} rows, "
+                    f"but DP reports a maximum of {max_peer_rows} for a "
+                    f"{rows_per_tile}-row workspace"
+                )
         return AscendOpsDispatchOutput(
             hidden_states=hidden_states,
             hidden_states_scale=None,
@@ -359,6 +415,8 @@ class AscendOpsDispatcher(BaseDispatcher):
                 buffer_capacity=self._fused_buffer_capacity,
                 provider=self.moe_ascend_ops_config.fused_op_provider,
                 low_latency=not is_prefill,
+                tile_count=tile_count,
+                tile_cpu_group=tile_cpu_group,
             ),
         )
 
