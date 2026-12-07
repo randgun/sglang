@@ -14,9 +14,11 @@
 
 ## 准备和运行
 
-需要 Linux aarch64、8 张同节点 Ascend 950DT、CANN 9.3.0、与驱动匹配的 ATB、Python 3.12、PyTorch/torch-npu 2.13、`sgl-kernel-npu 2026.11.0.post4`、`cannbot-dsl 0.8.0`、cann-shmem、TileLang Ascend，以及 DeepSeek-V4.1-Flash-1017 权重。DeepGEMM 的 host 侧编译可用 CANN Toolkit 附带的 GCC 14.3。
+需要 Linux aarch64、同节点 8 张空闲 Ascend 950DT、CANN 9.3.0、与驱动匹配的 ATB、Python 3.12、PyTorch/torch-npu 2.13、`sgl-kernel-npu 2026.11.0.post4`（更高兼容版本也可按补丁方式适配）、`cannbot-dsl 0.8.0`、cann-shmem、TileLang Ascend，以及 DeepSeek-V4.1-Flash-1017 权重。DeepGEMM 的 host 侧编译优先自动调用 CANN Toolkit 附带的 GCC 14.3。
 
-从含本 PR 的仓库根目录执行。
+### 方式 A：目标机可访问 GitHub
+
+从含本 PR 的仓库根目录执行：
 
 ```bash
 KIT="$PWD/scripts/sglang_cann93_benchmark/repro_950dt_peak"
@@ -31,11 +33,43 @@ bash "$KIT/run.sh" --check
 bash "$KIT/run.sh"
 ```
 
-`build_deps.sh` 构建固定版本的外部 DeepGEMM，并准备 QLI overlay。目录内剩余的两个 `.patch` 是外部依赖的补丁。SGLang 本体直接从当前 checkout 加载。
+### 方式 B：内网机器不通 GitHub（本地电脑打包上传）
 
-`run.sh` 默认运行 16K 和 32K。它先保存所有选中档位的生效参数，再逐档启动。只预检用 `--check`，无需加载模型。可传入 `P8_CPU_LAYOUT` 指定按 NPU0–7 排列的八组连续本地核，组间用分号分隔。未指定时按当前容器可用 CPU 和 `npu-smi` 拓扑分配，每卡 12 核。
+先在有外网的本地电脑上拉取并打好 DeepGEMM 补丁包（不依赖 CANN 或 NPU，只需 `git`、`patch`、`tar`）：
 
-要用同一份开启优化的配置跑全五档，可显式传入 chunk。
+```bash
+KIT="$PWD/scripts/sglang_cann93_benchmark/repro_950dt_peak"
+export REPRO_DEPS=/tmp/repro-deps
+bash "$KIT/build_deps.sh" --fetch-only /tmp/deepgemm-pr138-src.tar.gz
+```
+
+把本 PR 代码目录与 `/tmp/deepgemm-pr138-src.tar.gz` 上传到内网 Ascend 950DT 机器，然后执行：
+
+```bash
+KIT="$PWD/scripts/sglang_cann93_benchmark/repro_950dt_peak"
+export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017
+export CANN_TOOLKIT_ENV=/path/to/cann-9.3.0/set_env.sh
+source "$CANN_TOOLKIT_ENV"
+export REPRO_DEPS="$HOME/.cache/sglang-prefill-950dt/deps"
+export REPRO_RESULTS="$HOME/prefill-950dt-results"
+export DEEPGEMM_SRC=/path/to/deepgemm-pr138-src.tar.gz
+
+bash "$KIT/build_deps.sh"
+bash "$KIT/run.sh" --check
+bash "$KIT/run.sh"
+```
+
+`build_deps.sh` 在已编译完成且通过接口检查时会自动跳过重复编译（需要重编时设 `REPRO_REBUILD_DEEPGEMM=1`）。如果目标机上已预先安装包含 `shared_input` 与 `shared_routed_post_scale` 的兼容 `deep_gemm` 和 `sgl_kernel_npu`，也可跳过 `build_deps.sh`，直接设置 `REPRO_USE_INSTALLED_DEPS=1` 运行 `run.sh`。
+
+### 跨机与 16 卡节点常用选项
+
+- `ASCEND_RT_VISIBLE_DEVICES`：默认 `0,1,2,3,4,5,6,7`，在 16 卡机上可显式设为 `8,9,10,11,12,13,14,15`，空闲卡检查与自动绑核会按所选 8 张卡执行。
+- `P8_CPU_LAYOUT`：未设置时按当前容器可用 CPU 和 `npu-smi` 拓扑为所选 8 卡各分配 12 个连续本地核；显式传入时直接尊重用户设置，不再因拓扑限制或跨 NUMA 强退。
+- `CPATH` / `CPLUS_INCLUDE_PATH`（例如给 bisheng 指定 gcc-11 头文件）：`build_deps.sh` 编译 C++20 扩展时自动隔离这两个变量，`run.sh` 则会自动通过 `BENCH_BISHENG_ENV_JSON` 把它们透传过 `run_sweep.sh`，避免被强制改回 gcc-13。
+- `REPRO_STRICT=1`：开启严格模式（对 `qli.sha256`、`deepgemm.sha256`、包加载路径和拓扑校验强退出；默认仅打印 warning，保证真实能力校验通过即可运行）。
+- `--skip-idle-check` / `--no-verify`：按需跳过启动前空闲卡检查或跑后 `verify.py` 严格口径校验。
+
+`run.sh` 默认运行 16K 和 32K。要用同一套开启优化的配置跑全五档，可显式传入 chunk：
 
 ```bash
 bash "$KIT/run.sh" 2048 4096 8192 16384 32768
