@@ -68,8 +68,8 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     enter_late_layer_dp,
     exit_late_layer_dp,
 )
-from sglang.srt.models.deepseek_v4_mhc import HcState
-from sglang.srt.runtime_context import get_flags, get_parallel
+from sglang.srt.models.deepseek_v4_mhc import HcNormed, HcState
+from sglang.srt.runtime_context import get_flags, get_parallel, get_schedule
 from sglang.srt.utils import is_cuda, is_npu
 
 if TYPE_CHECKING:
@@ -167,6 +167,28 @@ def _flatten_state(state: HcState):
     return leaves, has_pre, rebuild
 
 
+def _flatten_npu_tail_state(state: HcState):
+    """Preserve the eager boundary's normed rows and native mHC coefficients."""
+    leaves, has_pre, rebuild_base = _flatten_state(state)
+    has_normed = isinstance(state.input, HcNormed)
+    has_stats = state.stats is not None
+    num_base = len(leaves)
+    if has_normed:
+        leaves.append(state.input.rows)
+    if has_stats:
+        leaves.extend(state.stats)
+
+    def rebuild(values):
+        result = rebuild_base(values[:num_base])
+        if has_normed:
+            result.input = HcNormed(values[num_base])
+        if has_stats:
+            result.stats = tuple(values[num_base + int(has_normed):])
+        return result
+
+    return leaves, (has_pre, has_normed, has_stats), rebuild
+
+
 class DecoderReplayTail:
     def __init__(
         self,
@@ -262,6 +284,12 @@ class DecoderReplayTail:
             counts = forward_batch.global_num_tokens_cpu
             self.runner.ready(max(counts) if dp and counts else num_tokens)
             return False, None
+        if is_npu():
+            chunk_limit = envs.SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS.get()
+            if chunk_limit > 0:
+                chunk_rows = get_schedule().chunked_prefill_size
+                if chunk_rows is None or chunk_rows > chunk_limit:
+                    return False, None
         if not (tail is not None or (dp and forward_batch.is_extend_in_batch)):
             return False, None
         if forward_batch.dp_spec_prefill_coordination_applied:
@@ -419,7 +447,34 @@ class DecoderReplayTail:
         gather_ids = gather and self._model.late_layer_vl_routing
         if input_ids_global is None:
             input_ids_global = input_ids
-        leaves, has_pre, rebuild = _flatten_state(state)
+        if eager_npu_tail:
+            leaves, state_key, rebuild = _flatten_npu_tail_state(state)
+            if dp_rows is not None:
+                # EP ranks must select the same graph schema for capture/replay.
+                parallel = get_parallel()
+                code = sum(int(present) << i for i, present in enumerate(state_key))
+                schemas = torch.empty(len(dp_rows), dtype=torch.int64)
+                all_gather_single(
+                    schemas,
+                    torch.tensor([code], dtype=torch.int64),
+                    group=parallel.tp_group.cpu_group,
+                )
+                if any(other != code for other in schemas.tolist()):
+                    return self._run_layers_eagerly(
+                        state=state,
+                        positions=positions,
+                        input_ids=input_ids,
+                        input_ids_global=input_ids_global,
+                        forward_batch=forward_batch,
+                        capture_dspark=capture_dspark,
+                        dp_rows=dp_rows,
+                    )
+            if not getattr(self, "_logged_npu_tail_state", False):
+                self._logged_npu_tail_state = True
+                logger.info("NPU tail graph mHC state schema: %s", state_key)
+        else:
+            leaves, has_pre, rebuild = _flatten_state(state)
+            state_key = has_pre
         num_state = len(leaves)
         live = [*leaves, positions, input_ids]
         if not gather:
@@ -476,7 +531,7 @@ class DecoderReplayTail:
             finally:
                 exit_late_layer_dp(batch, saved)
 
-        key = (capture_dspark, has_pre, layout, gather_ids, capture_attention)
+        key = (capture_dspark, state_key, layout, gather_ids, capture_attention)
         if capture_attention:
             backend = get_attn_backend()
 
