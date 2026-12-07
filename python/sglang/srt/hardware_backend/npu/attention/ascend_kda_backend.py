@@ -338,6 +338,14 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         )
         return preactivated_g, beta.float().sigmoid(), None, None
 
+    def forward_megakda_verify(self, layer, forward_batch, raw_hidden, weights):
+        """Opt-in GLM full-fragment verify; returns rank-local [T, hidden]."""
+        from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+            run_megakda_verify,
+        )
+
+        return run_megakda_verify(self, layer, forward_batch, raw_hidden, weights)
+
     def _forward_target_verify(
         self,
         layer: RadixLinearAttention,

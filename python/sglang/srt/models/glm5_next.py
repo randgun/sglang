@@ -608,12 +608,19 @@ class Glm5NextLinearAttention(nn.Module):
         self.attn._k3_fused_decode_args = None
         self._kda_fused_decode_max_tokens = 0
         self._direct_weight_update_error = None
+        # MegaKDA target-verify handoff (env-gated, NPU only): the fused kernel
+        # consumes the raw pre-projection hidden states plus the full weight
+        # bundle, so the projections / o_norm / o_proj below are skipped.
+        self.attn._megakda_weights = None
+        self.attn._megakda_prepared = False
 
     def _prepare_fused_decode(self) -> None:
         """Static inputs of the fused KDA decode kernel, stashed on the attention
         layer for the KDA backend: per-segment transposed fp32 conv weights, dense
         conv bias and fp32 output-norm weight. Rebuilt in place on later weight
         loads, since captured CUDA graphs hold these buffers."""
+        self.attn._megakda_weights = None
+        self.attn._megakda_prepared = False
         layer = self.attn
         seg = self.local_num_heads * self.head_dim
         if (
@@ -715,6 +722,23 @@ class Glm5NextLinearAttention(nn.Module):
 
         gathered_rows = hidden_states.shape[0]
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+
+        # MegaKDA returns rank-local projected hidden states, whereas Radix
+        # returns head output. Call the selected NPU backend directly so the
+        # Radix preallocated-output contract is not bypassed with a wrong shape.
+        if is_npu() and forward_batch.forward_mode.is_target_verify():
+            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+                active_megakda_backend,
+                megakda_verify_eligible,
+            )
+
+            if megakda_verify_eligible(self, forward_batch, hidden_states):
+                output = active_megakda_backend().forward_megakda_verify(
+                    self.attn, forward_batch, hidden_states, self.attn._megakda_weights
+                )
+                return cp_sequence_to_interleave_order(
+                    output, forward_batch, gathered_rows
+                )
 
         if self.do_fuse_qkvbfg:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(

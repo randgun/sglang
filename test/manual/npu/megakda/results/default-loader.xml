@@ -1,0 +1,1 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="0" skipped="0" tests="1" time="3.376" timestamp="2026-12-07T22:43:15.304178+00:00" hostname="localhost.localdomain"><testcase classname="test_verify_adapter" name="test_default_operator_loader" time="0.778" /></testsuite></testsuites>

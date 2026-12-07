@@ -1,0 +1,36 @@
+{
+  "seq_len": 6,
+  "model_batch": 1,
+  "batch": 8,
+  "heads": 12,
+  "hidden_size": 7168,
+  "accuracy_checked": true,
+  "timing": "NPU event interval in ms, includes device gaps from host submission; alternating A/B, state reset excluded",
+  "baseline": "AscendC Conv + Triton gate/KDA + torch projections/epilogue",
+  "samples_ms": {
+    "mega": [
+      2.7194759845733643,
+      1.6120549440383911,
+      3.432957887649536,
+      1.6457769870758057,
+      2.9931530952453613,
+      1.589439034461975,
+      2.975111961364746,
+      1.5942800045013428,
+      2.8973939418792725,
+      1.7242200374603271
+    ],
+    "ascendc": [
+      0.8107460141181946,
+      2.4197819232940674,
+      0.8017719984054565,
+      2.6833720207214355,
+      0.7717700004577637,
+      2.60829496383667,
+      0.7963160276412964,
+      2.55546498298645,
+      0.886243999004364,
+      2.447887897491455
+    ]
+  }
+}
