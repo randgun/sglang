@@ -2,6 +2,8 @@
 
 本目录保存 8× Ascend 950DT 上的两套已实测配置。默认复跑 16K 和 32K。原分支的 benchmark、模型代码和启动默认值保留，2K、4K、8K 可以沿用现有测试脚本。复现脚本只在新建的 worktree 里应用补丁。
 
+`common` 和 `peak-4k` 是两套固定源码。准备哪套 worktree，就用对应的名字启动。建议从加载了 CANN 的新终端开始。复现脚本会固定这轮的开关，并清理常见的 PD 和 profiling 环境覆盖。
+
 | 复现配置 | 每个 DP rank 的 chunk | 平均步时 | 新算 tokens/s/NPU |
 | --- | ---: | ---: | ---: |
 | `common` | 2,048 | 127.41 ms | 16,074.11 |
@@ -36,7 +38,9 @@ bash "$KIT/run.sh" common --check
 bash "$KIT/run.sh" common
 ```
 
-`--check` 校验源码、依赖导入、绑核与生效参数，只输出配置。正式运行前会检查八卡空闲。脚本按 `npu-smi info -t topo -i 0` 和进程 cpuset 为每张卡分配 12 个互不重叠的本地核。可以传自己的 `P8_CPU_LAYOUT`，顺序为 NPU0–7，八组连续核用分号分隔。脚本会校验每组的本地性。端口默认从 39045（Master）和 54100（HCCL）起算，可以通过同名变量 `MASTER_PORT`、`HCCL_IF_BASE_PORT` 指定。
+`--check` 会校验源码、依赖导入、绑核与所有选中档位的生效参数。每档写一份 `check.log`，此时不启动模型 worker。正式运行也先校验所有档位，再逐档确认八卡空闲并运行。
+
+容器需暴露 NPU0–7。脚本按 `npu-smi info -t topo -i 0` 和进程 cpuset 为每卡分配 12 个互不重叠的本地核。也可以用 `P8_CPU_LAYOUT` 提供八组连续核，按 NPU0–7 排列，用分号分隔。端口默认从 Master 39045 和 HCCL 54100 起算，可以用 `MASTER_PORT` 和 `HCCL_IF_BASE_PORT` 指定。
 
 若要用相同代码和环境画五档曲线，显式列出五档。
 
@@ -53,7 +57,9 @@ bash "$KIT/run.sh" peak-4k --check
 bash "$KIT/run.sh" peak-4k
 ```
 
-每点目录含 `command.sh`、`check.log`、`terminal.log`、`result.jsonl`、`verified.json` 和原始八 rank 记录。结果根目录也保存实际 CPU 绑定和环境。比较机器时同时核对 `verified.json` 的缓存计数、测量满步和步时。
+每档的 `command.sh` 记录调用参数，`check.log` 记录展开后的原生离线命令。要复跑请用 `run.sh`，它会先准备隔离环境、依赖和绑核。只有原始结果与八 rank 记录一致，才会生成 `verified.json`。如果压测退出成功但校验失败，可以从 `terminal.log` 和 `raw/` 定位，无需再发一轮请求。
+
+比较机器时，先看 `verified.json` 的真实缓存计数和正式窗口，再看步时和每卡吞吐。`new_tokens_total` 是整轮 1,280 条请求的新算 token 总数，`formal_new_tokens_total` 只计入十个正式满步。
 
 ## 对应源码
 

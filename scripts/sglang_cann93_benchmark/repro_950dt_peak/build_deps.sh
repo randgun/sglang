@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-set -eo pipefail
+set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${ASCEND_HOME_PATH:?source the CANN 9.3 set_env.sh first}"
 : "${REPRO_DEPS:?set REPRO_DEPS to a dependency build directory}"
-deps=$(realpath -m "$REPRO_DEPS")
+deps=$(realpath -m -- "$REPRO_DEPS")
 mkdir -p "$deps"
 
 # Apply the QLI fix in a local overlay. Leave the installed wheel intact.
-installed=$(python3 - <<'PY'
+prepare_qli() (
+    if (cd "$deps" && sha256sum --check --status "$here/qli.sha256"); then
+        return
+    fi
+    if [[ -e "$deps/qli" || -L "$deps/qli" ]]; then
+        echo "Existing QLI overlay in $deps does not match the reference. Use a fresh REPRO_DEPS." >&2
+        exit 2
+    fi
+
+    installed=$(python3 - <<'PY'
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -17,30 +26,38 @@ if spec is None or spec.origin is None:
     raise SystemExit("Install the matching sgl-kernel-npu wheel first.")
 print(Path(spec.origin).resolve().parent)
 PY
-)
-selector=implementation/cannbot-dsl/indexer/quant_lightning_indexer.py
-qli="$deps/qli/sgl_kernel_npu"
-patched=264c853de8c2a933abc4da5fbd2240165343a04cb0f881cbe034df63b35e97cb
-stock=9f521cb2671de55306c9dba29676f40bf268c44c663617f9152697715ea098c7
-mkdir -p "$deps/qli"
-if ! printf '%s  %s\n' "$patched" "$qli/$selector" | sha256sum --check --status; then
-    staged=$(mktemp "$deps/qli/selector.XXXXXX")
-    trap 'rm -f -- "$staged"' EXIT
-    if printf '%s  %s\n' "$patched" "$installed/$selector" | sha256sum --check --status; then
-        cp "$installed/$selector" "$staged"
-    else
-        printf '%s  %s\n' "$stock" "$installed/$selector" | sha256sum --check
-        patch --batch --output="$staged" "$installed/$selector" "$here/qli-dma-seed.patch"
+    )
+    # Stage the whole overlay first, so a failed patch cannot leave behind
+    # a half-prepared qli/ tree. Files other than the selector stay symlinked.
+    staging=$(mktemp -d "$deps/qli-stage.XXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    selector=sgl_kernel_npu/implementation/cannbot-dsl/indexer/quant_lightning_indexer.py
+    stock=9f521cb2671de55306c9dba29676f40bf268c44c663617f9152697715ea098c7
+    mkdir -p "$staging/qli"
+    cp -as -- "$installed" "$staging/qli/sgl_kernel_npu"
+    staged=$(mktemp "$staging/selector.XXXXXX")
+    if ! (cd "$staging" && sha256sum --check --status "$here/qli.sha256"); then
+        original="$installed/${selector#sgl_kernel_npu/}"
+        printf '%s  %s\n' "$stock" "$original" | sha256sum --check ||
+            { echo 'QLI selector bytes differ from the supported sgl-kernel-npu build.' >&2; exit 2; }
+        patch --batch --forward --output="$staged" "$original" "$here/qli-dma-seed.patch"
+        mv -f -- "$staged" "$staging/qli/$selector"
     fi
-    printf '%s  %s\n' "$patched" "$staged" | sha256sum --check
-    [[ -e "$qli" ]] || cp -as "$installed" "$qli"
-    mv -f -- "$staged" "$qli/$selector"
-fi
+    (cd "$staging" && sha256sum --check "$here/qli.sha256")
+    mv -T -- "$staging/qli" "$deps/qli"
+)
+
+prepare_qli
 
 vendor="$deps/deepgemm"
 revision=fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7
 if [[ ! -e "$vendor" ]]; then
     git init -q "$vendor"
+fi
+[[ -d "$vendor/.git" ]] ||
+    { echo "Expected a dedicated DeepGEMM checkout in $vendor." >&2; exit 2; }
+# Retry a failed fetch in the same dependency directory.
+if ! git -C "$vendor" rev-parse --verify HEAD >/dev/null 2>&1; then
     git -C "$vendor" fetch --depth 1 https://github.com/deepseek-ai/DeepGEMM-Ascend.git "$revision"
     git -C "$vendor" checkout -q --detach FETCH_HEAD
 fi
@@ -51,7 +68,11 @@ if ! git -C "$vendor" apply --reverse --check "$here/deepgemm-runtime.patch" 2>/
     git -C "$vendor" apply --check "$here/deepgemm-runtime.patch"
     git -C "$vendor" apply "$here/deepgemm-runtime.patch"
 fi
-cp "$here/deepjit-exception.hpp" "$vendor/third-party/deep-jit/include/deep_jit/utils/exception.hpp"
+jit_header="$vendor/third-party/deep-jit/include/deep_jit/utils/exception.hpp"
+# Keep the mtime on reruns so an unchanged header doesn't rebuild the host extension.
+if ! cmp -s "$here/deepjit-exception.hpp" "$jit_header"; then
+    cp -- "$here/deepjit-exception.hpp" "$jit_header"
+fi
 
 cd "$vendor"
 sha256sum --quiet -c "$here/deepgemm.sha256"
@@ -62,7 +83,10 @@ if [[ -x "$sdk/bin/aarch64-target-linux-gnu-g++" && -z ${CXX:-} ]]; then
     export CC="$sdk/bin/aarch64-target-linux-gnu-gcc"
     export CXX="$sdk/bin/aarch64-target-linux-gnu-g++"
 fi
-"${CXX:-c++}" --version | head -n 1
-printf '#include <format>\n' | "${CXX:-c++}" -std=c++20 -x c++ -fsyntax-only -
+"${CXX:-c++}" --version | sed -n '1p'
+if ! printf '#include <format>\n' | env -u CPATH -u CPLUS_INCLUDE_PATH "${CXX:-c++}" -std=c++20 -x c++ -fsyntax-only -; then
+    echo 'DeepGEMM host build requires a C++20 compiler with <format>. Set CC and CXX or use the CANN SDK compiler.' >&2
+    exit 2
+fi
 env -u CPATH -u CPLUS_INCLUDE_PATH DG_USE_LOCAL_VERSION=0 DG_SKIP_BUILD=0 \
     MAX_JOBS="${MAX_JOBS:-2}" python3 setup.py build_ext --inplace
