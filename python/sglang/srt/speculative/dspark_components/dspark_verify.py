@@ -751,9 +751,9 @@ class DsparkVerifyEpilogue:
             out_cache_loc=forward_batch.out_cache_loc,
             positions=forward_batch.positions,
         )
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        )
+        # Device-agnostic: torch.cuda.is_current_stream_capturing() is False during
+        # an NPU capture, so the sampling-accept graph would never find static_io.
+        capturing = torch.get_device_module().is_current_stream_capturing()
         if capturing:
             self.static_io[bs] = io
         committed_engram = self.run_static(
@@ -950,7 +950,7 @@ class DsparkVerifyEpilogue:
             return
         if self.future_relay is None:
             assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                torch.get_device_module().is_current_stream_capturing()
             ), "the future relay is built at a warmup, before capture"
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],

@@ -549,7 +549,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             if (
                 envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
                 and static_epilogue_supported
-                and is_cuda()
+                and (is_cuda() or _is_npu)
             ):
                 self._sampling_accept_graph = DsparkSamplingAcceptGraph(
                     epilogue=self._verify_epilogue,
@@ -1309,7 +1309,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                     bs, simulate_bonus_sampling_info.temperatures[:bs]
                 )
             region_accept = self._sampling_accept_graph.run(
-                bs=bs, target_logits=target_logits
+                bs=bs,
+                target_logits=target_logits,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
             )
         # The accept and its commits ran in a graph: the verify graph's fold or the
         # sampling-accept region replayed right after it.
@@ -1469,7 +1472,21 @@ class DSparkWorkerV2(BaseSpecWorker):
             and self._verify_planner.mode_value == "static"
             and sampling_info is not None
             and not sampling_info.is_any_greedy
-            and not need_truncated_sampling(sampling_info)
+            # Plain sampling always qualifies. On NPU a top-k / top-p batch also
+            # qualifies: top-k needs the fused npu_top_k_top_p op (top_k <= 1024),
+            # while top-p alone uses that op without a top-k bound. min-p is not
+            # applied by the region, so it stays eager.
+            and (
+                not need_truncated_sampling(sampling_info)
+                or (
+                    _is_npu
+                    and not sampling_info.need_min_p_sampling
+                    and (
+                        not sampling_info.need_top_k_sampling
+                        or sampling_info.npu_top_k_top_p_eligible
+                    )
+                )
+            )
             and verify_logits_adjustments_are_noop(
                 sampling_info, has_grammar=batch.has_grammar
             )

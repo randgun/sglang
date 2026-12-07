@@ -90,10 +90,15 @@ def _dflash_npu_top_k_top_p_renorm_prob(
         if top_ks is not None
         else None
     )
-    if npu_top_ks is not None and not bool(
-        torch.all((npu_top_ks >= 1) & (npu_top_ks <= 1024)).item()
-    ):
-        return None
+    if npu_top_ks is not None:
+        # The range guard is a host `.item()`, which cannot run inside a capture.
+        # The graph caller validates the same range up front
+        # (SamplingBatchInfo.npu_top_k_top_p_eligible), so only check when eager.
+        capturing = torch.get_device_module().is_current_stream_capturing()
+        if not capturing and not bool(
+            torch.all((npu_top_ks >= 1) & (npu_top_ks <= 1024)).item()
+        ):
+            return None
     filtered_logits = torch_npu.npu_top_k_top_p(logits, npu_top_ps, npu_top_ks)
     return filtered_logits.softmax(dim=-1)
 
