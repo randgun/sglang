@@ -850,8 +850,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             main_x=main_x,
             wkv_linears=[stage.self_attn.wkv for stage in self.stages],
             # The FlashMLA writer reads an explicit KV row stride, so views are fine.
+            # The fused commit kernel stacks the stages, so NPU views are fine too.
             allow_strided_output=(
-                get_platform().is_blackwell
+                (get_platform().is_blackwell or _is_npu)
                 and not is_unified_kv_triton()
                 and not pool.uniform_fp8
             ),
