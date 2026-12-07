@@ -23,6 +23,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     ForwardMetadata,
 )
+from sglang.srt.hardware_backend.npu.attention.dsv41_fusion import fused_ready
 from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     MAX_PREFILL_GRAPH_REQS,
     Dsv4PrefillGraphMetadata,
@@ -192,6 +193,50 @@ def _dsv41_mqsmla_ops():
         mixed_quant_sparse_flash_mla_dsl=mixed_quant_sparse_flash_mla_dsl,
         mixed_quant_sparse_flash_mla_metadata_dsl=mixed_quant_sparse_flash_mla_metadata_dsl,
     )
+
+
+def _fill_window_buffers_torch(
+    *,
+    positions: torch.Tensor,
+    live_mask: Optional[torch.Tensor],
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    floor: Optional[torch.Tensor] = None,
+) -> None:
+    """Elementwise fallback for buffers the fused kernel cannot address."""
+    topk = int(indices.shape[-1])
+    offsets = torch.arange(topk, dtype=positions.dtype, device=positions.device)
+    valid_len = torch.clamp(positions + 1, max=topk)
+    window_start = positions - valid_len + 1
+    if floor is not None:
+        # Bounded replay: rows older than one window back have no late-layer
+        # SWA KV, so the window is floored at seq_len - SWA_WINDOW.
+        window_start = torch.maximum(
+            window_start, floor.reshape(-1).to(window_start.dtype)
+        )
+        valid_len = torch.clamp(positions - window_start + 1, min=0)
+    if live_mask is not None:
+        valid_len = torch.where(live_mask, valid_len, torch.zeros_like(valid_len))
+    ids = window_start.unsqueeze(1) + offsets.unsqueeze(0)
+    valid = offsets.unsqueeze(0) < valid_len.unsqueeze(1)
+    ids = torch.where(valid, ids, ids.new_full((), -1))
+    indices.copy_(ids.unsqueeze(1).to(torch.int32))
+    lengths.copy_(valid_len.to(torch.int32).unsqueeze(1))
+
+
+def _fill_cmp_lengths_torch(
+    *,
+    positions: torch.Tensor,
+    live_mask: Optional[torch.Tensor],
+    dst: torch.Tensor,
+    ratio: int,
+    index_topk: int,
+) -> None:
+    """Elementwise fallback for one ratio's compressed top-k length buffer."""
+    lens = ((positions + 1) // ratio).clamp_max(index_topk)
+    if live_mask is not None:
+        lens = torch.where(live_mask, lens, torch.zeros_like(lens))
+    dst.copy_(lens.to(torch.int32).view(-1, 1))
 
 
 def _dsv41_flashmla_failfast() -> None:
@@ -2578,24 +2623,21 @@ class LowRatioCompressAscendBackendMixin:
                 f"indices={tuple(indices.shape)} lengths={tuple(lengths.shape)} "
                 f"positions={t}"
             )
-        topk = int(indices.shape[-1])
-        offsets = torch.arange(topk, dtype=positions.dtype, device=positions.device)
-        valid_len = torch.clamp(positions + 1, max=topk)
-        window_start = positions - valid_len + 1
-        if floor is not None:
-            # Bounded replay: rows older than one window back have no late-layer
-            # SWA KV, so the window is floored at seq_len - SWA_WINDOW.
-            window_start = torch.maximum(
-                window_start, floor.reshape(-1).to(window_start.dtype)
+        if fused_ready():
+            from sglang.srt.hardware_backend.npu.attention.dsv41_win_meta import (
+                fill_window_metadata,
             )
-            valid_len = torch.clamp(positions - window_start + 1, min=0)
-        if live_mask is not None:
-            valid_len = torch.where(live_mask, valid_len, torch.zeros_like(valid_len))
-        ids = window_start.unsqueeze(1) + offsets.unsqueeze(0)
-        valid = offsets.unsqueeze(0) < valid_len.unsqueeze(1)
-        ids = torch.where(valid, ids, ids.new_full((), -1))
-        indices.copy_(ids.unsqueeze(1).to(torch.int32))
-        lengths.copy_(valid_len.to(torch.int32).unsqueeze(1))
+
+            fill_window_metadata(positions, live_mask, indices, lengths, floor)
+            return
+        # Capture keeps the elementwise chain: see dsv41_fusion.fused_ready.
+        _fill_window_buffers_torch(
+            positions=positions,
+            live_mask=live_mask,
+            indices=indices,
+            lengths=lengths,
+            floor=floor,
+        )
 
     def _dsv41_cmp_topk_length(self, forward_batch: ForwardBatch, ratio: int):
         """Per-query valid compressed top-k length, ``min((p+1)//ratio, index_topk)``."""
@@ -2633,10 +2675,23 @@ class LowRatioCompressAscendBackendMixin:
                 "DSV4.1 compressed length capacity mismatch: "
                 f"dst={tuple(dst.shape)} positions={positions.numel()}"
             )
-        lens = ((positions + 1) // ratio).clamp_max(int(self._dsv4_index_topk))
-        if live_mask is not None:
-            lens = torch.where(live_mask, lens, torch.zeros_like(lens))
-        dst.copy_(lens.to(torch.int32).view(-1, 1))
+        if fused_ready():
+            from sglang.srt.hardware_backend.npu.attention.dsv41_win_meta import (
+                fill_cmp_lengths,
+            )
+
+            fill_cmp_lengths(
+                positions, live_mask, dst, ratio, int(self._dsv4_index_topk)
+            )
+            return
+        # Capture keeps the elementwise chain: see dsv41_fusion.fused_ready.
+        _fill_cmp_lengths_torch(
+            positions=positions,
+            live_mask=live_mask,
+            dst=dst,
+            ratio=ratio,
+            index_topk=int(self._dsv4_index_topk),
+        )
 
     def _dsv41_attention_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
         """Prepare per-row geometry and dispatch tables for the active attention ABI."""

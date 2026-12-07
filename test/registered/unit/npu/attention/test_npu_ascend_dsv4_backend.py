@@ -64,6 +64,8 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     DeepseekV4AscendAttnBackend,
     DeepseekV4AscendMultiStepDraftBackend,
     _apply_hadamard,
+    _fill_cmp_lengths_torch,
+    _fill_window_buffers_torch,
     _get_kv_indices,
     _sparse_attn_kv_quant_kwargs,
     _sparse_attn_ops,
@@ -1199,6 +1201,177 @@ class TestMirrorlessReplayWidthHint(unittest.TestCase):
 
     def test_swa_refresh_without_hint_copies_full_width(self):
         self.assertEqual(self._swa_refresh_copied_width(None), 8)
+
+
+def _npu_device_available() -> bool:
+    npu = getattr(torch, "npu", None)
+    return bool(npu is not None and npu.is_available())
+
+
+@unittest.skipUnless(_npu_device_available(), "requires an Ascend NPU device")
+class TestFusedMetadataBuilders(unittest.TestCase):
+    """The fused builders must match the torch chains bit for bit."""
+
+    def _window_buffers(
+        self, *, positions, live_mask, floor, topk, fused, strided=False
+    ):
+        t = int(positions.numel())
+        if strided:
+            # Padded views: row stride 2*topk while the innermost dim stays dense.
+            # The kernel takes the row stride as an argument, so these must not
+            # fall back to the elementwise chain.
+            big = torch.full(
+                (t, 2, topk), 12345, dtype=torch.int32, device=positions.device
+            )
+            indices = big[:, 0:1, :]
+            big_len = torch.full(
+                (t, 2), 12345, dtype=torch.int32, device=positions.device
+            )
+            lengths = big_len[:, 0:1]
+        else:
+            indices = torch.full(
+                (t, 1, topk), 12345, dtype=torch.int32, device=positions.device
+            )
+            lengths = torch.full(
+                (t, 1), 12345, dtype=torch.int32, device=positions.device
+            )
+        if fused:
+            # Default path: the fused kernel.
+            DeepseekV4AscendAttnBackend._dsv41_fill_window_buffers(
+                positions=positions,
+                live_mask=live_mask,
+                indices=indices,
+                lengths=lengths,
+                floor=floor,
+            )
+        else:
+            # Reference: the elementwise chain the fused kernel replaced.
+            _fill_window_buffers_torch(
+                positions=positions,
+                live_mask=live_mask,
+                indices=indices,
+                lengths=lengths,
+                floor=floor,
+            )
+        return indices, lengths
+
+    def test_window_buffers_match_torch(self):
+        torch.manual_seed(0)
+        # topk below/above the block size, plus a non power of two width.
+        for t, topk in ((8, 64), (3, 1000), (16, 4096)):
+            for has_live in (False, True):
+                for has_floor in (False, True):
+                    positions = torch.randint(
+                        0, 200, (t,), dtype=torch.int64, device="npu"
+                    )
+                    live_mask = (
+                        torch.randint(0, 2, (t,), dtype=torch.bool, device="npu")
+                        if has_live
+                        else None
+                    )
+                    floor = (
+                        torch.randint(0, 50, (t,), dtype=torch.int64, device="npu")
+                        if has_floor
+                        else None
+                    )
+                    ref = self._window_buffers(
+                        positions=positions,
+                        live_mask=live_mask,
+                        floor=floor,
+                        topk=topk,
+                        fused=False,
+                    )
+                    got = self._window_buffers(
+                        positions=positions,
+                        live_mask=live_mask,
+                        floor=floor,
+                        topk=topk,
+                        fused=True,
+                    )
+                    shape = f"t={t} topk={topk} live={has_live} floor={has_floor}"
+                    self.assertTrue(torch.equal(ref[0], got[0]), f"indices {shape}")
+                    self.assertTrue(torch.equal(ref[1], got[1]), f"lengths {shape}")
+
+    def test_cmp_lengths_match_torch(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        backend._dsv4_index_topk = 512
+        torch.manual_seed(0)
+        for t in (1, 7, 64):
+            for ratio in (1, 2):
+                for has_live in (False, True):
+                    positions = torch.randint(
+                        0, 300, (t,), dtype=torch.int64, device="npu"
+                    )
+                    live_mask = (
+                        torch.randint(0, 2, (t,), dtype=torch.bool, device="npu")
+                        if has_live
+                        else None
+                    )
+                    ref = torch.full((t, 1), 12345, dtype=torch.int32, device="npu")
+                    got = torch.full((t, 1), 12345, dtype=torch.int32, device="npu")
+                    _fill_cmp_lengths_torch(
+                        positions=positions,
+                        live_mask=live_mask,
+                        dst=ref,
+                        ratio=ratio,
+                        index_topk=512,
+                    )
+                    backend._dsv41_fill_cmp_lengths(
+                        positions=positions,
+                        live_mask=live_mask,
+                        dst=got,
+                        ratio=ratio,
+                    )
+                    self.assertTrue(
+                        torch.equal(ref, got),
+                        f"cmp lengths t={t} ratio={ratio} live={has_live}",
+                    )
+
+    def test_window_buffers_accept_strided_rows(self):
+        """A padded [rows, 2, TOPK] view must produce the same table as dense."""
+        torch.manual_seed(0)
+        for t, topk in ((8, 64), (5, 1000)):
+            positions = torch.randint(0, 200, (t,), dtype=torch.int64, device="npu")
+            live_mask = torch.randint(0, 2, (t,), dtype=torch.bool, device="npu")
+            floor = torch.randint(0, 50, (t,), dtype=torch.int64, device="npu")
+            ref = self._window_buffers(
+                positions=positions,
+                live_mask=live_mask,
+                floor=floor,
+                topk=topk,
+                fused=False,
+            )
+            got = self._window_buffers(
+                positions=positions,
+                live_mask=live_mask,
+                floor=floor,
+                topk=topk,
+                fused=True,
+                strided=True,
+            )
+            self.assertTrue(torch.equal(ref[0], got[0]), f"strided indices t={t}")
+            self.assertTrue(torch.equal(ref[1], got[1]), f"strided lengths t={t}")
+
+    def test_cmp_lengths_accept_strided_dst(self):
+        """A padded [rows, 2] destination is written through its row stride."""
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        backend._dsv4_index_topk = 512
+        torch.manual_seed(0)
+        t = 16
+        positions = torch.randint(0, 300, (t,), dtype=torch.int64, device="npu")
+        live_mask = torch.randint(0, 2, (t,), dtype=torch.bool, device="npu")
+        ref = torch.full((t, 1), 12345, dtype=torch.int32, device="npu")
+        _fill_cmp_lengths_torch(
+            positions=positions, live_mask=live_mask, dst=ref, ratio=2, index_topk=512
+        )
+        big = torch.full((t, 2), 12345, dtype=torch.int32, device="npu")
+        got = big[:, 0:1]
+        backend._dsv41_fill_cmp_lengths(
+            positions=positions, live_mask=live_mask, dst=got, ratio=2
+        )
+        self.assertTrue(torch.equal(ref, got), "strided dst")
+        # The padding column must stay untouched.
+        self.assertTrue(bool((big[:, 1] == 12345).all()))
 
 
 if __name__ == "__main__":
