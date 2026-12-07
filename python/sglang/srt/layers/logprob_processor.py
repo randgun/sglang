@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, List, Optional, Tuple
 import numpy as np
 import torch
 
+from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     is_symmetric_memory_enabled,
 )
@@ -109,7 +110,9 @@ def get_top_logprobs_raw(
     no_copy_to_cpu: bool = False,
 ):
     max_k = max(top_logprobs_nums)
-    values, indices = logprobs.topk(max_k, dim=-1)
+    # Row-wise top-k over the full vocabulary: on NPU this is DeepSelect's
+    # radix select instead of the aclnn TopKV2 kernel.
+    values, indices = radix_topk(logprobs, max_k)
     if not no_copy_to_cpu:
         values = values.tolist()
         indices = indices.tolist()
