@@ -30,6 +30,7 @@ def _window_layout_queries(
     PS: tl.constexpr,
     FS: tl.constexpr,
     HAS_FLOOR: tl.constexpr,
+    EMIT_WRITE: tl.constexpr,
     R: tl.constexpr,
     W: tl.constexpr,
 ):
@@ -59,7 +60,8 @@ def _window_layout_queries(
     )
     tl.store(OutReq + row, req, row < PAD)
     tl.store(OutPos + row, pos, row < PAD)
-    tl.store(Write + row, HISTORY + row, row < PAD)
+    if EMIT_WRITE:
+        tl.store(Write + row, HISTORY + row, row < PAD)
     tl.store(Lengths + row, tl.sum(valid.to(tl.int32), 1), row < PAD)
     tl.store(Commit + row, live & ((last - row) < CAPACITY), row < PAD)
 
@@ -123,6 +125,7 @@ def build_window_layout(
     floor,
     num_groups,
     padded_rows,
+    emit_write_loc=True,
 ):
     n = pos.numel()
     padded = max(n, padded_rows or n)
@@ -134,7 +137,9 @@ def build_window_layout(
         return torch.empty(shape, dtype=dtype, device=device)
 
     out_req, out_pos = empty(padded), empty(padded)
-    write = empty(padded, torch.int32)
+    # The A3 split (bf16) layout overwrites write_loc with its own ring mapping,
+    # so its caller can skip the allocation and the store entirely.
+    write = empty(padded, torch.int32) if emit_write_loc else empty(0, torch.int32)
     indices = empty((padded, window), torch.int32)
     lengths = empty(padded, torch.int32)
     commit = empty(padded, torch.bool)
@@ -166,6 +171,7 @@ def build_window_layout(
         capacity,
         *strides,
         floor is not None,
+        emit_write_loc,
         4,
         triton.next_power_of_2(window),
         num_warps=4,

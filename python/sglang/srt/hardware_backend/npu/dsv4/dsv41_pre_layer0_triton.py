@@ -1,8 +1,23 @@
-"""Fuse V4.1 window indices and compressed lengths into one Ascend kernel."""
+"""Fused Ascend Triton kernels for DeepSeek-V4.1 Pre-Layer-0 metadata preparation.
+
+Replaces two eager ACLNN operator chains on MQSMLA prefill:
+
+1. ``fill_window_and_cmp_lengths_npu`` fuses ``_dsv41_fill_window_buffers``,
+   ``_dsv41_fill_cmp_lengths`` (for active ratios in ``{1, 2}``), and the
+   unclamped ``(pos + 1) // ratio`` lengths consumed by DeepInfer's
+   ``prefill_topk`` into a single unit-stride AIV kernel (~25+ ops -> 1 launch).
+2. ``fill_prefill_low_ratio_rows_npu`` replaces ``_build_low_ratio_compress_metadata``
+   (including ``2x _stable_compact_1d`` with ``Cumsum + ScatterAdd + ReduceSum``)
+   plus Group 2's ``compressed_batch_mapping`` with a single closed-form
+   unit-stride AIV kernel (~45 ops -> 1 launch).
+
+All stores use contiguous unit-stride global memory writes so ``triton-ascend``
+lowers every output path to aligned vector MTE3 bursts without scatter atomics.
+"""
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 import triton
@@ -160,3 +175,160 @@ def fill_window_and_cmp_lengths_npu(
         num_warps=4,
     )
     return unclamped
+
+
+@triton.jit
+def _fill_prefill_low_ratio_rows_npu_kernel(
+    pos_ptr,
+    out_loc_ptr,
+    cu_q_ptr,
+    start_p_ptr,
+    cu_comp_ptr,
+    pos_c1_ptr,
+    loc_c1_ptr,
+    pos_c2_ptr,
+    loc_c2_ptr,
+    bmap_c2_ptr,
+    n,
+    bs,
+    search_steps,
+    page_size,
+    total_comp,
+    pad_c2,
+    BLOCK_T: tl.constexpr,
+    BUILD_C1: tl.constexpr,
+    BUILD_C2: tl.constexpr,
+    SINGLE_REQ: tl.constexpr,
+):
+    t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    zero64 = tl.zeros((BLOCK_T,), tl.int64)
+    zero32 = tl.zeros((BLOCK_T,), tl.int32)
+    neg1_32 = zero32 - 1
+
+    if BUILD_C1:
+        tmask = t < n
+        pos = tl.load(pos_ptr + t, mask=tmask, other=0).to(tl.int64)
+        out_loc = tl.load(out_loc_ptr + t, mask=tmask, other=0).to(tl.int64)
+        keep1 = out_loc >= page_size
+        p1 = tl.where(keep1, pos, zero64)
+        l1 = tl.where(keep1, out_loc.to(tl.int32), neg1_32)
+        tl.store(pos_c1_ptr + t, p1, mask=tmask)
+        tl.store(loc_c1_ptr + t, l1, mask=tmask)
+
+    if BUILD_C2:
+        dmask = t < pad_c2
+        live_c2 = t < total_comp
+        if SINGLE_REQ:
+            r = zero32
+            cq = zero64
+            cc = zero64
+            sp = tl.load(start_p_ptr).to(tl.int64) + zero64
+        else:
+            # Resolve owning request r with cu_comp[r] <= d < cu_comp[r + 1].
+            lo = zero32
+            hi = zero32 + bs
+            for _ in range(search_steps):
+                mid = (lo + hi) // 2
+                c_start = tl.load(
+                    cu_comp_ptr + mid, mask=live_c2 & (mid < bs), other=0
+                )
+                right = (mid < bs) & (c_start <= t)
+                lo = tl.where(right, mid + 1, lo)
+                hi = tl.where(right, hi, mid)
+            r = tl.maximum(lo - 1, 0)
+            r64 = r.to(tl.int64)
+            cq = tl.load(cu_q_ptr + r64, mask=live_c2, other=0).to(tl.int64)
+            cc = tl.load(cu_comp_ptr + r64, mask=live_c2, other=0).to(tl.int64)
+            sp = tl.load(start_p_ptr + r64, mask=live_c2, other=0).to(tl.int64)
+
+        k = t.to(tl.int64) - cc
+        # Completed pair k of request r finishes at local offset 2*k + 1 - (sp & 1).
+        src_t = cq + 2 * k + 1 - (sp & 1)
+        safe_src = tl.minimum(tl.maximum(src_t, 0), tl.maximum(n - 1, 0))
+        out_loc2 = tl.load(out_loc_ptr + safe_src, mask=live_c2, other=0).to(tl.int64)
+        keep2 = live_c2 & (out_loc2 >= page_size)
+        aligned_pos2 = ((sp >> 1) + k) << 1
+        p2 = tl.where(keep2, aligned_pos2, zero64)
+        l2 = tl.where(keep2, (out_loc2 >> 1).to(tl.int32), neg1_32)
+        bmap = tl.where(live_c2, r, zero32 + tl.maximum(bs - 1, 0))
+
+        tl.store(pos_c2_ptr + t, p2, mask=dmask)
+        tl.store(loc_c2_ptr + t, l2, mask=dmask)
+        tl.store(bmap_c2_ptr + t, bmap, mask=dmask)
+
+
+def fill_prefill_low_ratio_rows_npu(
+    *,
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    cu_q: torch.Tensor,
+    start_pos: torch.Tensor,
+    cu_comp: torch.Tensor,
+    total_comp: int,
+    bs: int,
+    page_size: int,
+    build_c1: bool,
+    build_c2: bool,
+) -> Tuple[
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]:
+    """Build ratio-1/2 ``(positions_cmp_padding, loc)`` and C2 ``batch_map`` in 1 launch."""
+    device = positions.device
+    pos_1d = positions.reshape(-1)
+    if not pos_1d.is_contiguous():
+        pos_1d = pos_1d.contiguous()
+    loc_1d = out_loc.reshape(-1)
+    if not loc_1d.is_contiguous():
+        loc_1d = loc_1d.contiguous()
+    n = min(int(pos_1d.numel()), int(loc_1d.numel()))
+    pos_1d = pos_1d[:n]
+    loc_1d = loc_1d[:n]
+
+    pad_c2 = min(n, n // 2 + bs) if build_c2 else 0
+    pos_c1 = torch.empty((n,), dtype=torch.int64, device=device) if build_c1 else None
+    loc_c1 = torch.empty((n,), dtype=torch.int32, device=device) if build_c1 else None
+    pos_c2 = (
+        torch.empty((pad_c2,), dtype=torch.int64, device=device) if build_c2 else None
+    )
+    loc_c2 = (
+        torch.empty((pad_c2,), dtype=torch.int32, device=device) if build_c2 else None
+    )
+    bmap_c2 = (
+        torch.empty((pad_c2,), dtype=torch.int32, device=device) if build_c2 else None
+    )
+
+    grid_elems = max(n if build_c1 else 0, pad_c2 if build_c2 else 0)
+    if grid_elems == 0:
+        return pos_c1, loc_c1, pos_c2, loc_c2, bmap_c2
+
+    dummy64 = pos_c1 if pos_c1 is not None else (pos_c2 if pos_c2 is not None else pos_1d)
+    dummy32 = cu_q
+    block_t = 128
+    _fill_prefill_low_ratio_rows_npu_kernel[(triton.cdiv(grid_elems, block_t),)](
+        pos_1d,
+        loc_1d,
+        cu_q,
+        start_pos,
+        cu_comp,
+        pos_c1 if pos_c1 is not None else dummy64,
+        loc_c1 if loc_c1 is not None else dummy32,
+        pos_c2 if pos_c2 is not None else dummy64,
+        loc_c2 if loc_c2 is not None else dummy32,
+        bmap_c2 if bmap_c2 is not None else dummy32,
+        n,
+        bs,
+        max(1, int(bs).bit_length()),
+        int(page_size),
+        int(total_comp),
+        pad_c2,
+        BLOCK_T=block_t,
+        BUILD_C1=build_c1,
+        BUILD_C2=build_c2,
+        SINGLE_REQ=(bs == 1),
+        num_warps=4,
+    )
+    return pos_c1, loc_c1, pos_c2, loc_c2, bmap_c2

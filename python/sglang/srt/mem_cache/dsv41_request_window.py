@@ -96,6 +96,24 @@ def _first_row_offsets(
     return group, group_first, group_last
 
 
+def _triton_window_layout_applies(t: torch.Tensor) -> bool:
+    """Whether the Triton layout builder serves this device.
+
+    torch_npu aliases Tensor.is_cuda to is_npu, so the device *type* is the only
+    reliable discriminator: CUDA (minus HIP, whose Triton build is not the one
+    this kernel was tuned for) always uses it, and Ascend uses it behind its own
+    switch because the eager chain it replaces is ~68 fixed ops per metadata view.
+    """
+    device_type = t.device.type
+    if device_type == "cuda":
+        return not _is_hip
+    if device_type == "npu":
+        from sglang.srt.environ import envs
+
+        return envs.SGLANG_OPT_DSV41_NPU_TRITON_WINDOW_LAYOUT.get()
+    return False
+
+
 def window_layout(
     req,
     pos,
@@ -120,59 +138,35 @@ def window_layout(
         raise ValueError("request-window layout needs at least one query")
     if padded_rows is not None and not emit_write_loc:
         raise ValueError("padded_rows requires emit_write_loc")
-    # torch_npu aliases Tensor.is_cuda to is_npu, so select the CUDA kernel by
-    # the device type instead of the tensor flag. NPU opts into the same fused
-    # kernel: the PyTorch fallback below issues dozens of host ops per
-    # decode/verify step, which dominates the inter-step critical path.
-    fused = req.device.type == "cuda" and not _is_hip
-    if not fused and req.device.type == "npu":
-        # Keep the Triton launch out of graph capture: the captured graph must
-        # hold the recordable aten chain, and the eager path is where the host
-        # op count actually matters.
-        fused = (
-            _FUSED_NPU_OK
-            and envs.SGLANG_NPU_DSV41_FUSED_WINDOW_LAYOUT.get()
-            and not _capturing()
-        )
-    if fused:
-        try:
-            from sglang.kernels.ops.kvcache.dsv41_window_layout import (
-                build_window_layout,
-            )
+    # The layout builder is device-dispatched; see _triton_window_layout_applies.
+    if _triton_window_layout_applies(req):
+        from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
 
-            group, first, last = (
-                _first_row_offsets(req) if row_offsets is None else row_offsets[:3]
+        group, first, last = (
+            _first_row_offsets(req) if row_offsets is None else row_offsets[:3]
+        )
+        if (
+            num_groups is not None
+            and resolve_level() >= InvariantCheckLevel.WARN
+            and not _capturing()
+        ):
+            expect(_WINDOW_GROUPS_FIT, group[-1:] < num_groups, msg="request runs")
+        return WindowLayout(
+            **build_window_layout(
+                req,
+                pos,
+                group,
+                first,
+                last,
+                zero_row=zero_row,
+                window=window,
+                capacity=capacity,
+                floor=floor,
+                num_groups=num_groups,
+                padded_rows=padded_rows,
+                emit_write_loc=emit_write_loc,
             )
-            if (
-                num_groups is not None
-                and resolve_level() >= InvariantCheckLevel.WARN
-                and not _capturing()
-            ):
-                expect(_WINDOW_GROUPS_FIT, group[-1:] < num_groups, msg="request runs")
-            return WindowLayout(
-                **build_window_layout(
-                    req,
-                    pos,
-                    group,
-                    first,
-                    last,
-                    zero_row=zero_row,
-                    window=window,
-                    capacity=capacity,
-                    floor=floor,
-                    num_groups=num_groups,
-                    padded_rows=padded_rows,
-                )
-            )
-        except Exception:
-            if req.device.type != "npu":
-                raise
-            _FUSED_NPU_OK = False
-            logger.warning(
-                "DSV4.1 fused request-window layout is unavailable on this NPU; "
-                "falling back to the PyTorch path for the rest of the process.",
-                exc_info=True,
-            )
+        )
     req = req.to(torch.int64)
     pos = pos.to(torch.int64)
     device = pos.device

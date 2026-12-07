@@ -446,7 +446,7 @@ def expand_index_page_table(
     if blocks_per_page == 1:
         return page_table
     if (
-        page_table.is_cuda
+        (page_table.is_cuda or page_table.device.type == "npu")
         and page_table.stride(1) == 1
         and blocks_per_page & (blocks_per_page - 1) == 0
     ):

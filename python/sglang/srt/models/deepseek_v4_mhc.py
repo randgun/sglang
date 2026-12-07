@@ -23,7 +23,7 @@ TODO: move dsv4 MHC into the same abstraction
 from __future__ import annotations
 
 import os
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
 import msgspec
@@ -635,8 +635,14 @@ def combine(
     return _combine(hc, state, quantized)
 
 
+@lru_cache(maxsize=1)
 def _mhc_pre_impl() -> str:
-    """Pick the mhc_pre_dpskv4 impl for this CANN release; auto lacks pre_mix support."""
+    """Pick the mhc_pre_dpskv4 impl for this CANN release; auto lacks pre_mix support.
+
+    Memoized: this is called from every mHC combine (twice per layer), and
+    reading os.environ + re-importing the CANN detector on every call is pure
+    host overhead on the tail's eager path.
+    """
     override = os.environ.get("SGLANG_MHC_IMPL")
     if override:
         return override

@@ -22,7 +22,17 @@ if [[ "$BENCH_DIR" != "$SCRIPT_DIR" ]]; then
     echo "[run_sweep] harness=$BENCH_DIR (SGLANG_PATH=${SGLANG_PATH:-unset})" >&2
 fi
 export SGLANG_BENCH_DIR="$BENCH_DIR"
-WORK_DIR="${WORK_DIR:-$BENCH_DIR/.work-cann930}"
+# Prefer an existing work dir (it carries the prebuilt adapter/deepgemm) over
+# creating a new one next to this checkout.
+if [[ -z "${WORK_DIR:-}" ]]; then
+    for _cand in "$BENCH_DIR/.work-cann930" "$SCRIPT_DIR/.work-cann930"; do
+        if [[ -d "$_cand" ]]; then
+            WORK_DIR="$_cand"
+            break
+        fi
+    done
+    WORK_DIR="${WORK_DIR:-$BENCH_DIR/.work-cann930}"
+fi
 [[ "$WORK_DIR" = /* ]] || WORK_DIR="$PWD/$WORK_DIR"
 
 _detect_cann_root() {
