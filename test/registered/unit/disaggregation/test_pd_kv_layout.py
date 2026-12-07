@@ -10,13 +10,18 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestPDKVLayout(CustomTestCase):
-    def test_blocked_cache_requires_matching_layout_from_both_peers(self):
-        blocked = "v41_fp8,c2:v41_fp4,index:deepinfer-combined-v1+c2-blocked64-v1"
-        for other in (None, "v41_fp8,c2:v41_fp4", blocked.replace("v1", "v2")):
+    def test_combined_cache_requires_matching_layout_from_both_peers(self):
+        combined = "v41_fp8,c2:v41_fp4,index:deepinfer-combined-v1-p64"
+        for other in (
+            None,
+            "v41_fp8,c2:v41_fp4",
+            combined.replace("v1", "v2"),
+            combined + "+c2-blocked64-v1",
+        ):
             with self.subTest(other=other):
-                self.assertTrue(kv_layout_mismatch(blocked, other))
-                self.assertTrue(kv_layout_mismatch(other, blocked))
-        self.assertFalse(kv_layout_mismatch(blocked, blocked))
+                self.assertTrue(kv_layout_mismatch(combined, other))
+                self.assertTrue(kv_layout_mismatch(other, combined))
+        self.assertFalse(kv_layout_mismatch(combined, combined))
 
     def test_legacy_peers_keep_optional_layout_compatibility(self):
         self.assertFalse(kv_layout_mismatch(None, None))

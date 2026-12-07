@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -18,6 +18,629 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 MODULE = "sglang.kernels.ops.attention.dsv4.ascend_mqa"
+
+
+class TestBackendQueryPrologue(CustomTestCase):
+    def test_index_k_uses_staged_projection_norm_and_flat_slot_writer(self):
+        import sys
+        from types import ModuleType
+
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv4_rope
+
+        latent = torch.arange(18, dtype=torch.bfloat16).view(3, 6) / 8
+        projection = torch.nn.Linear(6, 128, bias=False, dtype=torch.bfloat16)
+        norm = torch.nn.LayerNorm(128, eps=1e-6, dtype=torch.bfloat16)
+        with torch.no_grad():
+            projection.weight.copy_(torch.arange(128 * 6).view(128, 6) / 1000)
+            expected = norm(projection(latent)).to(torch.bfloat16)
+            expected[:, 64:].add_(1)
+        indexer = SimpleNamespace(
+            wk=Mock(wraps=projection),
+            k_norm=Mock(wraps=norm),
+            index_head_dim=128,
+            rope_head_dim=64,
+        )
+        layer = SimpleNamespace(
+            indexer=indexer, layer_id=7, compress_ratio=2, freqs_cis=object()
+        )
+        slots = torch.tensor([-1, 64, 129], dtype=torch.int64)
+        positions = torch.tensor([2, 5, 8])
+        combined = torch.zeros((4, 64, 1, 68), dtype=torch.uint8)
+        backend = SimpleNamespace(
+            forward_metadata=SimpleNamespace(
+                c2_loc=slots, positions_cmp_padding_c2=positions
+            ),
+            token_to_kv_pool=SimpleNamespace(get_index_k_combined=lambda _: combined),
+        )
+        old_prologue = Mock(side_effect=AssertionError("unexpected vendor K prologue"))
+        format_cast = Mock(side_effect=AssertionError("unexpected NZ cast"))
+        method = self._method(
+            "hardware_backend/npu/attention/ascend_dsv4_backend.py",
+            "LowRatioCompressAscendBackendMixin",
+            "_dsv41_index_k_store",
+            {
+                "torch": torch,
+                "envs": envs,
+                "is_npu_arch35": lambda: True,
+                "_ds41_ops": old_prologue,
+                "torch_npu": SimpleNamespace(npu_format_cast=format_cast),
+            },
+        )
+        writer = ModuleType("sglang.kernels.ops.kvcache.dsv41_npu_index_writer")
+        writer.write_dsv41_index_k_cache = Mock()
+        tables = Mock(return_value=(torch.ones(3, 64), torch.zeros(3, 64)))
+
+        def rotate(query, _, cos, sin, *, qk_nope_dim):
+            self.assertEqual(query.dtype, torch.bfloat16)
+            self.assertEqual(cos.dtype, torch.float32)
+            self.assertEqual(sin.dtype, torch.float32)
+            self.assertEqual(qk_nope_dim, 64)
+            query[..., qk_nope_dim:].add_(1)
+
+        with (
+            torch.no_grad(),
+            envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.override(True),
+            patch.dict(sys.modules, {writer.__name__: writer}),
+            patch.object(
+                dsv4_rope.Dsv4NpuRoPE,
+                "for_freqs",
+                return_value=SimpleNamespace(get_cos_sin=tables),
+            ),
+            patch.object(
+                dsv4_rope.Dsv4NpuRoPE, "apply_rotary_mul_inplace", side_effect=rotate
+            ),
+        ):
+            method(backend, layer, latent)
+            method(backend, layer, latent[:0])
+        self.assertEqual(indexer.wk.call_count, 1)
+        self.assertEqual(indexer.k_norm.call_count, 1)
+        self.assertEqual(tables.call_count, 1)
+        self.assertEqual(tables.call_args.args[1], torch.float32)
+        self.assertFalse(tables.call_args.kwargs["allow_build"])
+        writer.write_dsv41_index_k_cache.assert_called_once()
+        written, actual_slots, destination = (
+            writer.write_dsv41_index_k_cache.call_args.args
+        )
+        torch.testing.assert_close(written, expected, rtol=0, atol=0)
+        self.assertIs(actual_slots, slots)
+        self.assertEqual(actual_slots.ndim, 1)
+        self.assertIs(destination, combined)
+        old_prologue.assert_not_called()
+        format_cast.assert_not_called()
+
+    def test_rope_memo_primes_shared_bf16_and_prepared_qw_fp32_once(self):
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv4_rope
+
+        freqs = torch.ones((32, 32), dtype=torch.complex64)
+        first = SimpleNamespace(freqs_cis=freqs, indexer=None)
+        second = SimpleNamespace(
+            freqs_cis=freqs,
+            indexer=SimpleNamespace(_npu_indexer_qw_weight=object()),
+        )
+        batch = SimpleNamespace()
+        positions = torch.tensor([2, 7])
+
+        def gather(rope, pos, dtype, **kwargs):
+            self.assertFalse(kwargs["allow_build"])
+            self.assertEqual(kwargs["cache_dtype"], dtype)
+            self.assertTrue(kwargs["view_4d"])
+            values = pos.to(dtype).view(-1, 1, 1, 1).expand(-1, 1, 1, 64)
+            return values + 1, values + 2
+
+        with (
+            patch.dict(dsv4_rope.Dsv4NpuRoPE._instances, {}, clear=True),
+            patch.object(
+                dsv4_rope.Dsv4NpuRoPE, "get_cos_sin", autospec=True, side_effect=gather
+            ) as fetch,
+        ):
+            dsv4_rope.prime_rope_cos_sin([first, second], batch, positions)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(
+                [call.args[2] for call in fetch.call_args_list],
+                [torch.bfloat16, torch.float32],
+            )
+            memo = getattr(batch, dsv4_rope._ROPE_MEMO_ATTR)
+            self.assertEqual(
+                set(memo),
+                {
+                    (id(freqs), torch.bfloat16, False),
+                    (id(freqs), torch.bfloat16, True),
+                    (id(freqs), torch.float32, False),
+                },
+            )
+            for dtype, inverse in (
+                (torch.bfloat16, False),
+                (torch.bfloat16, True),
+                (torch.float32, False),
+            ):
+                actual = dsv4_rope.rope_cos_sin(
+                    freqs, None, batch, positions, dtype, inverse=inverse
+                )
+                cached = memo[(id(freqs), dtype, inverse)]
+                self.assertIs(actual[0], cached[1])
+                self.assertIs(actual[1], cached[2])
+            torch.testing.assert_close(
+                memo[(id(freqs), torch.bfloat16, True)][2],
+                -memo[(id(freqs), torch.bfloat16, False)][2],
+            )
+            self.assertEqual(fetch.call_count, 2)
+            changed_positions = positions + 1
+            for dtype in (torch.bfloat16, torch.float32):
+                cos, _ = dsv4_rope.rope_cos_sin(
+                    freqs, None, batch, changed_positions, dtype
+                )
+                self.assertEqual(cos[:, 0, 0, 0].tolist(), [4, 9])
+            self.assertEqual(fetch.call_count, 4)
+
+    @staticmethod
+    def _method(relative_path, class_name, method_name, scope):
+        import ast
+        from pathlib import Path
+
+        from sglang.srt.hardware_backend.npu.dsv4 import (
+            dsv41_deepinfer_indexer as runtime,
+        )
+
+        source = Path(runtime.__file__).parents[3] / relative_path
+        cls = next(
+            node
+            for node in ast.parse(source.read_text()).body
+            if isinstance(node, ast.ClassDef) and node.name == class_name
+        )
+        method = next(
+            node
+            for node in cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == method_name
+        )
+        exec("from __future__ import annotations\n" + ast.unparse(method), scope)
+        return scope[method_name]
+
+    def _query_fixture(self, prepared):
+        from sglang.srt.environ import envs
+
+        rows, heads = 2, 32
+        packed = torch.zeros((rows, heads, 64), dtype=torch.uint8)
+        scales = torch.ones((rows, heads, 2, 2), dtype=torch.uint8)
+        raw_weights = torch.full((rows, heads), 1.375, dtype=torch.bfloat16)
+        quant = Mock(return_value=(packed, scales))
+        rotary = Mock()
+        tables = Mock(
+            side_effect=lambda freqs, rotary, batch, pos, dtype, **kw: (
+                torch.ones((rows, 64), dtype=dtype),
+                torch.zeros((rows, 64), dtype=dtype),
+            )
+        )
+        scope = {
+            "torch": torch,
+            "envs": envs,
+            "is_npu_arch35": lambda: True,
+            "torch_npu": SimpleNamespace(
+                npu_dynamic_mx_quant=quant, float4_e2m1fn_x2=object()
+            ),
+            "rope_cos_sin": tables,
+            "Dsv4NpuRoPE": SimpleNamespace(apply_rotary_mul_inplace=rotary),
+        }
+        method = self._method(
+            "hardware_backend/npu/attention/ascend_dsv4_backend.py",
+            "LowRatioCompressAscendBackendMixin",
+            "_dsv41_index_q",
+            scope,
+        )
+        indexer = SimpleNamespace(
+            _npu_indexer_qw_weight=object() if prepared else None,
+            n_heads=heads,
+            index_head_dim=128,
+            rope_head_dim=64,
+            head_weight_scale=0.37,
+            wq_b=Mock(
+                return_value=(
+                    torch.zeros(rows, heads * 128, dtype=torch.bfloat16),
+                    None,
+                )
+            ),
+            head_weights_raw=Mock(return_value=raw_weights),
+            head_weights=Mock(side_effect=AssertionError("unexpected scaled GEMM")),
+        )
+        layer = SimpleNamespace(indexer=indexer, freqs_cis=object())
+        return SimpleNamespace(
+            method=method,
+            layer=layer,
+            x=torch.zeros((rows, 5120), dtype=torch.bfloat16),
+            q_lora=torch.zeros((rows, 1280), dtype=torch.bfloat16),
+            pos=torch.tensor([20, 21]),
+            packed=packed,
+            scales=scales,
+            raw_weights=raw_weights,
+            quant=quant,
+            rotary=rotary,
+            tables=tables,
+        )
+
+    def test_prepared_vendor_weights_are_not_scaled_twice(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv41_indexer_prologue
+
+        case = self._query_fixture(prepared=True)
+        scaled = case.raw_weights.float() * 0.37
+        vendor = (case.packed, case.scales, scaled)
+        with (
+            envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.override(True),
+            patch.object(
+                dsv41_indexer_prologue, "run_indexer_qw", return_value=vendor
+            ) as run,
+        ):
+            actual = case.method(
+                object(),
+                case.layer,
+                case.x,
+                case.q_lora,
+                case.pos,
+                return_weight_scale=True,
+            )
+        self.assertIs(actual[2], scaled)
+        self.assertEqual(actual[3], 1.0)
+        self.assertEqual(run.call_args.args[3].dtype, torch.float32)
+        case.layer.indexer.wq_b.assert_not_called()
+        case.layer.indexer.head_weights_raw.assert_not_called()
+        case.quant.assert_not_called()
+        case.rotary.assert_not_called()
+
+    def test_unprepared_or_unsupported_vendor_returns_raw_weights_and_multiplier(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv41_indexer_prologue
+
+        for prepared in (False, True):
+            with self.subTest(prepared=prepared):
+                case = self._query_fixture(prepared)
+                with (
+                    envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.override(True),
+                    patch.object(
+                        dsv41_indexer_prologue, "run_indexer_qw", return_value=None
+                    ) as run,
+                ):
+                    actual = case.method(
+                        object(),
+                        case.layer,
+                        case.x,
+                        case.q_lora,
+                        case.pos,
+                        return_weight_scale=True,
+                    )
+                self.assertEqual(actual[2].data_ptr(), case.raw_weights.data_ptr())
+                self.assertEqual(actual[3], 0.37)
+                self.assertEqual(run.call_count, int(prepared))
+                case.layer.indexer.wq_b.assert_called_once_with(case.q_lora)
+                case.layer.indexer.head_weights_raw.assert_called_once_with(case.x)
+                case.quant.assert_called_once()
+                self.assertEqual(case.rotary.call_args.args[2].dtype, torch.bfloat16)
+
+    def test_preprojected_index_q_b_skips_vendor_and_second_projection(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv41_indexer_prologue
+
+        case = self._query_fixture(prepared=True)
+        projection = torch.zeros((2, 8192), dtype=torch.bfloat16)[:, :4096]
+        with (
+            envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.override(True),
+            patch.object(dsv41_indexer_prologue, "run_indexer_qw") as run,
+        ):
+            actual = case.method(
+                object(),
+                case.layer,
+                case.x,
+                None,
+                case.pos,
+                index_q_b=projection,
+                return_weight_scale=True,
+            )
+        run.assert_not_called()
+        case.layer.indexer.wq_b.assert_not_called()
+        self.assertTrue(case.rotary.call_args.args[0].is_contiguous())
+        self.assertEqual(case.tables.call_args.args[4], torch.bfloat16)
+        self.assertEqual(actual[3], 0.37)
+
+    def test_postload_selects_qw_only_when_supported(self):
+        import sys
+        from types import ModuleType
+
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv41_indexer_prologue
+
+        class Indexer:
+            pass
+
+        class Attention:
+            def __init__(self):
+                self.indexer = Indexer()
+                self.attn_mqa = SimpleNamespace(_v41f_fused_flashmla=True)
+                self.setup_mega_attention = Mock()
+                self.setup_v41f_wv_o_proj = Mock()
+
+            def setup_v41f_qkv_lora(self):
+                self.use_v41f_qkv_lora = True
+                self._v41f_qkv_w = object()
+                self._v41f_qb_w = object()
+                self._v41f_index_q_dim = 4096
+
+        scope = {
+            "torch": torch,
+            "envs": envs,
+            "_is_npu": True,
+            "MQALayer": Attention,
+            "DeepseekV41Indexer": Indexer,
+        }
+        method = self._method(
+            "models/deepseek_v4.py", "DeepseekV4ForCausalLM", "post_load_weights", scope
+        )
+        prepare_model = self._method(
+            "models/deepseek_v4.py",
+            "DeepseekV4ForCausalLM",
+            "_prepare_npu_indexer_qw",
+            scope,
+        )
+        for enabled, arch35, supported in (
+            (True, True, True),
+            (True, True, False),
+            (False, True, True),
+            (True, False, True),
+        ):
+            with self.subTest(enabled=enabled, arch35=arch35, supported=supported):
+                layer = Attention()
+                model = SimpleNamespace(
+                    wo_a_fp8=False,
+                    modules=lambda: [layer],
+                    config=SimpleNamespace(
+                        model_type="deepseek_v41",
+                        hidden_size=5120,
+                        q_lora_rank=1280,
+                        index_n_heads=32,
+                        index_head_dim=128,
+                        qk_rope_head_dim=64,
+                    ),
+                    quant_config=SimpleNamespace(use_mxfp8=True),
+                )
+                model._prepare_npu_indexer_qw = lambda: prepare_model(model)
+                utils = ModuleType("sglang.srt.hardware_backend.npu.utils")
+                utils.is_npu_arch35 = lambda: arch35
+                with (
+                    envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.override(enabled),
+                    patch.dict(sys.modules, {utils.__name__: utils}),
+                    patch.object(
+                        dsv41_indexer_prologue,
+                        "prepare_indexer_qw",
+                        return_value=supported,
+                    ) as prepare,
+                ):
+                    method(model, is_nextn=True)
+                active = enabled and arch35 and supported
+                self.assertEqual(prepare.call_count, int(enabled and arch35))
+                self.assertEqual(layer.use_v41f_qkv_lora, not active)
+                self.assertEqual(layer.attn_mqa._v41f_fused_flashmla, not active)
+                if active:
+                    self.assertIsNone(layer._v41f_qkv_w)
+                    self.assertIsNone(layer._v41f_qb_w)
+                    self.assertEqual(layer._v41f_index_q_dim, 0)
+
+    def test_qw_reload_guard_is_global_even_without_local_indexers(self):
+        import sys
+        from types import ModuleType
+
+        from sglang.srt.environ import envs
+
+        scope = {
+            "torch": torch,
+            "envs": envs,
+            "_is_npu": True,
+            "MQALayer": type("UnusedAttention", (), {}),
+            "DeepseekV41Indexer": type("UnusedIndexer", (), {}),
+        }
+        prepare_model = self._method(
+            "models/deepseek_v4.py",
+            "DeepseekV4ForCausalLM",
+            "_prepare_npu_indexer_qw",
+            scope,
+        )
+        utils = ModuleType("sglang.srt.hardware_backend.npu.utils")
+        utils.is_npu_arch35 = lambda: True
+        for enabled, flash_shape, mxfp8 in (
+            (True, True, True),
+            (False, True, True),
+            (True, False, True),
+            (True, True, False),
+        ):
+            with self.subTest(enabled=enabled, flash_shape=flash_shape, mxfp8=mxfp8):
+                model = SimpleNamespace(
+                    modules=lambda: [],
+                    config=SimpleNamespace(
+                        model_type="deepseek_v41",
+                        hidden_size=5120 if flash_shape else 4096,
+                        q_lora_rank=1280,
+                        index_n_heads=32,
+                        index_head_dim=128,
+                        qk_rope_head_dim=64,
+                    ),
+                    quant_config=SimpleNamespace(use_mxfp8=mxfp8),
+                )
+                with (
+                    envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.override(enabled),
+                    patch.dict(sys.modules, {utils.__name__: utils}),
+                ):
+                    prepare_model(model)
+                self.assertEqual(
+                    hasattr(model, "_derived_weight_cache_error"),
+                    enabled and flash_shape and mxfp8,
+                )
+
+    def test_qw_is_prepared_after_real_online_and_modelslim_quant_finalization(self):
+        import sys
+        from types import ModuleType
+
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv41_indexer_prologue
+
+        class HostNPU(torch.Tensor):
+            # Exercise the real online branch without a device copy. The native
+            # quantizer below is the only numerical/device boundary replaced.
+            @property
+            def is_npu(self):
+                return True
+
+        class Indexer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.n_heads, self.index_head_dim, self.rope_head_dim = 32, 128, 64
+                self.wq_b = torch.nn.Module()
+                self.weights_proj = torch.nn.Linear(
+                    5120, 32, bias=False, dtype=torch.bfloat16
+                )
+
+        class Attention:
+            def __init__(self):
+                self.indexer = Indexer()
+                self.attn_mqa = SimpleNamespace(_v41f_fused_flashmla=True)
+                self.setup_mega_attention = Mock()
+                self.setup_v41f_wv_o_proj = Mock()
+
+            def setup_v41f_qkv_lora(self):
+                self.use_v41f_qkv_lora = True
+                self._v41f_qkv_w, self._v41f_qb_w = object(), object()
+                self._v41f_index_q_dim = 4096
+
+        scope = {
+            "torch": torch,
+            "envs": envs,
+            "_is_npu": True,
+            "MQALayer": Attention,
+            "DeepseekV41Indexer": Indexer,
+            "get_platform": lambda: SimpleNamespace(is_blackwell=False),
+            "deepseek_v2": SimpleNamespace(DeepseekV2MoE=type("UnusedMoE", (), {})),
+        }
+        prepare_model = self._method(
+            "models/deepseek_v4.py",
+            "DeepseekV4ForCausalLM",
+            "_prepare_npu_indexer_qw",
+            scope,
+        )
+        scope["DeepseekV4ForCausalLM"] = SimpleNamespace(
+            _prepare_npu_indexer_qw=prepare_model
+        )
+        postload = self._method(
+            "models/deepseek_v4.py", "DeepseekV4ForCausalLM", "post_load_weights", scope
+        )
+        precompile = self._method(
+            "models/deepseek_v4.py",
+            "DeepseekV4ForCausalLM",
+            "precompile_kernels_after_loading",
+            scope,
+        )
+        quantize = self._method(
+            "hardware_backend/npu/quantization/linear_method_npu.py",
+            "NPUMXFP8LinearMethod",
+            "process_weights_after_loading",
+            {
+                "torch": torch,
+                "Parameter": torch.nn.Parameter,
+                "F": torch.nn.functional,
+                "cache_linear_bias_fp32": Mock(),
+                "logger": Mock(),
+            },
+        )
+        utils = ModuleType("sglang.srt.hardware_backend.npu.utils")
+        utils.is_npu_arch35 = lambda: True
+        mega = ModuleType("sglang.srt.layers.moe.mega_moe")
+        mega.build_mega_moe_shared_weights = Mock(
+            side_effect=AssertionError("unexpected MoE")
+        )
+        mega.should_fuse_mega_moe_shared_experts = lambda _: False
+        for online in (True, False):
+            with self.subTest(online=online):
+                layer = Attention()
+                model = SimpleNamespace(
+                    wo_a_fp8=False,
+                    modules=lambda: [layer],
+                    config=SimpleNamespace(
+                        model_type="deepseek_v41",
+                        hidden_size=5120,
+                        q_lora_rank=1280,
+                        index_n_heads=32,
+                        index_head_dim=128,
+                        qk_rope_head_dim=64,
+                    ),
+                    quant_config=SimpleNamespace(use_mxfp8=True)
+                    if online
+                    else SimpleNamespace(
+                        quant_description={"indexer.wq_b.weight": "W8A8_MXFP8"}
+                    ),
+                )
+                model._prepare_npu_indexer_qw = lambda: prepare_model(model)
+                packed_calls = []
+
+                def pack(weight, scale, head):
+                    packed_calls.append((weight, scale, head))
+                    return weight.clone(), scale.clone(), head.clone()
+
+                with (
+                    envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.override(True),
+                    patch.dict(
+                        sys.modules, {utils.__name__: utils, mega.__name__: mega}
+                    ),
+                    patch.object(
+                        dsv41_indexer_prologue, "pack_qw_weights", side_effect=pack
+                    ),
+                ):
+                    for revision in (1, 2):
+                        expected_weight = torch.full(
+                            (4096, 1280), revision, dtype=torch.uint8
+                        ).view(torch.float8_e4m3fn)
+                        expected_scale = torch.full(
+                            (4096, 20, 2), 120 + revision, dtype=torch.uint8
+                        )
+                        if online:
+                            raw = torch.full(
+                                (4096, 1280), revision, dtype=torch.bfloat16
+                            ).as_subclass(HostNPU)
+                        else:
+                            raw = expected_weight
+                            layer.indexer.wq_b.weight_scale = torch.nn.Parameter(
+                                expected_scale.view(4096, 40), requires_grad=False
+                            )
+                        layer.indexer.wq_b.weight = torch.nn.Parameter(
+                            raw, requires_grad=False
+                        )
+                        postload(model, is_nextn=True)
+                        self.assertIsNone(layer.indexer._npu_indexer_qw_weight)
+                        self.assertEqual(len(packed_calls), revision - 1)
+                        self.assertTrue(layer.use_v41f_qkv_lora)
+                        with patch.object(
+                            torch.ops.npu,
+                            "npu_dynamic_mx_quant",
+                            return_value=(expected_weight, expected_scale),
+                            create=True,
+                        ) as native_quant:
+                            quantize(None, layer.indexer.wq_b)
+                        self.assertEqual(native_quant.call_count, int(online))
+                        self.assertEqual(layer.indexer.wq_b.weight.shape, (1280, 4096))
+                        self.assertEqual(
+                            layer.indexer.wq_b.weight_scale_inv.shape, (20, 4096, 2)
+                        )
+                        precompile(model)
+                        self.assertEqual(len(packed_calls), revision)
+                        self.assertFalse(layer.use_v41f_qkv_lora)
+                        self.assertTrue(
+                            torch.equal(
+                                layer.indexer._npu_indexer_qw_weight.view(torch.uint8),
+                                expected_weight.view(torch.uint8),
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                layer.indexer._npu_indexer_qw_scale, expected_scale
+                            )
+                        )
+                        self.assertIn(
+                            "Online weight updates", model._derived_weight_cache_error
+                        )
 
 
 class TestMQARows(CustomTestCase):
@@ -123,15 +746,46 @@ def torch_topk(scores, k, *, end, output_idx=None, **kwargs):
     scores = scores.masked_fill(cols >= end[:, None], -torch.inf)
     take = min(k, scores.shape[1])
     vals, ids = torch.topk(scores.float(), take, dim=1)
-    ids = ids.to(torch.int32).masked_fill(~vals.isfinite(), -1)
+    ids = ids.to(torch.int32).masked_fill(vals == -torch.inf, -1)
     ids = torch.cat((ids, ids.new_full((ids.shape[0], k - take), -1)), dim=1)
-    ids = ids.sort(dim=1).values if kwargs.get("sorted_index") else ids
+    if kwargs.get("sorted_index"):
+        # DeepSelect puts its -1 padding after the sorted valid prefix.
+        ids = ids.masked_fill(ids < 0, torch.iinfo(torch.int32).max).sort(dim=1).values
+        ids.masked_fill_(ids == torch.iinfo(torch.int32).max, -1)
     if output_idx is not None:
         output_idx.copy_(ids)
-    return None, ids
+        return None, output_idx
+    aligned = torch.empty_strided(ids.shape, (((k + 7) // 8) * 8, 1), dtype=torch.int32)
+    aligned.copy_(ids)
+    return None, aligned
 
 
 class TestMQASelection(CustomTestCase):
+    def test_candidate_publication_keeps_latest_block_even_with_low_score(self):
+        dg = FakeDeepGEMM()
+        dg.fp8_fp4_paged_mqa_logits = lambda *a, **kw: (
+            -torch.arange(64, dtype=torch.bfloat16)[None, :]
+        )
+        with (
+            patch(MODULE + ".load_deep_gemm", return_value=dg),
+            patch(MODULE + ".load_topk", return_value=torch_topk),
+        ):
+            _, published = mqa_topk(
+                torch.zeros((1, 4, 64), dtype=torch.uint8),
+                torch.zeros((1, 4, 2, 2), dtype=torch.uint8),
+                torch.ones((1, 4)),
+                torch.zeros((2, 64, 1, 68), dtype=torch.uint8),
+                torch.tensor([19], dtype=torch.int32),
+                torch.tensor([0], dtype=torch.int32),
+                torch.tensor([[1]], dtype=torch.int32),
+                max_context=64,
+                topk=4,
+                candidate_topk=2,
+                candidate_block_size=8,
+            )
+        self.assertEqual(published[0].tolist(), [[0, 2]])
+        self.assertEqual(published[1].tolist(), [11])
+
     def test_sparse_abi_rebuilds_schedule_and_restores_logical_positions(self):
         dg = FakeDeepGEMM()
 
@@ -234,6 +888,117 @@ class TestMQASelection(CustomTestCase):
 
 
 class TestRuntimeRouting(CustomTestCase):
+    def test_sparse_consumers_share_snapshot_only_within_current_forward(self):
+        from sglang.srt.hardware_backend.npu.dsv4 import (
+            dsv41_deepinfer_indexer as runtime,
+        )
+
+        cache = torch.zeros((2, 64, 1, 68), dtype=torch.uint8)
+        keys = cache.view(2, -1)[:, : 64 * 64].view(2, 64, 64)
+        keys[1, :4, 0] = torch.tensor([1, 4, 3, 2], dtype=torch.uint8)
+        blocks = torch.tensor([[0] + [-1] * 7], dtype=torch.int32)
+        fm = SimpleNamespace(
+            actual_seq_lengths_kv=torch.tensor([4], dtype=torch.int32),
+            actual_seq_lengths_q_pa=torch.tensor([0, 1], dtype=torch.int32),
+            c1_index_page_table=torch.tensor([[1]], dtype=torch.int32),
+            dsv41_candidate_blocks=(blocks, torch.tensor([4], dtype=torch.int32)),
+            dsv41_deepinfer_plans={},
+        )
+        fm.dsv41_deepinfer_candidate_source = (
+            blocks,
+            runtime._source_identity(
+                cache, fm.c1_index_page_table, fm.actual_seq_lengths_kv
+            ),
+        )
+        backend = SimpleNamespace(
+            token_to_kv_pool=SimpleNamespace(
+                get_index_k_page_size=lambda _: 64,
+                get_index_k_combined=lambda _: cache,
+            ),
+            forward_metadata=fm,
+            page_size=128,
+            _dsv4_index_topk=2,
+            _dsv41_index_q=lambda *a, **kw: (
+                torch.zeros((1, 4, 64), dtype=torch.uint8),
+                torch.zeros((1, 4, 2, 2), dtype=torch.uint8),
+                torch.ones((1, 4)),
+                1.0,
+            ),
+        )
+        layer = SimpleNamespace(
+            layer_id=1,
+            compress_ratio=1,
+            indexer=SimpleNamespace(
+                owns_k=False,
+                uses_candidates=True,
+                is_candidate_source=False,
+                candidate_block_size=8,
+                head_weight_scale=1.0,
+            ),
+        )
+        batch = SimpleNamespace(
+            out_cache_loc=torch.tensor([128]),
+            forward_mode=SimpleNamespace(
+                is_extend=lambda: False, is_target_verify=lambda: False
+            ),
+        )
+        schedules = []
+
+        def metadata(*args):
+            state = {"snapshot": None}
+            schedules.append(state)
+            return state
+
+        def sparse_logits(q, source, weights, state, count, size):
+            if state["snapshot"] is None:
+                state["snapshot"] = source.view(2, -1)[1, : 64 * 64 : 64].clone()
+            return state["snapshot"].bfloat16()[None, :]
+
+        dg = SimpleNamespace(
+            get_paged_sparse_mqa_logits_metadata=metadata,
+            fp8_fp4_paged_sparse_mqa_logits=sparse_logits,
+        )
+        with (
+            patch(MODULE + ".load_deep_gemm", return_value=dg),
+            patch(MODULE + ".load_topk", return_value=torch_topk),
+        ):
+            first, _ = runtime.index_topk(
+                backend, layer, None, None, torch.tensor([3]), batch
+            )
+            # FIRST owns a snapshot; another layer's Q reuses that snapshot.
+            keys[1, 0, 0] = 9
+            layer.layer_id = 2
+            reused, _ = runtime.index_topk(
+                backend, layer, None, None, torch.tensor([3]), batch
+            )
+            self.assertEqual(sorted(first[0].tolist()), [1, 2])
+            self.assertEqual(sorted(reused[0].tolist()), [1, 2])
+            self.assertEqual(len(schedules), 1)
+            # The graph prologue/new forward resets plans at unchanged addresses.
+            fm.dsv41_deepinfer_plans = {}
+            refreshed, _ = runtime.index_topk(
+                backend, layer, None, None, torch.tensor([3]), batch
+            )
+            self.assertEqual(sorted(refreshed[0].tolist()), [0, 1])
+            self.assertEqual(len(schedules), 2)
+            # Large prefill streams snapshots instead of retaining every K row.
+            batch.forward_mode.is_extend = lambda: True
+            fm.dsv41_deepinfer_plans = {}
+            with patch.object(runtime, "_PREFILL_SNAPSHOT_BYTES", 0, create=True):
+                runtime.index_topk(backend, layer, None, None, torch.tensor([3]), batch)
+                keys[1, 0, 0] = 0
+                streamed, _ = runtime.index_topk(
+                    backend, layer, None, None, torch.tensor([3]), batch
+                )
+            self.assertEqual(sorted(streamed[0].tolist()), [1, 2])
+            self.assertEqual(len(schedules), 4)
+            # Producer identity is checked even without retained chunk plans.
+            fm.dsv41_deepinfer_plans = None
+            # A different source cannot consume this forward's captured K.
+            cache = cache.clone()
+            with self.assertRaisesRegex(RuntimeError, "source"):
+                runtime.index_topk(backend, layer, None, None, torch.tensor([3]), batch)
+
     def test_plan_reset_preserves_perf_window_and_verify_graph_refresh(self):
         import ast
         from pathlib import Path
@@ -345,28 +1110,22 @@ class TestRuntimeRouting(CustomTestCase):
         import ast
         from pathlib import Path
 
-        from sglang.kernels.ops.kvcache.dsv41_npu_index_cache import (
-            copy_dsv41_index_to_blocked,
-        )
         from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.npu.dsv4 import (
             dsv41_deepinfer_indexer as runtime,
         )
 
         source = torch.arange(4 * 64 * 68).to(torch.uint8).view(4, 64, 1, 68)
-        blocked = torch.zeros_like(source)
         full_slots = torch.arange(64, 69)
         copies = []
 
-        def publish(layer, slots):
-            copies.append(slots.clone())
-            copy_dsv41_index_to_blocked(source, blocked, slots)
+        def publish(layer, latent):
+            copies.append(fm.c2_loc.clone())
+            self.assertEqual(latent.shape[0], 5)
 
         pool = SimpleNamespace(
             get_index_k_page_size=lambda _: 64,
             get_index_k_combined=lambda _: source,
-            get_index_k_blocked=lambda _: blocked,
-            update_index_k_blocked=publish,
         )
         fm = SimpleNamespace(c2_loc=full_slots)
         backend = SimpleNamespace(
@@ -374,13 +1133,14 @@ class TestRuntimeRouting(CustomTestCase):
             forward_metadata=fm,
             _dsv41_query_row_count=lambda _: None,
             _low_ratio_compress=lambda *a: torch.zeros(5, 512),
-            _dsv41_index_k_store=lambda *a: None,
+            _dsv41_index_k_store=publish,
             page_size=128,
             _dsv4_index_topk=1,
             _dsv41_index_q=lambda *a, **kw: (
                 torch.zeros((2, 4, 64), dtype=torch.uint8),
                 torch.zeros((2, 4, 4), dtype=torch.uint8),
                 torch.ones((2, 4)),
+                1.0,
             ),
         )
         layer = SimpleNamespace(
@@ -423,13 +1183,10 @@ class TestRuntimeRouting(CustomTestCase):
                 positions=torch.arange(10),
                 forward_batch=batch,
             )
-        expected = blocked.clone()
+        expected = source.clone()
         self.assertEqual(len(copies), 1)
         torch.testing.assert_close(copies[0], full_slots)
-        self.assertTrue(blocked[1].count_nonzero() > 0)
-        # Tail metadata exposes only the final source row. A duplicate update
-        # would overwrite it from the changed source bytes below.
-        source.zero_()
+        # Tail queries read the full native plane without a duplicate publication.
         backend.forward_metadata = SimpleNamespace(
             c2_loc=full_slots[-1:],
             actual_seq_lengths_kv=torch.tensor([10]),
@@ -441,7 +1198,8 @@ class TestRuntimeRouting(CustomTestCase):
             patch(MODULE + ".load_topk", return_value=torch_topk),
         ):
             runtime.index_topk(backend, layer, None, None, torch.tensor([8, 9]), batch)
-        torch.testing.assert_close(blocked, expected)
+        torch.testing.assert_close(source, expected)
+        self.assertEqual(len(copies), 1)
 
     def test_perf_flashmla_and_staged_topk_epilogue_follow_deepinfer(self):
         import ast
@@ -509,6 +1267,7 @@ class TestRuntimeRouting(CustomTestCase):
                 torch.zeros((1, 4, 64), dtype=torch.uint8),
                 torch.zeros((1, 4, 4), dtype=torch.uint8),
                 torch.ones((1, 4)),
+                1.0,
             )
 
         backend = SimpleNamespace(
@@ -560,11 +1319,9 @@ class TestRuntimeRouting(CustomTestCase):
         self.assertEqual(result.item(), 2)
         self.assertIs(seen["index_q_b"], projection)
         self.assertIs(seen["forward_batch"], batch)
+        self.assertTrue(seen["return_weight_scale"])
 
-    def test_first_prefill_chunk_publishes_all_c2_slots_once(self):
-        from sglang.kernels.ops.kvcache.dsv41_npu_index_cache import (
-            copy_dsv41_index_to_blocked,
-        )
+    def test_prefill_chunks_read_native_c2_without_copying_cache(self):
         from sglang.srt.hardware_backend.npu.dsv4 import (
             dsv41_deepinfer_indexer as runtime,
         )
@@ -574,10 +1331,8 @@ class TestRuntimeRouting(CustomTestCase):
             .to(torch.uint8)
             .reshape(4, 64, 1, 68)
         )
-        blocked = torch.full_like(source, 211)
         new_slots = torch.arange(64, 69)
-        expected = blocked.clone()
-        copy_dsv41_index_to_blocked(source, expected, new_slots)
+        expected = source.clone()
         fm = SimpleNamespace(
             actual_seq_lengths_kv=torch.tensor([10], dtype=torch.int32),
             actual_seq_lengths_q_pa=torch.tensor([0, 9], dtype=torch.int32),
@@ -589,7 +1344,6 @@ class TestRuntimeRouting(CustomTestCase):
             token_to_kv_pool=SimpleNamespace(
                 get_index_k_page_size=lambda ratio: 64,
                 get_index_k_combined=lambda layer: source,
-                get_index_k_blocked=lambda layer: blocked,
             ),
             forward_metadata=fm,
             page_size=128,
@@ -598,6 +1352,7 @@ class TestRuntimeRouting(CustomTestCase):
                 torch.zeros((9, 4, 64), dtype=torch.uint8),
                 torch.zeros((9, 4, 2, 2), dtype=torch.uint8),
                 raw_weights,
+                0.37,
             ),
         )
         layer = SimpleNamespace(
@@ -623,7 +1378,8 @@ class TestRuntimeRouting(CustomTestCase):
 
         def logits(*args, **kwargs):
             # Every new K is available even when the first chunk has only two Q rows.
-            torch.testing.assert_close(blocked, expected)
+            self.assertIs(args[1], source)
+            torch.testing.assert_close(source, expected)
             torch.testing.assert_close(
                 args[2], (raw_weights[: args[2].shape[0]].float() * 0.37).bfloat16()
             )
@@ -640,10 +1396,10 @@ class TestRuntimeRouting(CustomTestCase):
                 backend, layer, None, None, torch.arange(1, 10), batch
             )
         self.assertEqual(result.flatten().tolist(), [0, 0, 1, 1, 2, 2, 3, 3, 4])
-        self.assertIs(select.call_args_list[0].kwargs["cache_update"][2], new_slots)
         self.assertTrue(
             all(
-                call.kwargs["cache_update"] is None
+                not call.kwargs.get("blocked", False)
+                and call.kwargs.get("cache_update") is None
                 for call in select.call_args_list[1:]
             )
         )
@@ -696,6 +1452,7 @@ class TestRuntimeRouting(CustomTestCase):
                 torch.zeros((1, 4, 64), dtype=torch.uint8),
                 torch.zeros((1, 4, 2, 2), dtype=torch.uint8),
                 torch.ones((1, 4)),
+                1.0,
             ),
         )
         layer = SimpleNamespace(
@@ -739,15 +1496,15 @@ class TestRuntimeRouting(CustomTestCase):
             self.assertEqual(third.item(), 6)
             self.assertIsNot(dg.calls[1][5], dg.calls[2][5])
 
-    def test_c2_uses_blocked_page_units_and_live_device_verify_lengths(self):
+    def test_c2_uses_native_pages_and_live_device_verify_lengths(self):
         from sglang.srt.hardware_backend.npu.dsv4.dsv41_deepinfer_indexer import (
             index_topk,
         )
 
-        cache = torch.zeros((16, 64, 1, 68), dtype=torch.uint8)
+        cache = torch.zeros((16, 128, 1, 68), dtype=torch.uint8)
         pool = SimpleNamespace(
             get_index_k_page_size=lambda ratio: 128,
-            get_index_k_blocked=lambda layer: cache,
+            get_index_k_combined=lambda layer: cache,
         )
         fm = SimpleNamespace(
             actual_seq_lengths_kv=torch.tensor([257], dtype=torch.int32),
@@ -765,6 +1522,7 @@ class TestRuntimeRouting(CustomTestCase):
                 torch.zeros((2, 4, 64), dtype=torch.uint8),
                 torch.zeros((2, 4, 2, 2), dtype=torch.uint8),
                 torch.ones((2, 4)),
+                1.0,
             ),
         )
         layer = SimpleNamespace(
@@ -791,10 +1549,10 @@ class TestRuntimeRouting(CustomTestCase):
                 backend, layer, None, None, torch.tensor([255, 256]), batch
             )
         self.assertIs(result, logical)
-        self.assertTrue(call.call_args.kwargs["blocked"])
+        self.assertFalse(call.call_args.kwargs.get("blocked", False))
         self.assertIs(call.call_args.args[3], cache)
         self.assertEqual(call.call_args.args[4].tolist(), [128, 128])
-        self.assertEqual(call.call_args.args[6].tolist(), [[10, 11], [10, 11]])
+        self.assertEqual(call.call_args.args[6].tolist(), [[5], [5]])
 
     def test_prefill_chunks_split_requests_without_expanding_full_query_table(self):
         from sglang.srt.hardware_backend.npu.dsv4 import (
@@ -822,6 +1580,7 @@ class TestRuntimeRouting(CustomTestCase):
                 torch.zeros((5, 4, 64), dtype=torch.uint8),
                 torch.zeros((5, 4, 2, 2), dtype=torch.uint8),
                 torch.ones((5, 4)),
+                1.0,
             ),
         )
         layer = SimpleNamespace(

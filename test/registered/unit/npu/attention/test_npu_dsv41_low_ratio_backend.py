@@ -674,7 +674,6 @@ class TestDeepInferIndexStorage(CustomTestCase):
     def _pool(*, ratio=2, page_size=64):
         pool = object.__new__(dsv4_memory_pool.DSV41NPUIndexerPool)
         pool._combined_index_k = True
-        pool._blocked_index_k = ratio == 2
         pool._kernel_page_size = pool.page_size = page_size
         pool.size = (512 + 256) // ratio
         pool.index_head_dim = 128
@@ -696,12 +695,8 @@ class TestDeepInferIndexStorage(CustomTestCase):
                 self.assertEqual(
                     page[kp * 64 + 17 * 4 : kp * 64 + 18 * 4].tolist(), [23] * 4
                 )
-                self.assertNotEqual(
-                    pool.get_index_k_blocked(0).data_ptr(),
-                    pool.get_index_k_combined(0).data_ptr(),
-                )
 
-    def test_pd_transfers_native_and_blocked_bytes_once_per_full_page(self):
+    def test_pd_transfers_combined_bytes_once_per_full_page(self):
         pool = self._pool()
         kv = torch.zeros((4, 128, 1, 288), dtype=torch.uint8)
         owner = SimpleNamespace(
@@ -711,15 +706,15 @@ class TestDeepInferIndexStorage(CustomTestCase):
             _indexer_pool=lambda _: pool,
         )
         ptrs, lens, items = DSV4NPUTokenToKVPool.get_contiguous_buf_infos(owner)
-        self.assertEqual(items, [128 * 288, 128 * 68, 128 * 68])
-        self.assertEqual(len(set(ptrs)), 3)
+        self.assertEqual(items, [128 * 288, 128 * 68])
+        self.assertEqual(len(set(ptrs)), 2)
         self.assertEqual(lens[1], pool.get_index_k_combined(0).nbytes)
-        self.assertEqual(lens[2], pool.get_index_k_blocked(0).nbytes)
 
-    def test_c1_allocates_only_combined_cache(self):
-        pool = self._pool(ratio=1)
-        self.assertEqual(len(pool.contiguous_page_row_buffers()), 1)
-        self.assertEqual(pool._blocked_storage, [])
+    def test_c1_and_c2_allocate_only_combined_cache(self):
+        for ratio in (1, 2):
+            pool = self._pool(ratio=ratio)
+            self.assertEqual(len(pool.contiguous_page_row_buffers()), 1)
+            self.assertFalse(hasattr(pool, "_blocked_storage"))
 
     def test_pd_layer_ids_follow_each_cache_region_on_a_pp_stage(self):
         owner = SimpleNamespace(
@@ -727,9 +722,7 @@ class TestDeepInferIndexStorage(CustomTestCase):
             index_pools={1: self._pool(ratio=1), 2: self._pool(ratio=2)},
             sources_by_ratio={1: [12], 2: [13]},
         )
-        self.assertEqual(
-            DSV4NPUTokenToKVPool.get_kv_layer_ids(owner), [12, 12, 13, 13, 13]
-        )
+        self.assertEqual(DSV4NPUTokenToKVPool.get_kv_layer_ids(owner), [12, 12, 13, 13])
 
     def test_pd_tag_retains_flashmla_and_mqsmla_row_sizes(self):
         owner = object.__new__(DSV4NPUTokenToKVPool)
@@ -760,11 +753,10 @@ class TestDeepInferIndexStorage(CustomTestCase):
                 owner.compressed_kv_layout = lambda _: compressed
                 self.assertEqual(
                     owner.pd_kv_layout(),
-                    expected + f",index:deepinfer-combined-v1-p{DSV41_INDEX_PAGE_SIZE}"
-                    "+c2-blocked64-v1",
+                    expected + f",index:deepinfer-combined-v1-p{DSV41_INDEX_PAGE_SIZE}",
                 )
 
-    def test_blocked_budget_matches_reserved_and_padding_rows(self):
+    def test_combined_cache_does_not_add_a_second_c2_budget(self):
         from sglang.srt.model_executor.pool_configurator import (
             DSV4PoolConfigurator,
         )
@@ -787,8 +779,7 @@ class TestDeepInferIndexStorage(CustomTestCase):
                     512 * cfg._compressed_bytes_per_full_token(2)
                     + cfg._get_low_ratio_kv_padding_bytes(512)
                 )
-        pool = self._pool(page_size=DSV41_INDEX_PAGE_SIZE)
-        self.assertEqual(totals[1] - totals[0], pool.get_index_k_blocked(0).nbytes)
+        self.assertEqual(totals[1], totals[0])
 
 
 class TestCompact1d(unittest.TestCase):
@@ -911,7 +902,7 @@ class TestWindowIndices(unittest.TestCase):
         self.assertFalse(window.layout.has_history)
         self.assertFalse(window.layout.history_valid.any())
         with patch(
-            "sglang.srt.hardware_backend.npu.dsv4.npu_request_window._row_view",
+            "sglang.srt.hardware_backend.npu.dsv4.npu_request_window.copy_request_window_rows",
             side_effect=AssertionError("unexpected history gather"),
         ):
             self.assertIs(window.buffer(0), window.workspace)

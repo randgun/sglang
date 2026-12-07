@@ -35,18 +35,11 @@ def _rows(
         row = base + lane
         tl.store(VISIBLE + row, 0, row < ROWS)
         tl.store(OWNERS + row, REQUESTS + row, row < ROWS)
-        for tile in range(tl.cdiv(COLS, BLOCK)):
-            col = tile * BLOCK + col_lane
-            tl.store(
-                OUT + row[:, None] * COLS + col[None, :],
-                0,
-                (row < ROWS)[:, None] & (col < COLS)[None, :],
-            )
     for request in range(tl.program_id(0), REQUESTS, tl.num_programs(0)):
         start = tl.minimum(tl.maximum(tl.load(CU + request) - QUERY_START, 0), last)
         stop = tl.minimum(tl.maximum(tl.load(CU + request + 1) - QUERY_START, 0), last)
         final = tl.maximum(tl.load(KV + request), 0) // RATIO
-        page_count = tl.cdiv(final, PAGE_SIZE)
+        page_count = tl.minimum(tl.cdiv(final, PAGE_SIZE), COLS)
         for base in range(start, stop, 4):
             row = base + lane
             active = row < stop
@@ -57,7 +50,7 @@ def _rows(
             live = active & (visible > 0)
             tl.store(VISIBLE + row, visible, active)
             tl.store(OWNERS + row, tl.where(live, request, REQUESTS + row), active)
-            for tile in range(tl.cdiv(COLS, BLOCK)):
+            for tile in range(tl.cdiv(page_count, BLOCK)):
                 col = tile * BLOCK + col_lane
                 page = tl.load(
                     PAGES
@@ -74,7 +67,7 @@ def _rows(
                 tl.store(
                     OUT + row[:, None] * COLS + col[None, :],
                     value,
-                    active[:, None] & (col < COLS)[None, :],
+                    active[:, None] & (col < page_count)[None, :],
                 )
 
 
@@ -126,12 +119,16 @@ def _token_rows(
         live = active & (visible > 0)
         tl.store(VISIBLE + row, visible, row < ROWS)
         tl.store(OWNERS + row, tl.where(live, owner, REQUESTS + row), row < ROWS)
-        for tile in range(tl.cdiv(COLS, BLOCK)):
+        page_count = tl.minimum(tl.cdiv(tl.maximum(final, 0), PAGE_SIZE), COLS)
+        # Like vLLM, only initialize referenced pages. The reserved model
+        # context can be 1M tokens even when a request uses a short prefix.
+        used_columns = tl.max(tl.where(live, page_count, 0), axis=0)
+        for tile in range(tl.cdiv(used_columns, BLOCK)):
             col = tile * BLOCK + tl.arange(0, BLOCK)
             valid = (
                 live[:, None]
                 & (col < COLS)[None, :]
-                & (col[None, :] < tl.cdiv(final, PAGE_SIZE)[:, None])
+                & (col[None, :] < page_count[:, None])
             )
             page = tl.load(
                 PAGES
@@ -143,7 +140,7 @@ def _token_rows(
             tl.store(
                 OUT + row[:, None] * COLS + col[None, :],
                 tl.where(valid, page * PAGE_FACTOR + col[None, :] % PAGE_FACTOR, 0),
-                (row < ROWS)[:, None] & (col < COLS)[None, :],
+                live[:, None] & (col[None, :] < page_count[:, None]),
             )
 
 

@@ -192,21 +192,29 @@ def prime_rope_cos_sin(attn_modules, forward_batch, positions) -> None:
     memo: dict = {}
     for attn in attn_modules:
         freqs_cis = attn.freqs_cis
-        fwd_key = (id(freqs_cis), torch.bfloat16, False)
-        if fwd_key in memo:
-            continue
-        cos, sin = Dsv4NpuRoPE.for_freqs(
-            freqs_cis, getattr(attn, "rotary_emb", None)
-        ).get_cos_sin(
-            positions,
-            torch.bfloat16,
-            view_4d=True,
-            inverse=False,
-            allow_build=False,
-            cache_dtype=torch.bfloat16,
-        )
-        memo[fwd_key] = (positions, cos, sin)
-        memo[(id(freqs_cis), torch.bfloat16, True)] = (positions, cos, -sin)
+        dtypes = [torch.bfloat16]
+        if (
+            getattr(getattr(attn, "indexer", None), "_npu_indexer_qw_weight", None)
+            is not None
+        ):
+            dtypes.append(torch.float32)
+        for dtype in dtypes:
+            fwd_key = (id(freqs_cis), dtype, False)
+            if fwd_key in memo:
+                continue
+            cos, sin = Dsv4NpuRoPE.for_freqs(
+                freqs_cis, getattr(attn, "rotary_emb", None)
+            ).get_cos_sin(
+                positions,
+                dtype,
+                view_4d=True,
+                inverse=False,
+                allow_build=False,
+                cache_dtype=dtype,
+            )
+            memo[fwd_key] = (positions, cos, sin)
+            if dtype == torch.bfloat16:
+                memo[(id(freqs_cis), dtype, True)] = (positions, cos, -sin)
     setattr(forward_batch, _ROPE_MEMO_ATTR, memo)
 
 

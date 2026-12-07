@@ -1163,7 +1163,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             return (
                 "PD DeepInfer index caches require matching DCP layouts; "
-                "combined and blocked page records cannot be repartitioned "
+                "combined page records cannot be repartitioned "
                 "with token-row DCP relayout."
             )
         if (

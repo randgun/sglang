@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import (
+    CapabilityRequirement,
+    DeviceType,
+    KernelBackend,
+    KernelSpec,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -49,6 +54,36 @@ def reshape_and_cache_flash(
 
 
 __all__ = ["reshape_and_cache_flash"]
+
+for _op, _target, _backend in (
+    (
+        "copy_request_window_rows",
+        "npu_request_window_copy:copy_request_window_rows",
+        KernelBackend.KDA,
+    ),
+    (
+        "write_dsv41_index_k_cache",
+        "dsv41_npu_index_writer:write_dsv41_index_k_cache",
+        KernelBackend.TRITON,
+    ),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"kvcache.{_op}",
+            backend=_backend,
+            target=f"sglang.kernels.ops.kvcache.{_target}",
+            capabilities=frozenset({CapabilityRequirement.NPU}),
+        )
+    )
+    register_kernel(
+        KernelSpec(
+            op=f"kvcache.{_op}",
+            backend=KernelBackend.TORCH,
+            target=f"sglang.kernels.ops.kvcache.{_target}",
+            capabilities=frozenset({CapabilityRequirement(device=DeviceType.CPU)}),
+        )
+    )
+del _op, _target, _backend
 
 
 # Other Triton kernels migrated into this group (from attention/mem_cache

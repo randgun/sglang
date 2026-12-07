@@ -411,9 +411,8 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
     :meth:`set_index_k_scale` is not used.
     """
 
-    def __init__(self, *args, kernel_page_size: int, compress_ratio: int = 1, **kwargs):
+    def __init__(self, *args, kernel_page_size: int, **kwargs):
         self._combined_index_k = use_deepinfer_index_k()
-        self._blocked_index_k = self._combined_index_k and compress_ratio == 2
         super().__init__(*args, kernel_page_size=kernel_page_size, **kwargs)
 
     def _create_buffer(self):
@@ -427,7 +426,6 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         kp = self._kernel_page_size
         num_pages = (self.size + kp + 1) // kp
         self._combined_storage = []
-        self._blocked_storage = []
         self.index_k_buffer = []
         self.index_scale_buffer = []
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -442,14 +440,6 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
                 self.index_scale_buffer.append(
                     storage[:, kp * 64 :].view(num_pages, kp, 1, 4)
                 )
-                if self._blocked_index_k:
-                    self._blocked_storage.append(
-                        torch.zeros(
-                            (num_pages * (kp // 64), 64, 1, 68),
-                            dtype=torch.uint8,
-                            device=self.device,
-                        )
-                    )
 
     def get_index_k_combined_block(self, layer_id: int) -> torch.Tensor:
         storage = self._combined_storage[layer_id]
@@ -458,18 +448,6 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
     def get_index_k_combined(self, layer_id: int) -> torch.Tensor:
         storage = self._combined_storage[layer_id]
         return storage.view(storage.shape[0], self._kernel_page_size, 1, 68)
-
-    def get_index_k_blocked(self, layer_id: int) -> torch.Tensor:
-        return self._blocked_storage[layer_id]
-
-    def update_index_k_blocked(self, layer_id: int, loc: torch.Tensor) -> None:
-        from sglang.kernels.ops.kvcache.dsv41_npu_index_cache import (
-            copy_dsv41_index_to_blocked,
-        )
-
-        copy_dsv41_index_to_blocked(
-            self.get_index_k_combined(layer_id), self.get_index_k_blocked(layer_id), loc
-        )
 
     def indexer_buffer_info(self) -> DSV4IndexerBufferInfo:
         if self._combined_index_k:
@@ -487,10 +465,7 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
 
     def contiguous_page_row_buffers(self) -> List[torch.Tensor]:
         if self._combined_index_k:
-            return self._combined_storage + [
-                buf.view(-1, self._kernel_page_size * 68)
-                for buf in self._blocked_storage
-            ]
+            return self._combined_storage
         if is_npu_arch35():
             return super().contiguous_page_row_buffers()
         return [buf.view(torch.uint8).flatten(1) for buf in self.index_k_buffer]
@@ -602,9 +577,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         ]
         layouts = [self._npu_layout_tag(self._window_kv_layout()), *compressed]
         if use_deepinfer_index_k() and self._is_v41_model():
-            layouts.append(
-                f"index:deepinfer-combined-v1-p{DSV41_INDEX_PAGE_SIZE}+c2-blocked64-v1"
-            )
+            layouts.append(f"index:deepinfer-combined-v1-p{DSV41_INDEX_PAGE_SIZE}")
         return ",".join(layouts)
 
     @property
@@ -820,7 +793,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 "force_fp4 indexer pools on NPU are the DeepSeek-V4.1 low-ratio "
                 f"pools, but compression_ratios={list(self.compression_ratios)}"
             )
-            # C2 additionally owns the persistent blocked MQA companion.
+            # C1 and C2 share the native combined index-cache row format.
             pool = DSV41NPUIndexerPool(
                 size,
                 page_size,
@@ -832,7 +805,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 kernel_page_size=page_size,
                 use_fp4_indexer=is_npu_arch35(),
                 global_page_size=global_page_size,
-                compress_ratio=compress_ratio,
             )
             # Same fp4 reference-rounding marker the base sets for `force_fp4`
             # pools; index_k_page8 is CUDA/AITER-only and stays False here.
@@ -963,8 +935,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 layer_ids = self.sources_by_ratio[ratio]
                 ids.extend(layer_ids)  # compressed attention KV
                 ids.extend(layer_ids)  # native combined index K and scales
-                if pool._blocked_index_k:
-                    ids.extend(layer_ids)
             return ids
         c4_ids = self.sources_by_ratio.get(4, [])
         indexer_pool = self._indexer_pool(4)
@@ -1083,19 +1053,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         item = self.layer_mapping[layer_id]
         return self._indexer_pool(item.compress_ratio).get_index_k_combined(
             item.compress_layer_id
-        )
-
-    def get_index_k_blocked(self, layer_id: int) -> torch.Tensor:
-        self.wait_layer_transfer(layer_id)
-        item = self.layer_mapping[layer_id]
-        return self._indexer_pool(item.compress_ratio).get_index_k_blocked(
-            item.compress_layer_id
-        )
-
-    def update_index_k_blocked(self, layer_id: int, loc: torch.Tensor) -> None:
-        item = self.layer_mapping[layer_id]
-        self._indexer_pool(item.compress_ratio).update_index_k_blocked(
-            item.compress_layer_id, loc
         )
 
     def get_compress_buffer(

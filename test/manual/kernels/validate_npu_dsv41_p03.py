@@ -10,6 +10,8 @@ DeepSelect's Ascend backend, and the matching torch_npu/CANN environment::
 The test directly calls the optimized public kernel API. Missing NPU/native
 dependencies fail the run. Timings cover the indexer kernels and metadata only;
 serving throughput and the CANN QLI baseline require a separate model run.
+Use ``--device cpu`` to exercise the fixtures and CPU helper contracts; native
+MQA, graph replay and timings are recorded as not run in this mode.
 """
 
 from __future__ import annotations
@@ -201,10 +203,12 @@ def check_selection(indices, scores, eligible, topk, atol, rtol):
     assert torch.isin(live, eligible).all(), "noncausal or noncandidate index"
     if count:
         threshold = scores[eligible].topk(count).values[-1]
-        tolerance = atol + rtol * threshold.abs()
-        assert scores[live].min() >= threshold - tolerance, (
-            "top-k missed a higher score"
+        lower_bound = (
+            threshold
+            if torch.isinf(threshold)
+            else threshold - atol - rtol * threshold.abs()
         )
+        assert scores[live].min() >= lower_bound, "top-k missed a higher score"
 
 
 def assert_outputs(fixture, result, args, sparse_candidates):
@@ -237,7 +241,8 @@ def assert_outputs(fixture, result, args, sparse_candidates):
             )
         block_scores = torch.stack(
             [chunk.max() for chunk in scores.split(args.block_size)]
-        )
+        ).clamp_max(torch.finfo(torch.bfloat16).max)
+        block_scores[-1] = torch.inf
         check_selection(
             candidates[row],
             block_scores,
@@ -247,6 +252,8 @@ def assert_outputs(fixture, result, args, sparse_candidates):
             args.rtol,
         )
         chosen = candidates[row][candidates[row] >= 0].long()
+        assert int(chosen[-1]) == len(block_scores) - 1, "last block must be selected"
+        assert (chosen[1:] > chosen[:-1]).all(), "candidate IDs must be sorted"
         expected_length = sum(
             min(args.block_size, len(scores) - int(b) * args.block_size) for b in chosen
         )
@@ -314,9 +321,11 @@ def check_cache_writer(device):
             copy_dsv41_index_to_blocked(combined, blocked, slots)
 
         launch()
-        graph = torch.npu.NPUGraph()
-        with torch.npu.graph(graph):
-            launch()
+        graph = None
+        if device != "cpu":
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                launch()
         for step in range(3):
             live = torch.tensor(
                 [step, 15 + step, 63, 64, rows - 1, -1, rows], dtype=torch.int64
@@ -324,8 +333,11 @@ def check_cache_writer(device):
             data.bitwise_xor_(step + 3)
             combined.copy_(pack_pages(data, scales, False))
             slots.copy_(live)
-            graph.replay()
-            torch.npu.synchronize()
+            if graph is None:
+                launch()
+            else:
+                graph.replay()
+                torch.npu.synchronize()
             valid = live[(live >= 0) & (live < rows)]
             expected_k[valid] = data.reshape(rows, 64)[valid]
             expected_sf[valid] = scales.reshape(rows, 4)[valid]
@@ -333,138 +345,43 @@ def check_cache_writer(device):
                 expected_k.view(-1, 64, 64), expected_sf.view(-1, 64, 4), True
             )
             torch.testing.assert_close(blocked.cpu(), expected, rtol=0, atol=0)
-    return {"status": "passed", "native_page_sizes": [64, 128], "graph_replays": 3}
+    return {
+        "status": "passed",
+        "native_page_sizes": [64, 128],
+        "graph_replays": 0 if device == "cpu" else 3,
+    }
 
 
 def check_candidate_helpers(device, args):
-    """Compare fused kernels with the original Torch chains at tile boundaries."""
-    from sglang.kernels.ops.attention.dsv4.ascend_mqa import (
-        _candidate_scores,
-        candidate_lengths,
-        restore_candidate_indices,
-    )
+    """Use the pinned vendor contract and its independent valid-prefix oracle."""
+    from validate_npu_dsv41_candidates import benchmark, run_case
 
-    def torch_lengths(blocks, visible, size):
-        lengths = (visible[:, None] - blocks * size).clamp(min=0, max=size)
-        return lengths.masked_fill(blocks < 0, 0).sum(1).int()
-
-    def torch_restore(indices, blocks, visible, size):
-        slot = torch.div(indices.clamp(min=0), size, rounding_mode="floor")
-        block = blocks.gather(1, slot.clamp(max=blocks.shape[1] - 1).long())
-        logical = block * size + indices.remainder(size)
-        valid = (
-            (indices >= 0)
-            & (slot < blocks.shape[1])
-            & (block >= 0)
-            & (logical < visible[:, None])
+    reports = [
+        run_case(device, rows, width, size, args.seed, replays=args.replays)
+        for rows, width, size in (
+            (0, 17, 8),
+            (1, 1, 8),
+            (3, 17, 8),
+            (8, 67 * 8 - 3, 8),
+            (8, 67 * 16 - 3, 16),
         )
-        return torch.where(valid, logical, -1).int()
+    ]
+    if args.benchmark:
+        from types import SimpleNamespace
 
-    def torch_scores(scores, visible, size):
-        columns = torch.arange(scores.shape[1], device=scores.device)
-        masked = scores.masked_fill(columns[None, :] >= visible[:, None], -torch.inf)
-        masked = torch.nn.functional.pad(
-            masked, (0, -masked.shape[1] % size), value=-torch.inf
+        reports.append(
+            {
+                "timings": benchmark(
+                    SimpleNamespace(
+                        rows=8,
+                        context=max(512, args.context),
+                        seed=args.seed,
+                        repeats=args.repeats,
+                        rounds=5,
+                    )
+                )
+            }
         )
-        return masked.view(scores.shape[0], -1, size).amax(-1), (
-            (visible + size - 1) // size
-        ).int()
-
-    reports = []
-    for size in (8, 16):
-        rows, capacity, topk = 8, 67, 513
-        width = capacity * size - 3
-        # Noncontiguous views exercise the native pointer/stride contract.
-        blocks = torch.empty((rows, capacity * 2), dtype=torch.int32, device=device)[
-            :, ::2
-        ]
-        indices = torch.empty((rows, topk * 2), dtype=torch.int32, device=device)[
-            :, ::2
-        ]
-        visible = torch.empty(rows * 2, dtype=torch.int32, device=device)[::2]
-        scores = torch.empty((rows, width * 2), dtype=torch.bfloat16, device=device)[
-            :, ::2
-        ]
-
-        def update(step):
-            b = torch.arange(capacity, dtype=torch.int32).repeat(rows, 1).roll(step, 1)
-            b[:, step::7] = -1
-            i = torch.arange(topk, dtype=torch.int32).repeat(rows, 1) + step
-            i[:, ::13] = -1
-            i[:, -1] = capacity * size + step
-            v = torch.tensor(
-                [0, 1, size - 1, size, size + 1, width - 1, width, width],
-                dtype=torch.int32,
-            ).roll(step)
-            s = (
-                torch.arange(rows * width, dtype=torch.float32)
-                .reshape(rows, width)
-                .remainder(97)
-            )
-            s[torch.arange(width)[None, :] >= v[:, None]] = torch.nan
-            s = s.bfloat16()
-            blocks.copy_(b)
-            indices.copy_(i)
-            visible.copy_(v)
-            scores.copy_(s)
-            return (
-                torch_lengths(b, v, size),
-                torch_restore(i, b, v, size),
-                *torch_scores(s, v, size),
-            )
-
-        def launch():
-            return (
-                candidate_lengths(blocks, visible, size),
-                restore_candidate_indices(indices, blocks, visible, size),
-                *_candidate_scores(scores, visible, size),
-            )
-
-        expected = update(0)
-        actual = launch()
-        for got, want in zip(actual, expected):
-            torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
-        graph = torch.npu.NPUGraph()
-        with torch.npu.graph(graph):
-            captured = launch()
-        for step in range(1, args.replays + 1):
-            expected = update(step)
-            graph.replay()
-            torch.npu.synchronize()
-            for got, want in zip(captured, expected):
-                torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
-        torch.testing.assert_close(
-            candidate_lengths(blocks[:, :0], visible, size).cpu(),
-            torch.zeros(rows, dtype=torch.int32),
-            rtol=0,
-            atol=0,
-        )
-        empty_scores, empty_bounds = _candidate_scores(scores[:0], visible[:0], size)
-        assert empty_scores.shape == (0, capacity) and empty_bounds.shape == (0,)
-        report = {"block_size": size, "status": "passed", "graph_replays": args.replays}
-        if args.benchmark:
-            for name, fused, baseline in (
-                (
-                    "candidate_lengths",
-                    lambda: candidate_lengths(blocks, visible, size),
-                    lambda: torch_lengths(blocks, visible, size),
-                ),
-                (
-                    "restore_indices",
-                    lambda: restore_candidate_indices(indices, blocks, visible, size),
-                    lambda: torch_restore(indices, blocks, visible, size),
-                ),
-                (
-                    "block_scores_and_bounds",
-                    lambda: _candidate_scores(scores, visible, size),
-                    lambda: torch_scores(scores, visible, size),
-                ),
-            ):
-                report[name] = {
-                    "fused": measure_us(fused, args.repeats),
-                    "torch_chain": measure_us(baseline, args.repeats),
-                }
-        reports.append(report)
     return reports
 
 
@@ -546,19 +463,34 @@ def check_row_metadata(device, args):
                             break
                 return bounds, owners, table
 
+            def check(actual, expected):
+                bounds, owners, table = (tensor.cpu() for tensor in actual)
+                torch.testing.assert_close(bounds, expected[0], rtol=0, atol=0)
+                torch.testing.assert_close(owners, expected[1], rtol=0, atol=0)
+                # The native kernel writes only the final-length page prefix
+                # for live owners. Padding and dead rows are unspecified.
+                for row in (bounds > 0).nonzero().flatten().tolist():
+                    length = int(fixture.kv_lens[int(owners[row])]) // ratio
+                    extent = math.ceil(length / page_size)
+                    torch.testing.assert_close(
+                        table[row, :extent], expected[2][row, :extent], rtol=0, atol=0
+                    )
+
             expected = update_and_reference(0)
-            actual = launch()
-            for got, want in zip(actual, expected):
-                torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
-            graph = torch.npu.NPUGraph()
-            with torch.npu.graph(graph):
-                captured = launch()
+            check(launch(), expected)
+            graph = None
+            if device != "cpu":
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    captured = launch()
             for step in range(1, args.replays + 1):
                 expected = update_and_reference(step)
-                graph.replay()
-                torch.npu.synchronize()
-                for got, want in zip(captured, expected):
-                    torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+                if graph is None:
+                    captured = launch()
+                else:
+                    graph.replay()
+                    torch.npu.synchronize()
+                check(captured, expected)
             report = {
                 "ratio": ratio,
                 "query_start": query_start,
@@ -566,7 +498,7 @@ def check_row_metadata(device, args):
                 "native_page_size": native_page_size,
                 "page_size": page_size,
                 "status": "passed",
-                "graph_replays": args.replays,
+                "graph_replays": 0 if graph is None else args.replays,
             }
             if args.benchmark:
                 report["metadata"] = measure_us(launch, args.repeats)
@@ -691,6 +623,139 @@ def run_case(args, ratio, width, device):
     return report
 
 
+def check_sparse_reuse(args, device):
+    """Exercise FIRST, same-Q REUSE and changed-Q REUSE in two captured graphs."""
+    from sglang.kernels.ops.attention.dsv4.ascend_candidate_blocks import (
+        candidate_compact_lengths,
+    )
+    from sglang.kernels.ops.attention.dsv4.ascend_mqa import (
+        mqa_topk,
+        prepare_mqa_rows,
+        prepare_sparse_mqa_schedule,
+    )
+
+    def make_state(graph_id):
+        ratio = args.ratios[graph_id % len(args.ratios)]
+        fixture = Fixture(
+            args.batch,
+            max(args.query_widths),
+            args.context,
+            ratio,
+            args.heads,
+            args.seed + graph_id * 1009,
+        )
+        inputs = fixture.upload(device)
+        blocks = external_candidates(fixture, args, 0).to(device)
+        second_query = fixture.q.bitwise_xor(0x51).to(device)
+        second_weights = fixture.weights.roll(1, 1).to(device)
+
+        def score(rows, query, weights, schedule=None, compact=None):
+            return mqa_topk(
+                query,
+                inputs["q_scale"],
+                weights,
+                inputs["combined"],
+                *rows,
+                max_context=math.ceil(args.context / ratio),
+                topk=args.topk,
+                candidates=blocks,
+                candidate_block_size=args.block_size,
+                sparse_schedule=schedule,
+                compact_lengths=compact,
+            )[0]
+
+        def prepare():
+            return prepare_mqa_rows(
+                inputs["kv_lens"],
+                inputs["cu_q"],
+                inputs["positions"],
+                inputs["slots"],
+                inputs["pages"],
+                ratio=ratio,
+                page_size=fixture.page_size,
+                min_slot=1,
+            )
+
+        def launch():
+            rows = prepare()
+            compact = candidate_compact_lengths(blocks, rows[0], args.block_size)
+            schedule = prepare_sparse_mqa_schedule(
+                *rows, fixture.page_size, blocks, args.block_size
+            )
+            assert schedule._paged_sparse_mqa_state[1] is True, "missing FIRST state"
+            first = score(rows, inputs["q"], inputs["weights"], schedule, compact)
+            assert schedule._paged_sparse_mqa_state[1] is False, "FIRST did not run"
+            same_q = score(rows, inputs["q"], inputs["weights"], schedule, compact)
+            changed_q = score(rows, second_query, second_weights, schedule, compact)
+            # Retain the schedule tensor for the full graph lifetime.
+            return rows, (first, same_q, changed_q), schedule
+
+        def check(result):
+            rows, actual, schedule = result
+            assert schedule._paged_sparse_mqa_state[1] is False
+            fresh_first = score(rows, inputs["q"], inputs["weights"])
+            fresh_changed = score(rows, second_query, second_weights)
+            torch.npu.synchronize()
+            # Ties may change output order; the native calls see identical Q/K.
+            for got, expected in zip(actual, (fresh_first, fresh_first, fresh_changed)):
+                torch.testing.assert_close(
+                    got.cpu().sort(1).values,
+                    expected.cpu().sort(1).values,
+                    rtol=0,
+                    atol=0,
+                )
+            cpu_blocks, cpu_first = blocks.cpu(), actual[0].cpu()
+            for row in sample_rows(fixture, args.sample_rows):
+                values = fixture.reference_scores(row)
+                eligible = torch.arange(len(values))
+                eligible = eligible[
+                    torch.isin(eligible // args.block_size, cpu_blocks[row])
+                ]
+                check_selection(
+                    cpu_first[row], values, eligible, args.topk, args.atol, args.rtol
+                )
+
+        def update(step):
+            fixture.refresh(step)
+            fixture.copy_inputs(inputs)
+            blocks.copy_(external_candidates(fixture, args, step + graph_id))
+            second_query.copy_(fixture.q.bitwise_xor((0x51 + step) % 256))
+            second_weights.copy_(fixture.weights.roll(step + 1, 1))
+
+        # A fresh Python metadata object is required for each warmup and capture.
+        for _ in range(2):
+            warmup = launch()
+        check(warmup)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            captured = launch()
+        return graph, captured, update, check, ratio
+
+    states = [make_state(graph_id) for graph_id in range(2)]
+    replay_count = max(2, args.replays)
+    for step in range(1, replay_count + 1):
+        for graph, captured, update, check, _ in states:
+            update(step)
+            graph.replay()
+            check(captured)
+    return {
+        "status": "passed",
+        "graphs": 2,
+        "graph_replays_each": replay_count,
+        "ratios": [state[-1] for state in states],
+        "consumers_per_forward": ["FIRST", "REUSE same Q", "REUSE changed Q"],
+        "reference": "fresh FIRST and CPU FP4 score threshold",
+        "changed_inputs": [
+            "page table",
+            "KV bytes",
+            "lengths",
+            "candidates",
+            "Q",
+            "weights",
+        ],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="npu:0")
@@ -729,6 +794,23 @@ def main():
         )
     if args.topk > 4096 or args.candidates > 4096:
         parser.error("DeepSelect top-k values must not exceed 4096")
+    if args.device == "cpu":
+        if args.benchmark:
+            parser.error("--benchmark requires an Ascend NPU")
+        report = {
+            "device": "cpu",
+            "native_executed": False,
+            "cache_writer": check_cache_writer("cpu"),
+            "candidate_helpers": check_candidate_helpers("cpu", args),
+            "row_metadata": check_row_metadata("cpu", args),
+            "native_mqa": "not run: CPU contract mode",
+            "sparse_reuse": "not run: Ascend NPU required",
+        }
+        print(json.dumps(report), flush=True)
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(report, indent=2) + "\n")
+        return
     try:
         import torch_npu  # noqa: F401
     except ImportError as exc:
@@ -746,6 +828,7 @@ def main():
             "NOT RUN: deep_gemm must be the Ascend build, not the CUDA package"
         )
     report = {
+        "native_executed": True,
         "device": torch.npu.get_device_name(args.device),
         "torch": torch.__version__,
         "deep_gemm": getattr(deep_gemm, "__version__", "unknown"),
@@ -755,6 +838,7 @@ def main():
         "cache_writer": check_cache_writer(args.device),
         "candidate_helpers": check_candidate_helpers(args.device, args),
         "row_metadata": check_row_metadata(args.device, args),
+        "sparse_reuse": check_sparse_reuse(args, args.device),
         "cases": [
             run_case(args, ratio, width, args.device)
             for ratio in args.ratios

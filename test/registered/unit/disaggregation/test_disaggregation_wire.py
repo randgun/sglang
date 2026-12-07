@@ -3025,9 +3025,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
 
     def test_index_layout_survives_registration_and_legacy_frames(self):
         manager = self._manager(2)
-        manager.kv_args.kv_layout = (
-            "v41_fp8,c2:v41_fp4,index:deepinfer-combined-v1+c2-blocked64-v1"
-        )
+        manager.kv_args.kv_layout = "v41_fp8,c2:v41_fp4,index:deepinfer-combined-v1"
         frames = manager.build_receiver_registration_message()
         info = KVArgsRegisterInfo.from_zmq(frames)
         self.assertEqual(info.dst_kv_layout, manager.kv_args.kv_layout)
@@ -3037,9 +3035,9 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         )
         self.assertIn("layout mismatch", mismatch)
 
-    def test_blocked_index_dcp_relayout_is_rejected_before_packing(self):
+    def test_combined_index_dcp_relayout_is_rejected_before_packing(self):
         manager = self._manager(0)
-        layout = "index:deepinfer-combined-v1-p64+c2-blocked64-v1"
+        layout = "index:deepinfer-combined-v1-p64"
         manager.kv_args.kv_layout = layout
         manager.requires_dcp_relayout = lambda *_: True
         manager.prepare_dcp_token_item_lens = Mock(

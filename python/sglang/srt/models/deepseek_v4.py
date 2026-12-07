@@ -978,7 +978,9 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
     if real_num_tokens == 0:
         return
 
-    def _narrow(tensor: torch.Tensor) -> torch.Tensor:
+    def _narrow(tensor):
+        if isinstance(tensor, tuple):
+            return tuple(_narrow(part) for part in tensor)
         return (
             tensor if real_num_tokens >= tensor.shape[0] else tensor[:real_num_tokens]
         )
@@ -999,7 +1001,7 @@ bcg_deepseek_v4_low_ratio_sources = eager_on_graph(deepseek_v4_low_ratio_sources
 
 class _NPUTailAttentionInputs(NamedTuple):
     swa_k: torch.Tensor
-    q_lora: torch.Tensor
+    q_lora: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
 def _npu_tail_attention(
@@ -3096,6 +3098,18 @@ class MQALayer(MqaAttentionBase):
                 kv = None
         elif _is_npu:
             q_lora = self.q_norm(q_lora)
+            if (
+                self.is_dsv41
+                and envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.get()
+                and not use_cp
+                and not get_forward().sp_active
+                and getattr(self.indexer, "_npu_indexer_qw_weight", None) is not None
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.dsv41_indexer_prologue import (
+                    share_q_lora_for_indexer,
+                )
+
+                q_lora = share_q_lora_for_indexer(self.wq_b, self.indexer, q_lora)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
@@ -6384,6 +6398,7 @@ class DeepseekV4ForCausalLM(
             ):
                 module.prepare_npu_c2_projection()
 
+        self._prepare_npu_indexer_qw()
         if is_nextn:
             return
         self._load_npu_engram_gate_basis()
@@ -6407,7 +6422,48 @@ class DeepseekV4ForCausalLM(
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
 
+    def _prepare_npu_indexer_qw(self) -> None:
+        if not (_is_npu and envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.get()):
+            return
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_indexer_prologue import (
+            prepare_indexer_qw,
+            qw_config_supported,
+        )
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if not is_npu_arch35() or not qw_config_supported(
+            self.config, self.quant_config
+        ):
+            return
+        # Configuration is shared across PP ranks, including stages without an
+        # indexer. Captured graphs retain NZ copies, so online updates must be
+        # rejected uniformly before any rank writes new model parameters.
+        self._derived_weight_cache_error = (
+            "Online weight updates require restarting the model when the "
+            "DSV4.1 Flash DeepInfer indexer is enabled: captured NPU graphs "
+            "retain its derived QW NZ weights. Restart with the new weights "
+            "or SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER=0."
+        )
+        for module in self.modules():
+            if not (
+                isinstance(module, MQALayer)
+                and isinstance(module.indexer, DeepseekV41Indexer)
+            ):
+                continue
+            if prepare_indexer_qw(module.indexer):
+                # QW consumes normalized Q-LoRA. The fused main QKV API only
+                # returns projected index_q_b, so keep the ordinary main path.
+                module.use_v41f_qkv_lora = False
+                module._v41f_qkv_w = None
+                module._v41f_qb_w = None
+                module._v41f_index_q_dim = 0
+                module.attn_mqa._v41f_fused_flashmla = False
+
     def precompile_kernels_after_loading(self) -> None:
+        # Model post-load runs before the loader finalizes online/ModelSlim
+        # MXFP8. Rebuild from the final layout here, before graph capture.
+        # DSpark aliases this method without inheriting the target model class.
+        DeepseekV4ForCausalLM._prepare_npu_indexer_qw(self)
         from sglang.srt.layers.moe.mega_moe import (
             build_mega_moe_shared_weights,
             should_fuse_mega_moe_shared_experts,

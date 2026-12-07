@@ -3,6 +3,7 @@
 import msgspec
 import torch
 
+from sglang.kernels.ops.kvcache.npu_request_window_copy import copy_request_window_rows
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.mem_cache.dsv41_request_window import (
@@ -172,11 +173,6 @@ def _cpu_max(values, rows: int) -> int:
         return int(values.max()) if values.numel() else 0
     values = list(values)
     return max(values) if values else 0
-
-
-def _row_view(t: torch.Tensor) -> torch.Tensor:
-    """Use byte views for NPU gather/scatter of one-byte row formats."""
-    return t.view(torch.uint8) if t.element_size() == 1 else t
 
 
 def token_live_rows(forward_batch, rows: int, raw_bs: int, page_size: int, device):
@@ -550,11 +546,14 @@ class NPURequestWindow(RequestWindow):
         self.prepared = None
 
     def _commit_rows(self, layer: int, layout: NPUWindowLayout, rows: slice) -> None:
-        dst = layout.commit_dst[rows]
-        _row_view(self.state[layer]).index_copy_(
-            0, dst, _row_view(self.workspace).index_select(0, layout.commit_src[rows])
+        copy_request_window_rows(
+            self.workspace,
+            self.state[layer],
+            layout.commit_src[rows],
+            layout.commit_dst[rows],
+            tags=self.tags[layer],
+            positions=layout.commit_tags[rows],
         )
-        self.tags[layer].index_copy_(0, dst, layout.commit_tags[rows])
 
     def initialize_dummy_history(self) -> None:
         layout = self.layout
@@ -593,10 +592,11 @@ class NPURequestWindow(RequestWindow):
                     | ~layout.history_valid,
                     msg="replay or window ownership is invalid",
                 )
-            _row_view(self.workspace).index_copy_(
-                0,
-                layout.history_loc.to(torch.int64),
-                _row_view(self.state[layer]).index_select(0, src),
+            copy_request_window_rows(
+                self.state[layer],
+                self.workspace,
+                src,
+                layout.history_loc,
             )
             self.prepared = layer
         return self.workspace

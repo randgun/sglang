@@ -11,6 +11,11 @@ import functools
 import torch
 import torch.nn.functional as F
 
+from .ascend_candidate_blocks import (
+    candidate_block_scores,
+    candidate_compact_lengths,
+    restore_candidate_indices_,
+)
 from .ascend_deepinfer import load_deep_gemm
 from .ascend_mqa_prepare import prepare_mqa_inputs
 
@@ -26,6 +31,15 @@ def prepare_dense_mqa_schedule(visible, owners, heads):
     """Make a K-independent schedule reusable for one batch's query geometry."""
     return load_deep_gemm().get_paged_mqa_logits_metadata(
         visible[:, None], heads, owners
+    )
+
+
+def prepare_sparse_mqa_schedule(
+    visible, owners, pages, page_size, candidates, block_size
+):
+    """Create FIRST state; later consumers reuse its gathered K snapshot."""
+    return load_deep_gemm().get_paged_sparse_mqa_logits_metadata(
+        visible, pages, owners, page_size, candidates, torch.int8, block_size
     )
 
 
@@ -47,6 +61,8 @@ def prepare_mqa_rows(
     ``kv_lens`` counts uncompressed tokens. ``slots`` uses the full KV pool;
     slots below ``min_slot`` belong to its reserved page. Page IDs refer to
     the index cache, with ``page_size`` compressed tokens per page.
+    On NPU only the visible request's final-length page prefix is initialized;
+    dead rows and unused page capacity are never read by DeepGEMM.
     """
     if ratio not in (1, 2) or page_size <= 0:
         raise ValueError("MQA requires ratio 1/2 and a positive page size")
@@ -97,7 +113,10 @@ def prepare_mqa_rows(
     page_count = (final + page_size - 1) // page_size
     page_rows = pages[safe_owner].to(torch.int32)
     if factor != 1:
-        page_rows = (page_rows[:, :, None] * factor + torch.arange(factor)).flatten(1)
+        page_rows = (
+            page_rows[:, :, None] * factor
+            + torch.arange(factor, dtype=page_rows.dtype, device=page_rows.device)
+        ).flatten(1)
     valid_page = (
         torch.arange(page_rows.shape[1])[None, :] < page_count[:, None]
     ) & live[:, None]
@@ -107,9 +126,7 @@ def prepare_mqa_rows(
 def candidate_lengths(blocks, visible, block_size):
     """Valid tokens in sorted candidate blocks, including a partial last block."""
     if blocks.device.type != "cpu":
-        from .ascend_mqa_candidates_triton import candidate_lengths as fused_lengths
-
-        return fused_lengths(blocks, visible, block_size)
+        return candidate_compact_lengths(blocks, visible, block_size)
     valid = (visible[:, None] - blocks * block_size).clamp(min=0, max=block_size)
     return valid.masked_fill(blocks < 0, 0).sum(dim=1).to(torch.int32)
 
@@ -117,11 +134,8 @@ def candidate_lengths(blocks, visible, block_size):
 def restore_candidate_indices(indices, blocks, visible, block_size):
     """Map compact sparse-logit columns to logical compressed-token indices."""
     if indices.device.type != "cpu":
-        from .ascend_mqa_candidates_triton import (
-            restore_candidate_indices as fused_restore,
-        )
-
-        return fused_restore(indices, blocks, visible, block_size)
+        # Compatibility entry point; MQA restores its output in place below.
+        return restore_candidate_indices_(indices.clone(), blocks, block_size)
     block_slot = torch.div(indices.clamp(min=0), block_size, rounding_mode="floor")
     block = blocks.gather(1, block_slot.clamp(max=blocks.shape[1] - 1).long())
     logical = block * block_size + indices.remainder(block_size)
@@ -135,17 +149,7 @@ def restore_candidate_indices(indices, blocks, visible, block_size):
 
 
 def _candidate_scores(scores, visible, block_size):
-    if scores.device.type != "cpu":
-        from .ascend_mqa_candidates_triton import candidate_scores
-
-        return candidate_scores(scores, visible, block_size)
-    cols = torch.arange(scores.shape[1], device=scores.device)
-    scores = scores.masked_fill(cols[None, :] >= visible[:, None], -torch.inf)
-    scores = F.pad(scores, (0, -scores.shape[1] % block_size), value=-torch.inf)
-    blocks = scores.shape[1] // block_size
-    block_scores = scores.reshape(scores.shape[0], blocks, block_size).amax(dim=-1)
-    valid_blocks = ((visible + block_size - 1) // block_size).to(torch.int32)
-    return block_scores, valid_blocks
+    return candidate_block_scores(scores, visible, block_size)
 
 
 def mqa_topk(
@@ -166,6 +170,7 @@ def mqa_topk(
     weight_scale=1.0,
     cache_update=None,
     dense_schedule=None,
+    sparse_schedule=None,
     compact_lengths=None,
 ):
     """Score a query chunk and return logical indices plus optional candidates.
@@ -273,17 +278,18 @@ def mqa_topk(
         end = bounds
     else:
         candidates = candidates.to(torch.int32).contiguous()
-        # Create inside this invocation so capture always records FIRST.
-        # Reusing a host schedule across forwards can replay stale gathered K.
-        schedule = dg.get_paged_sparse_mqa_logits_metadata(
-            bounds,
-            pages,
-            owners,
-            combined.shape[1],
-            candidates,
-            q.dtype,
-            candidate_block_size,
-        )
+        # Runtime owns one schedule per source/candidate set per forward.
+        # Its first consumer gathers K; later consumers use DeepGEMM REUSE.
+        schedule = sparse_schedule
+        if schedule is None:
+            schedule = prepare_sparse_mqa_schedule(
+                bounds,
+                owners,
+                pages,
+                combined.shape[1],
+                candidates,
+                candidate_block_size,
+            )
         scores = dg.fp8_fp4_paged_sparse_mqa_logits(
             (q, scale.contiguous()),
             combined,
@@ -295,20 +301,6 @@ def mqa_topk(
         end = compact_lengths
         if end is None:
             end = candidate_lengths(candidates, bounds, candidate_block_size)
-    indices = select(
-        scores,
-        topk,
-        sorted=False,
-        end=end,
-        indices_type=torch.int32,
-        sorted_index=True,
-        idx_oob_fill_value=-1,
-        return_value=False,
-    )[1]
-    if candidates is not None:
-        indices = restore_candidate_indices(
-            indices, candidates, bounds, candidate_block_size
-        )
     published = None
     if candidate_topk:
         block_scores, block_end = _candidate_scores(
@@ -328,4 +320,17 @@ def mqa_topk(
             block_ids,
             candidate_lengths(block_ids, bounds, candidate_block_size),
         )
+    # vLLM's producer publishes candidates before selecting its own tokens.
+    indices = select(
+        scores,
+        topk,
+        sorted=False,
+        end=end,
+        indices_type=torch.int32,
+        sorted_index=False,
+        idx_oob_fill_value=-1,
+        return_value=False,
+    )[1]
+    if candidates is not None:
+        restore_candidate_indices_(indices, candidates, candidate_block_size)
     return indices, published

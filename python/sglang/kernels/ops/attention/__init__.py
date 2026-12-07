@@ -27,8 +27,18 @@ for _name, _target, _backend in (
     ("prepare_ascend_mqa_rows", "ascend_mqa:prepare_mqa_rows", KernelBackend.TRITON),
     ("ascend_mqa_topk", "ascend_mqa:mqa_topk", KernelBackend.TORCH_NPU),
     (
+        "ascend_dsv41_indexer_prologue",
+        "ascend_indexer_prologue:indexer_prologue_qw",
+        KernelBackend.TORCH_NPU,
+    ),
+    (
         "prepare_ascend_mqa_schedule",
         "ascend_mqa:prepare_dense_mqa_schedule",
+        KernelBackend.DEEPGEMM,
+    ),
+    (
+        "prepare_ascend_sparse_mqa_schedule",
+        "ascend_mqa:prepare_sparse_mqa_schedule",
         KernelBackend.DEEPGEMM,
     ),
     (
@@ -39,12 +49,27 @@ for _name, _target, _backend in (
     (
         "ascend_mqa_candidate_lengths",
         "ascend_mqa:candidate_lengths",
-        KernelBackend.TRITON,
+        KernelBackend.TORCH_NPU,
     ),
     (
         "ascend_mqa_restore_candidates",
         "ascend_mqa:restore_candidate_indices",
-        KernelBackend.TRITON,
+        KernelBackend.TORCH_NPU,
+    ),
+    (
+        "ascend_candidate_block_scores",
+        "ascend_candidate_blocks:candidate_block_scores",
+        KernelBackend.TORCH_NPU,
+    ),
+    (
+        "ascend_candidate_compact_lengths",
+        "ascend_candidate_blocks:candidate_compact_lengths",
+        KernelBackend.TORCH_NPU,
+    ),
+    (
+        "restore_ascend_candidate_indices_",
+        "ascend_candidate_blocks:restore_candidate_indices_",
+        KernelBackend.TORCH_NPU,
     ),
     (
         "compress_c2_projected",
@@ -67,6 +92,15 @@ for _name, _target in (
     ("prepare_ascend_mqa_inputs", "ascend_mqa_prepare:prepare_mqa_inputs"),
     ("ascend_mqa_candidate_lengths", "ascend_mqa:candidate_lengths"),
     ("ascend_mqa_restore_candidates", "ascend_mqa:restore_candidate_indices"),
+    ("ascend_candidate_block_scores", "ascend_candidate_blocks:candidate_block_scores"),
+    (
+        "ascend_candidate_compact_lengths",
+        "ascend_candidate_blocks:candidate_compact_lengths",
+    ),
+    (
+        "restore_ascend_candidate_indices_",
+        "ascend_candidate_blocks:restore_candidate_indices_",
+    ),
 ):
     register_kernel(
         KernelSpec(

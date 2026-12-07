@@ -203,7 +203,11 @@ class TestDsv4PrefillGraphMetadata(CustomTestCase):
 
     def test_tail_capture_rebuilds_plans_without_clearing_eager_metadata(self):
         eager_plan = torch.tensor([11, 12], dtype=torch.int32)
-        live = SimpleNamespace(dsv41_deepinfer_plans={2: eager_plan})
+        source = (eager_plan, (17, 18))
+        live = SimpleNamespace(
+            dsv41_deepinfer_plans={2: eager_plan},
+            dsv41_deepinfer_candidate_source=source,
+        )
         state = Dsv41PrefillGraphMetadata()
         # Exact-tail allocation shallow-copies the live metadata. Its first
         # warmup must detach the plan cache before producing fixed-tail rows.
@@ -211,6 +215,8 @@ class TestDsv4PrefillGraphMetadata(CustomTestCase):
         state.clear_tail_index_outputs()
         self.assertEqual(state.metadata.dsv41_deepinfer_plans, {})
         self.assertIs(live.dsv41_deepinfer_plans[2], eager_plan)
+        self.assertIsNone(state.metadata.dsv41_deepinfer_candidate_source)
+        self.assertIs(live.dsv41_deepinfer_candidate_source, source)
 
         # Every body execution (warmup, then recording) must run the row
         # producer again so its outputs belong to that execution's graph pool.
@@ -221,6 +227,7 @@ class TestDsv4PrefillGraphMetadata(CustomTestCase):
             state.stage_topk(7, plan)
             state.metadata.c2_topk_indices = plan
             state.metadata.dsv41_candidate_blocks = (plan, plan)
+            state.metadata.dsv41_deepinfer_candidate_source = (plan, (marker,))
             state.clear_tail_index_outputs()
             self.assertEqual(state.metadata.dsv41_deepinfer_plans, {})
             self.assertIsNot(state.metadata.dsv41_deepinfer_plans, previous)
@@ -228,6 +235,7 @@ class TestDsv4PrefillGraphMetadata(CustomTestCase):
             self.assertEqual(state.topk_by_layer, {})
             self.assertIsNone(state.metadata.c2_topk_indices)
             self.assertIsNone(state.metadata.dsv41_candidate_blocks)
+            self.assertIsNone(state.metadata.dsv41_deepinfer_candidate_source)
         self.assertIs(live.dsv41_deepinfer_plans[2], eager_plan)
 
 

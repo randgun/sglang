@@ -518,6 +518,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         # plan cache so recording captures row producers without clearing the
         # eager cache or reusing tensors allocated by an earlier warmup.
         self.metadata.dsv41_deepinfer_plans = {}
+        self.metadata.dsv41_deepinfer_candidate_source = None
         self.metadata.c1_topk_indices = None
         self.metadata.c2_topk_indices = None
         self.metadata.dsv41_candidate_blocks = None

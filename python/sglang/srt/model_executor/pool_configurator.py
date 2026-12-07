@@ -1294,7 +1294,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
     _npu_low_ratio_bf16 = False
-    _npu_deepinfer_index = False
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
@@ -1311,9 +1310,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
             arch35 = is_npu_arch35()
-            self._npu_deepinfer_index = (
-                arch35 and envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.get()
-            )
             self._npu_low_ratio_bf16 = not arch35 and any(
                 ratio in (1, 2) for ratio in cfg.compress_ratios
             )
@@ -1713,9 +1709,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         compress state is priced per SWA slot (c4) or as fixed bytes (c128, ratio 2)."""
         if ratio in (1, 2):
             return (
-                self._get_paged_kv_bytes_per_token(ratio)
-                + self.low_ratio_index_bytes
-                * (2 if self._npu_deepinfer_index and ratio == 2 else 1)
+                self._get_paged_kv_bytes_per_token(ratio) + self.low_ratio_index_bytes
             ) / ratio
         if ratio == 4:
             c4_frac = 1 / (4 * self.c4_shrink_factor)
@@ -1728,22 +1722,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
         """Reserved main/indexer pages beyond the token-scaled low-ratio bytes."""
-        if self._npu_deepinfer_index:
-            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                DSV41_INDEX_PAGE_SIZE,
-            )
-
-            # The C2 companion has exactly as many compressed slots as the
-            # native index pool, including its reserved FULL and padding pages.
-            size = (full_tokens + self.page_size) // 2
-            slots = (
-                (size + DSV41_INDEX_PAGE_SIZE + 1) // DSV41_INDEX_PAGE_SIZE
-            ) * DSV41_INDEX_PAGE_SIZE
-            return (
-                self.num_layers(2)
-                * (slots - full_tokens // 2)
-                * self.low_ratio_index_bytes
-            )
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
             if self._npu_low_ratio_bf16:
                 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
