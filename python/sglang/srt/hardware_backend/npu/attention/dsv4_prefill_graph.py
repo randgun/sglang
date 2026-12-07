@@ -91,14 +91,19 @@ def _copy_cu(dst: torch.Tensor, src: torch.Tensor) -> None:
 
 
 def _copy_table(dst: torch.Tensor, src: torch.Tensor, name: str) -> None:
-    dst.zero_()
-    if src.shape[0] > dst.shape[0] or src.shape[1] > dst.shape[1]:
+    rows, cols = src.shape
+    if rows > dst.shape[0] or cols > dst.shape[1]:
         raise RuntimeError(
             f"DSV4 prefill graph {name} overflow: live={tuple(src.shape)} "
             f"captured={tuple(dst.shape)}"
         )
-    rows, cols = src.shape
-    dst[:rows, :cols].copy_(src[:rows, :cols].to(dtype=dst.dtype))
+    # The graph keeps the destination address. A complete overwrite leaves
+    # no stale rows or columns, so only padded tables need clearing.
+    if src.shape == dst.shape and src.dtype == dst.dtype:
+        dst.copy_(src)
+    else:
+        dst.zero_()
+        dst[:rows, :cols].copy_(src.to(dtype=dst.dtype))
 
 
 class _Dsv4PrefillGraphMetadataBase(abc.ABC):
@@ -514,8 +519,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.metadata.dsv41_cmp_lens_c2 = None
 
     def refresh_exact_tail(self, live: ForwardMetadata) -> None:
-        # These dispatch tables describe the exact query shape, not an outer
-        # bucket rounded up from it. Only addresses change in the device ABI.
+        """Update replay data in place without replacing captured buffers."""
         tail = live.late_layer_tail
         expected = self.exact_tail_lengths or (self.num_tokens,)
         if tuple(tail.extend_seq_lens_cpu) != expected:
@@ -544,8 +548,12 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 pos_rows, loc_rows = pos_src.numel(), loc_src.numel()
                 if pos_rows > positions.numel() or loc_rows > locations.numel():
                     raise RuntimeError("DSV4.1 tail compressor exceeded its captured capacity")
-                positions[:pos_rows].copy_(pos_src)
-                locations[:loc_rows].copy_(loc_src)
+                # Replay may compact fewer rows than capture. Clear the
+                # unused positions and mark their slots as non-writable.
+                if pos_rows:
+                    positions[:pos_rows].copy_(pos_src)
+                if loc_rows:
+                    locations[:loc_rows].copy_(loc_src)
                 if pos_rows < positions.numel():
                     positions[pos_rows:].zero_()
                 if loc_rows < locations.numel():
@@ -558,11 +566,21 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 getattr(live, f"c{ratio}_index_page_table"),
                 f"tail c{ratio} index page table",
             )
+        self._copy_exact_tail_dispatch(live.kernel_metadata)
+
+    def _copy_exact_tail_dispatch(self, source: Dict[str, torch.Tensor]) -> None:
+        # Dispatch entries encode the exact SWA request geometry. Unlike a
+        # capacity-sized table, each entry must overwrite its entire buffer.
+        if source.keys() != self.kernel_metadata.keys():
+            raise RuntimeError(
+                "DSV4.1 tail graph dispatch keys changed: "
+                f"captured={sorted(self.kernel_metadata)} replay={sorted(source)}"
+            )
         for key, dst in self.kernel_metadata.items():
-            src = live.kernel_metadata.get(key)
+            src = source[key]
             if src is None or src.shape != dst.shape or src.dtype != dst.dtype:
                 raise RuntimeError(f"DSV4.1 tail graph dispatch ABI changed for {key}")
-        self._copy_kernel_metadata(live.kernel_metadata, strict=True)
+            dst.copy_(src)
 
     def _allocate_fields(self, *, backend, seed: ForwardMetadata) -> None:
         self.ratios = list(backend._dsv41_low_ratios())

@@ -2839,6 +2839,7 @@ class MQALayer(MqaAttentionBase):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[_NPUTailAttentionInputs]]:
         tail_attention = None
         x_linear = x_quant if x_quant is not None else x
+        use_cp = is_cp_active(forward_batch)
         if (
             self.use_v41f_qkv_lora
             and getattr(attn_backend, "use_dsv41_flashmla", False)
@@ -2847,7 +2848,7 @@ class MQALayer(MqaAttentionBase):
                 or forward_batch.forward_mode.is_target_verify()
             )
             and x.shape[0] > 0
-            and not is_cp_active(forward_batch)
+            and not use_cp
         ):
             return (
                 self._forward_prepare_v41f_qkv_lora(
@@ -2876,10 +2877,12 @@ class MQALayer(MqaAttentionBase):
                     and not self.use_fused_qk_norm_rope
                     and k_nope_out is None
                     and k_rope_out is None
-                    and not is_cp_active(forward_batch)
+                    and not use_cp
                     and not is_in_breakable_cuda_graph()
                     and not in_replay_tail_graph()
                 ):
+                    # The eager KV branch below consumes this same pair of
+                    # activation and scale tensors after Wq-a.
                     native_mx_input = self._shared_native_prefill_mx_input(x)
                 if native_mx_input is None:
                     q_lora, _ = self.wq_a(x_linear)
@@ -2887,7 +2890,6 @@ class MQALayer(MqaAttentionBase):
                     q_lora = self._project_native_mx_activation(self.wq_a, native_mx_input)
             qkv_a = None
 
-        use_cp = is_cp_active(forward_batch)
         kv: Optional[torch.Tensor]
 
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
