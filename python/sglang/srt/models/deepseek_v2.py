@@ -1653,11 +1653,20 @@ class DeepseekV2MoE(nn.Module):
 
                 if should_use_mega_gate(self, hidden_states, forward_batch):
                     gate_buf = ascend_ops_mega_moe_buffer(self)
-                    if (
-                        gate_buf is not None
-                        and hidden_states.shape[0] > gate_buf.topk_idx.shape[0]
-                    ):
-                        gate_buf = None
+                    if gate_buf is not None:
+                        capacity = gate_buf.topk_idx.shape[0]
+                        if envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get():
+                            from sglang.srt.hardware_backend.npu.prefill_workspace import (
+                                PREFILL_WORKSPACE_TILE_ROWS,
+                                is_large_prefill_chunk,
+                            )
+
+                            # The small-chunk route keeps independent top-k
+                            # tensors once it exceeds the original tile size.
+                            if not is_large_prefill_chunk():
+                                capacity = min(capacity, PREFILL_WORKSPACE_TILE_ROWS)
+                        if hidden_states.shape[0] > capacity:
+                            gate_buf = None
                     routing = run_mega_gate(
                         self, hidden_states, input_ids_global, gate_buf, forward_batch
                     )

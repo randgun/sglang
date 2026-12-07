@@ -584,19 +584,49 @@ def _npu_combine_premix(
         apply_pre[:, 0] = 1.0
     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 
-    y, post_mix, comb, pre = mhc_pre_dpskv4(
-        x,
-        hc.fn,
-        hc.scale,
-        hc.base,
-        cfg.mult,
-        cfg.sinkhorn_iters,
-        cfg.eps,
-        cfg.rms_eps,
-        pre_mix=apply_pre,
-        return_pre=True,
-        impl=_mhc_pre_impl(),
-    )
+    impl = _mhc_pre_impl()
+    if (
+        envs.SGLANG_NPU_PREFILL_MHC_REUSE_FP32.get()
+        and impl == "torch_native"
+        and x.shape[0] >= 16_384
+        and x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and not torch.is_grad_enabled()
+        and get_forward().is_extend_in_batch
+        and not is_in_prefill_graph_scope()
+        and not torch.npu.is_current_stream_capturing()
+        and (apply_pre is None or apply_pre.shape == x.shape[:-1])
+    ):
+        from sglang.srt.hardware_backend.npu.prefill_mhc_fp32_reuse import (
+            mhc_pre_reuse_fp32,
+        )
+
+        y, post_mix, comb, pre = mhc_pre_reuse_fp32(
+            x,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.eps,
+            cfg.rms_eps,
+            apply_pre,
+        )
+    else:
+        y, post_mix, comb, pre = mhc_pre_dpskv4(
+            x,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.eps,
+            cfg.rms_eps,
+            pre_mix=apply_pre,
+            return_pre=True,
+            impl=impl,
+        )
     state.stats = (pre, post_mix, comb)
     return hc.norm(y)
 

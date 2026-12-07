@@ -743,6 +743,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     global_late_layer_num_tokens_cpu: Optional[List[int]] = None
     global_late_layer_tail_graph_compatible: bool = False
     global_late_layer_exact_single_req: bool = False
+    global_late_layer_exact_swa_requests: bool = False
 
     # For Qwen2-VL
     mrope_positions: torch.Tensor = None
@@ -2033,7 +2034,24 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     and self.batch_size == 1
                     and local_late_rows == SWA_WINDOW
                 )
-                vote_bits = int(tail_graph_compatible) | (int(exact_single_req) << 1)
+                exact_multi_request = envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST.get()
+                exact_swa_requests = False
+                if exact_multi_request and self.forward_mode.is_extend_without_speculative():
+                    lengths = self.extend_seq_lens_cpu
+                    # Each bounded tail is at least a window here. A total of
+                    # one window per request also rules out whole-extend tails.
+                    exact_swa_requests = (
+                        lengths is not None
+                        and len(lengths) == self.batch_size
+                        and self.batch_size > 0
+                        and all(length >= SWA_WINDOW for length in lengths)
+                        and local_late_rows == self.batch_size * SWA_WINDOW
+                    )
+                vote_bits = (
+                    int(tail_graph_compatible)
+                    | (int(exact_single_req) << 1)
+                    | (int(exact_swa_requests) << 2)
+                )
                 late_layout = torch.empty(2 * sync_group_size, dtype=torch.int64)
                 all_gather_single(
                     late_layout,
@@ -2049,6 +2067,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 )
                 self.global_late_layer_exact_single_req = all(
                     v & 2 for v in tail_graph_votes
+                )
+                self.global_late_layer_exact_swa_requests = (
+                    exact_multi_request
+                    and all(v & 4 for v in tail_graph_votes)
+                    and all(rows == late_rows[0] for rows in late_rows)
                 )
 
         TboForwardBatchPreparer.prepare(

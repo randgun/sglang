@@ -7,19 +7,13 @@ fail() {
 }
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-if [[ $# == 0 || $1 == --help ]]; then
-    echo 'Usage: bash run.sh common|peak-4k [--check] [2048|4096|8192|16384|32768 ...]'
+if [[ ${1:-} == --help ]]; then
+    echo 'Usage: bash run.sh [--check] [2048|4096|8192|16384|32768 ...]'
     exit 0
 fi
-variant=$1
-shift
 check=0
 if [[ ${1:-} == --check ]]; then check=1; shift; fi
-case "$variant" in
-    common) chunks=(16384 32768) ;;
-    peak-4k) chunks=(4096) ;;
-    *) fail "Unknown variant '$variant'. Use common or peak-4k." ;;
-esac
+chunks=(16384 32768)
 if (( $# )); then chunks=("$@"); fi
 declare -A seen
 for chunk in "${chunks[@]}"; do
@@ -27,18 +21,16 @@ for chunk in "${chunks[@]}"; do
         2048|4096|8192|16384|32768) ;;
         *) fail "Invalid chunk '$chunk'. Use 2048, 4096, 8192, 16384, or 32768." ;;
     esac
-    [[ $variant == common || $chunk == 4096 ]] || fail 'peak-4k only supports chunk 4096.'
     [[ -z ${seen[$chunk]:-} ]] || fail "Chunk $chunk was listed twice."
     seen[$chunk]=1
 done
 
-: "${REPRO_SOURCE:?set REPRO_SOURCE to the prepared source checkout}"
 : "${MODEL_PATH:?set MODEL_PATH to DeepSeek-V4.1-Flash-1017}"
 : "${ASCEND_HOME_PATH:?source the Ascend CANN 9.3 environment first}"
 : "${REPRO_DEPS:?set REPRO_DEPS to the directory from build_deps.sh}"
 [[ -r "$MODEL_PATH/config.json" ]] || fail "Missing model config under $MODEL_PATH."
 MODEL_PATH=$(realpath -e -- "$MODEL_PATH")
-SGLANG_PATH=$(realpath -e -- "$REPRO_SOURCE")
+SGLANG_PATH=$(cd "$here/../../.." && pwd)
 deps=$(realpath -e -- "$REPRO_DEPS")
 
 export MODEL_PATH
@@ -46,16 +38,14 @@ export SGLANG_PATH
 bench="$SGLANG_PATH/scripts/sglang_cann93_benchmark"
 results=$(realpath -m -- "${REPRO_RESULTS:-$PWD/prefill-runs}")
 
-(cd "$SGLANG_PATH" && sha256sum --quiet -c "$here/$variant.sha256") ||
-    fail "Source at $SGLANG_PATH does not match $variant. Run prepare_source.sh."
 (cd "$deps" && sha256sum --quiet -c "$here/qli.sha256") ||
     fail "QLI in $deps does not match the reference. Run build_deps.sh."
 (cd "$deps/deepgemm" && sha256sum --quiet -c "$here/deepgemm.sha256") ||
     fail "DeepGEMM in $deps does not match the reference. Run build_deps.sh."
 
 mkdir -p "$results"
-run=$(mktemp -d "$results/$variant.XXXXXX")
-printf 'Variant %s, results %s\n' "$variant" "$run"
+run=$(mktemp -d "$results/prefill.XXXXXX")
+printf 'SGLang checkout %s\nResults %s\n' "$SGLANG_PATH" "$run"
 
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 npu-smi info -t topo -i 0 >"$run/topology.txt"
@@ -84,6 +74,11 @@ export SGLANG_NPU_PREFILL_ENGRAM_EXACT_WORKSPACE=1 SGLANG_NPU_EXPERIMENT_DEEPGEM
 export SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU=1 SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS=1024
 export SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS=32768
 export SGLANG_NPU_DECODER_TAIL_GRAPH_CAPTURE_QUEUE_SWITCH=1 SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND=1
+export SGLANG_NPU_DECODER_TAIL_GRAPH_PRESERVE_MHC_STATE=1
+export SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION=1
+export SGLANG_NPU_EXPERIMENT_PREFILL_NATIVE_WQKV_REUSE=1 SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE=1
+export SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST=1
+export SGLANG_NPU_TAIL_GRAPH_EXACT_MIN_ROWS=384 SGLANG_NPU_TAIL_GRAPH_EXACT_MAX_ROWS=512
 # The reference used eager encoder Prefill, without the PD and profiling
 # overrides that often linger from another 1202 test in the same terminal.
 unset PROFILE MAX_TOTAL_TOKENS NUMA_NODES BENCH_BISHENG_ENV_JSON
@@ -93,16 +88,6 @@ unset SGLANG_NPU_DEEPGEMM_PD_OVERLAP SGLANG_NPU_DEEPGEMM_PD_LOW_LATENCY
 unset SGLANG_NPU_DSV41_PREFILL_METADATA_REUSE SGLANG_NPU_DSV41_SPARSE_DISPATCH_STREAM
 unset SGLANG_NPU_PREFILL_QLI_METADATA_STREAM SGLANG_NPU_EXPERIMENT_PREFILL_QUERY_STREAM
 unset SGLANG_NPU_DECODER_TAIL_GRAPH_MIN_PREFILL_ROWS
-if [[ $variant == common ]]; then
-    export SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION=1
-    export SGLANG_NPU_EXPERIMENT_PREFILL_NATIVE_WQKV_REUSE=1 SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE=1
-    export SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST=1
-    export SGLANG_NPU_TAIL_GRAPH_EXACT_MIN_ROWS=384 SGLANG_NPU_TAIL_GRAPH_EXACT_MAX_ROWS=512
-else
-    export SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION=0
-    unset SGLANG_NPU_EXPERIMENT_PREFILL_NATIVE_WQKV_REUSE SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE
-    unset SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST SGLANG_NPU_TAIL_GRAPH_EXACT_MIN_ROWS SGLANG_NPU_TAIL_GRAPH_EXACT_MAX_ROWS
-fi
 env | LC_ALL=C sort | grep -E '^(SGLANG_|P8_CPU_LAYOUT=|TASK_QUEUE_ENABLE=|ASCEND_RT_VISIBLE_DEVICES=|PYTORCH_NPU_ALLOC_CONF=)' >"$run/effective-env.txt"
 cd "$bench"
 ( set +u; source ./run_sweep.sh env; python3 "$here/check_deps.py" ) |
@@ -126,7 +111,7 @@ select_point() {
              --tracing_path "$point/traces" --run-dir "$point/raw" --result_jsonl "$point/result.jsonl")
 }
 
-# Resolve all five configs before acquiring the device lock or loading weights.
+# Resolve all selected configs before acquiring the device lock or loading weights.
 for index in "${!chunks[@]}"; do
     select_point "$index"
     mkdir -p "$point"

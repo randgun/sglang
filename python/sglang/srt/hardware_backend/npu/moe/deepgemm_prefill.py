@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from inspect import signature
 from types import ModuleType
@@ -18,6 +20,59 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+class _PrefillWorkspaceFence:
+    def __init__(self):
+        self.event = None
+        self.group = None
+
+    def record(self, stream, group):
+        if self.group is not None:
+            raise RuntimeError("Next MegaMoE workspace use missed its completion fence")
+        if self.event is None:
+            self.event = torch.npu.Event()
+            _log_deferred_fence()
+        self.event.record(stream)
+        self.group = group
+
+    def wait(self):
+        if self.group is None:
+            return
+        # Only drain through the previous MegaMoE. The same stream can
+        # already have postprocessing and the next layer's attention queued.
+        self.event.synchronize()
+        dist.barrier(group=self.group)
+        self.group = None
+
+
+@lru_cache(maxsize=1)
+def _log_deferred_fence():
+    logger.info("MegaMoE Prefill defers its workspace fence until the next writer")
+
+
+_workspace_fence = ContextVar("deepgemm_prefill_workspace_fence", default=None)
+
+
+@contextmanager
+def defer_prefill_workspace_fence():
+    fence = _PrefillWorkspaceFence()
+    token = _workspace_fence.set(fence)
+    try:
+        yield
+    except BaseException:
+        # Do not enter a collective during rank-local error cleanup.
+        raise
+    else:
+        fence.wait()
+    finally:
+        _workspace_fence.reset(token)
+
+
+def wait_prefill_workspace_fence():
+    fence = _workspace_fence.get()
+    if fence is not None:
+        fence.wait()
 
 
 @lru_cache(maxsize=1)
@@ -226,7 +281,10 @@ def run_deepgemm_mega_moe(
             low_latency=state.low_latency,
         )
 
-    if state.tile_count == 1:
+    fence = _workspace_fence.get()
+    if fence is not None and fence.group is not None:
+        raise RuntimeError("MegaMoE workspace is still awaiting peer completion")
+    if state.tile_count == 1 and state.tile_barrier_group is None:
         run_tile(x, state.topk_ids, state.topk_weights, output)
         return output if rows else output[:0]
 
@@ -259,9 +317,11 @@ def run_deepgemm_mega_moe(
                 state.topk_weights,
                 sentinel_output,
             )
-        # Finish the local kernel, then wait for every peer to finish reading
-        # the shared buffer. The next layer can reuse it too, so the last tile
-        # needs the same fence as the earlier tiles.
-        stream.synchronize()
-        dist.barrier(group=state.tile_barrier_group)
+        # Every peer must finish reading this generation before any peer
+        # stages the next. Intermediate tiles still block before reusing the buffer.
+        if fence is not None and tile_index + 1 == state.tile_count:
+            fence.record(stream, state.tile_barrier_group)
+        else:
+            stream.synchronize()
+            dist.barrier(group=state.tile_barrier_group)
     return output if rows else output[:0]

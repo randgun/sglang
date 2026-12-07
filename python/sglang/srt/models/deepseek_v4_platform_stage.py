@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
+    wait_prefill_workspace_fence,
+)
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
@@ -194,6 +198,10 @@ class NonCudaDecoderMixin:
             fuse_all_reduce_mhc = self._can_fuse_ffn_mhc and can_fuse_all_reduce(
                 x.shape[0], self.hc_cfg.hidden
             )
+            # This is before routing, including the gate that writes top-k
+            # directly into the symmetric workspace, and runs on idle ranks.
+            if envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get():
+                wait_prefill_workspace_fence()
             y = self._run_moe_ffn_dp_sync(
                 x,
                 forward_batch,

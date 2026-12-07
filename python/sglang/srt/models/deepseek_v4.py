@@ -195,6 +195,10 @@ from sglang.srt.models.deepseek_common.utils import (
     is_wint4afp8_or_wint4a16_config,
     quant_blocks_shared_experts_fusion,
 )
+from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
+    defer_prefill_workspace_fence,
+    wait_prefill_workspace_fence,
+)
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE
 from sglang.srt.models.deepseek_v4_platform_stage import (
     NonCudaDecoderMixin,
@@ -2777,6 +2781,50 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _shared_native_prefill_mx_input(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        # Both projections must use the same native CANN MXFP8 input ABI.
+        # The W8A8 linear wrappers keep handling unsupported weight layouts.
+        if (
+            x.ndim != 2
+            or x.shape[0] == 0
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+        ):
+            return None
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            npu_w8a8_mxfp8_linear,
+        )
+
+        for linear in (self.wq_a, self.wkv):
+            method = linear.quant_method
+            if (
+                not isinstance(method, Fp8LinearMethod)
+                or not method.block_quant
+                or method.use_npu_block_fp8
+                or method.use_mxfp8
+                or (method.block_fp8_as_mxfp8 and linear.block_fp8_mxfp8_ready)
+                or method.w8a8_block_fp8_linear is not npu_w8a8_mxfp8_linear
+                or linear.weight.dtype != torch.float8_e4m3fn
+                or linear.bias is not None
+                or getattr(linear, "mxfp8_tp_padding", None)
+            ):
+                return None
+        return torch.ops.npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
+
+    @staticmethod
+    def _project_native_mx_activation(
+        linear, activation: tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            npu_mxfp8_matmul_from_activation,
+        )
+
+        return npu_mxfp8_matmul_from_activation(
+            *activation, linear.weight, linear.weight_scale_inv, torch.bfloat16
+        )
+
     def _forward_prepare(
         self,
         x: torch.Tensor,
@@ -2810,6 +2858,7 @@ class MQALayer(MqaAttentionBase):
             )
 
         shared_q = None
+        native_mx_input = None
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
             q_lora = qkv_a[..., : self.q_lora_rank]
@@ -2818,7 +2867,24 @@ class MQALayer(MqaAttentionBase):
             if shared_q is not None:
                 q_lora = _apply_pre_quantized(self.wq_a, shared_q)
             else:
-                q_lora, _ = self.wq_a(x_linear)
+                if (
+                    _is_npu
+                    and envs.SGLANG_NPU_EXPERIMENT_PREFILL_NATIVE_WQKV_REUSE.get()
+                    and self.is_dsv41
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    and x_linear is x
+                    and not self.use_fused_qk_norm_rope
+                    and k_nope_out is None
+                    and k_rope_out is None
+                    and not is_cp_active(forward_batch)
+                    and not is_in_breakable_cuda_graph()
+                    and not in_replay_tail_graph()
+                ):
+                    native_mx_input = self._shared_native_prefill_mx_input(x)
+                if native_mx_input is None:
+                    q_lora, _ = self.wq_a(x_linear)
+                else:
+                    q_lora = self._project_native_mx_activation(self.wq_a, native_mx_input)
             qkv_a = None
 
         use_cp = is_cp_active(forward_batch)
@@ -3024,6 +3090,15 @@ class MQALayer(MqaAttentionBase):
 
             if qkv_a is not None:
                 kv = qkv_a[..., self.q_lora_rank :]
+            elif native_mx_input is not None:
+                kv = self._project_native_mx_activation(self.wkv, native_mx_input)
+                native_mx_input = None
+                reported = getattr(attn_backend, "_native_wqkv_reuse_rows", None)
+                if reported is None:
+                    reported = attn_backend._native_wqkv_reuse_rows = set()
+                if x.shape[0] not in reported:
+                    logger.info("Native WQ-A/WKV reused MXFP8 input for %d rows", x.shape[0])
+                    reported.add(x.shape[0])
             else:
                 kv, _ = self.wkv(x)
             kv = self.kv_norm(kv)
@@ -5030,6 +5105,13 @@ class DeepseekV4Model(nn.Module):
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
         for i in range(self.start_layer, self.end_layer):
+            if (
+                _is_npu
+                and envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get()
+                and (i == self.late_layer_start or self.layers[i].engram is not None)
+            ):
+                # Before auxiliary collectives or entering/replaying a graph.
+                wait_prefill_workspace_fence()
             if _is_cuda:
                 layer = self.layers[i]
                 if (
@@ -5513,15 +5595,25 @@ class DeepseekV4Model(nn.Module):
             # layer loop can free it once the first residual replaces it.
             layer_input = [hidden_states]
             del hidden_states
-            hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
-                positions,
-                layer_input.pop(),
-                forward_batch,
-                input_ids,
-                input_ids_global,
-                capture_dspark,
-                dspark_aux_hidden_states,
+            defer_fence = (
+                _is_npu
+                and envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get()
+                and forward_batch.is_extend_in_batch
+                and get_parallel().attn_cp_size == 1
+                and not capture_dspark
+                and not is_in_breakable_cuda_graph()
+                and not torch.npu.is_current_stream_capturing()
             )
+            with defer_prefill_workspace_fence() if defer_fence else nullcontext():
+                hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
+                    positions,
+                    layer_input.pop(),
+                    forward_batch,
+                    input_ids,
+                    input_ids_global,
+                    capture_dspark,
+                    dspark_aux_hidden_states,
+                )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
             # disabled here (each layer self-contained), so no trailing hc_post.

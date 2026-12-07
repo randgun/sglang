@@ -268,43 +268,45 @@ class AscendOpsDispatcher(BaseDispatcher):
         )
 
         self._deepgemm_tile_barrier_group = None
+        self._deepgemm_defer_prefill_fence = False
         if (
             envs.SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING.get()
             and self.moe_ascend_ops_config.prefill == "fused_op"
             and self.moe_ascend_ops_config.fused_op_provider == "deepgemm"
-            and is_large_prefill_chunk()
         ):
+            large_chunk = is_large_prefill_chunk()
+            defer_fence = envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get()
+            if not large_chunk and not defer_fence:
+                return
             parallel = get_parallel()
-            # Tiled buffer reuse has been validated with EP8. The untiled
-            # DeepGEMM path above also supports EP32.
-            if self.ep_size != 8:
-                raise ValueError(
-                    f"DeepGEMM Prefill tiling currently supports EP=8, got EP={self.ep_size}. "
-                    "Set SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING=0 "
-                    "to use the untiled path."
-                )
-
-            # Each attention DP rank supplies a row count at the corresponding
-            # EP index. The TP CPU group fences the matching device group.
+            # The TP device group is the DeepGEMM communicator. Its host
+            # counterpart must fence the same ordered ranks before buffer reuse.
             if (
-                parallel.attn_dp_size != self.ep_size
+                self.ep_size != 8
+                or parallel.attn_dp_size != self.ep_size
                 or parallel.attn_cp_size != 1
                 or parallel.attn_tp_size != 1
                 or parallel.attn_dp_rank != self.ep_rank
             ):
-                raise ValueError(
-                    "DeepGEMM Prefill tiling requires matching attention DP and "
-                    "MoE EP ranks, with attention TP=1 and CP=1"
-                )
+                if large_chunk:
+                    raise ValueError(
+                        "DeepGEMM Prefill tiling requires matching DP/EP ranks"
+                    )
+                return
             cpu_group = parallel.tp_group.cpu_group
             if cpu_group is None:
-                raise ValueError("DeepGEMM Prefill tiling requires the TP CPU group")
+                if large_chunk:
+                    raise ValueError("DeepGEMM Prefill tiling requires the TP CPU group")
+                return
             self._deepgemm_tile_barrier_group = cpu_group
-            # Shrink the staging buffer while keeping the logical token limits
-            # used to admit prefill and decode batches.
-            self._fused_buffer_capacity = min(
-                self._fused_buffer_capacity, PREFILL_WORKSPACE_TILE_ROWS
-            )
+            self._deepgemm_defer_prefill_fence = defer_fence
+            if large_chunk:
+                # Keep the #128 staging size for existing users. The larger
+                # eager tile is paired with a fence before the next writer.
+                tile_rows = 16_384 if defer_fence else PREFILL_WORKSPACE_TILE_ROWS
+                self._fused_buffer_capacity = min(
+                    self._fused_buffer_capacity, tile_rows
+                )
 
     def set_quant_config(self, quant_config: dict) -> None:
         """Store quantization settings used by the routing kernels."""
@@ -400,11 +402,25 @@ class AscendOpsDispatcher(BaseDispatcher):
         if (
             self._deepgemm_tile_barrier_group is not None
             and is_prefill
-            and max_rows > rows_per_tile
+            and (
+                max_rows > rows_per_tile
+                or (
+                    self._deepgemm_defer_prefill_fence
+                    and (
+                        max_rows == rows_per_tile
+                        or (
+                            max_rows > PREFILL_WORKSPACE_TILE_ROWS
+                            and not is_large_prefill_chunk()
+                            and not torch.npu.is_current_stream_capturing()
+                        )
+                    )
+                )
+            )
         ):
-            # Check the unpadded local count against the DP counts from dispatch.
-            # The largest rank determines how many calls every rank must make,
-            # including ranks with no local tokens.
+            # The eager single-tile path also reuses the communication workspace.
+            # Use the same fence as a multi-tile prefill before the next layer.
+            # Dispatch has already checked that every DeepGEMM rank received DP counts.
+            # Validate the local count before using the largest peer count for tile order.
             if dp_rows[self.ep_rank] != num_tokens or min(dp_rows) < 0:
                 raise ValueError(
                     "DeepGEMM Prefill tiling requires unpadded DP row counts"

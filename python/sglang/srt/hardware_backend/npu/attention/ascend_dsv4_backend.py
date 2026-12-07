@@ -6438,6 +6438,19 @@ class DeepseekV4AscendAttnBackend(
             return False
         parallel = get_parallel()
         dp_size = parallel.attn_dp_size
+        # Complete attention graphs retain exact metadata and more scratch
+        # than the segmented executor. Apply the optional bounds against the
+        # largest live DP tail, so all ranks select the same executor.
+        min_rows = envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MIN_ROWS.get()
+        max_rows = envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MAX_ROWS.get()
+        if min_rows or max_rows:
+            tail = getattr(self.forward_metadata, "late_layer_tail", None)
+            local_lens = getattr(tail, "extend_seq_lens_cpu", None)
+            rows = max(dp_rows, default=0) if dp_rows is not None else (
+                sum(local_lens) if local_lens is not None else 0
+            )
+            if rows < min_rows or (max_rows and rows > max_rows):
+                return False
         if (
             parallel.attn_tp_size != 1
             or parallel.attn_cp_size != 1
@@ -6446,6 +6459,17 @@ class DeepseekV4AscendAttnBackend(
         ):
             return False
         if dp_size > 1:
+            if (
+                envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST.get()
+                and parallel.tp_size == dp_size == parallel.moe_ep_size
+                and getattr(forward_batch, "global_late_layer_exact_swa_requests", False)
+                and dp_rows is not None
+                and len(dp_rows) == dp_size
+                and dp_rows[0] > SWA_WINDOW
+                and dp_rows[0] % SWA_WINDOW == 0
+                and all(rows == dp_rows[0] for rows in dp_rows)
+            ):
+                return True
             return (
                 parallel.tp_size == dp_size == parallel.moe_ep_size
                 and dp_rows == [SWA_WINDOW] * dp_size

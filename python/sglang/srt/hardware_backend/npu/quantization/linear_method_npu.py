@@ -365,6 +365,21 @@ def npu_w8a8_mxfp8_linear(
     x_fp8, x_scale = torch.ops.npu.npu_dynamic_mx_quant(
         input_2d, dst_type=torch.float8_e4m3fn
     )
+    output_2d = npu_mxfp8_matmul_from_activation(
+        x_fp8, x_scale, weight, weight_scale, original_dtype, bias
+    )
+    return output_2d.reshape(*orig_shape[:-1], output_2d.shape[-1])
+
+
+def npu_mxfp8_matmul_from_activation(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    original_dtype: torch.dtype,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Consume a matrix and scales from npu_dynamic_mx_quant."""
     e8m0_dtype = _get_float8_e8m0fnu_dtype()
     quant_bias = (
         bias.to(torch.float32)
@@ -382,8 +397,7 @@ def npu_w8a8_mxfp8_linear(
         output_dtype=original_dtype,
         group_sizes=(1, 1, MXFP8_BLOCK_SIZE),
     )
-
-    return output_2d.reshape(*orig_shape[:-1], output_2d.shape[-1])
+    return output_2d
 
 
 class NPU_W4A4DynamicLinearMethod(_NPULinearMethodBase):

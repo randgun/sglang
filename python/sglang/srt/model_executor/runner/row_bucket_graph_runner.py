@@ -89,7 +89,17 @@ class _Graph:
 
 
 class RowBucketGraphRunner:
-    def __init__(self, *, row_step: int, max_rows: int, label: str) -> None:
+    def __init__(
+        self,
+        *,
+        row_step: int,
+        max_rows: int,
+        label: str,
+        capture_scope: Callable[[], ContextManager] = nullcontext,
+        capture_all_buckets: bool = True,
+    ) -> None:
+        self._capture_scope = capture_scope
+        self._capture_all_buckets = capture_all_buckets
         self.row_step = row_step
         self.max_rows = max_rows - max_rows % row_step
         self.label = label
@@ -131,6 +141,7 @@ class RowBucketGraphRunner:
         out_rows: Optional[int] = None,
         global_num_rows: Optional[int] = None,
         may_capture: bool = True,
+        exact_bucket: bool = False,
     ) -> Optional[List[Optional[torch.Tensor]]]:
         """Run ``body`` on the ``live`` rows from their bucket's graph, capturing
         it on first use. ``key`` names what besides row count and input shapes
@@ -145,6 +156,8 @@ class RowBucketGraphRunner:
         out_rows = num_rows if out_rows is None else out_rows
         rows = self.bucket_rows(num_rows if bucket_from is None else bucket_from)
         assert rows is not None, (num_rows, bucket_from)
+        if exact_bucket and rows != num_rows:
+            raise ValueError(f"A graph with exact metadata requires {num_rows} rows, got {rows}")
         if global_num_rows is not None:
             assert 0 <= global_num_rows <= rows, (global_num_rows, rows)
         # Inputs of one shape share their static buffers across keys.
@@ -175,17 +188,23 @@ class RowBucketGraphRunner:
                 # Largest first, so smaller buckets reuse the pool memory the
                 # larger ones took; a bucket below this step's rows cannot be
                 # captured here (the breaks write every live row).
-                for r in range(self.max_rows, rows - 1, -self.row_step):
-                    if (r, graph_key) not in self._graphs:
-                        self._graphs[(r, graph_key)] = self._capture(
-                            r,
-                            num_rows,
-                            static,
-                            forward_batch,
-                            body,
-                            batch_scope,
-                            global_num_rows=global_num_rows,
-                        )
+                with self._capture_scope():
+                    # Different bucket sizes can share a pool, but the
+                    # largest eager capture can raise its permanent HBM peak.
+                    upper = rows
+                    if self._capture_all_buckets and not exact_bucket:
+                        upper = self.max_rows
+                    for r in range(upper, rows - 1, -self.row_step):
+                        if (r, graph_key) not in self._graphs:
+                            self._graphs[(r, graph_key)] = self._capture(
+                                r,
+                                num_rows,
+                                static,
+                                forward_batch,
+                                body,
+                                batch_scope,
+                                global_num_rows=global_num_rows,
+                            )
             graph = self._graphs[(rows, graph_key)]
             if graph.packed_token_counts is not None:
                 local_rows = compute_local_num_token_non_padded_cpu(
@@ -317,6 +336,12 @@ class RowBucketGraphRunner:
                 device_module.synchronize()
                 tp_group.barrier()
                 body()
+            if not self._capture_all_buckets:
+                # Lazy capture can start after a large eager batch has filled the
+                # ordinary allocator cache. The graph pool cannot reuse those
+                # idle blocks. Release them once, before starting ACLGraph.
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
             with (
                 graph_pool_capture_scope(),
                 BreakableCUDAGraphCapture(

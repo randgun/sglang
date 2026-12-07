@@ -34,10 +34,9 @@ scalars, the capture/replay fill entry point, per-layer top-k staging,
 in-place kernel metadata copying and the common bindings.  Protocol-specific
 layout, sentinels and lifecycle stay in the concrete class.
 
-Only one request per replay is admitted for now (``MAX_PREFILL_GRAPH_REQS``).
-Multi-request replay needs the fused indexer and sparse-attention metadata
-operators to accept zero-length request slots; that is not verified yet, so
-the runner's admission sends those batches to the eager path.
+Ordinary Prefill graphs admit one request (``MAX_PREFILL_GRAPH_REQS``).
+The opt-in V4.1 decoder tail can capture several equal SWA windows together.
+It allocates exactly the live request slots and reuses that request geometry.
 """
 
 from __future__ import annotations
@@ -47,6 +46,8 @@ import copy
 from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
+
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
@@ -145,11 +146,11 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
         return state
 
     @classmethod
-    def _allocate_buffers(cls, *, backend, seed, num_tokens):
+    def _allocate_buffers(cls, *, backend, seed, num_tokens, max_reqs=MAX_PREFILL_GRAPH_REQS):
         state = cls()
         state.metadata = seed
         state.num_tokens = num_tokens
-        state.max_reqs = MAX_PREFILL_GRAPH_REQS
+        state.max_reqs = max_reqs
         state._allocate_sequence_scalars(backend)
         state._allocate_fields(backend=backend, seed=seed)
         return state
@@ -478,11 +479,23 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
 
     @classmethod
     def allocate_exact_tail(cls, *, backend, live: ForwardMetadata):
+        tail = live.late_layer_tail
+        num_tokens = tail.positions.numel()
+        lengths = None
+        if envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST.get():
+            lengths = tuple(tail.extend_seq_lens_cpu)
+            # All ranks agree on the number of SWA windows before capture.
+            # Store the lengths in this graph so replay can check its layout.
+            if not lengths or len(set(lengths)) != 1 or sum(lengths) != num_tokens:
+                raise ValueError(f"Invalid exact tail request lengths {lengths}")
         state = cls._allocate_buffers(
             backend=backend,
             seed=copy.copy(live),
-            num_tokens=live.late_layer_tail.positions.numel(),
+            num_tokens=num_tokens,
+            max_reqs=len(lengths) if lengths is not None else MAX_PREFILL_GRAPH_REQS,
         )
+        state.exact_tail_lengths = lengths
+        state.tail_slot_skip = backend._DSV41_SLOT_SKIP
         state._bind(state.metadata)
         state.metadata.seq_lens = state.actual_kv
         state.metadata.extend_seq_lens = state.seqused
@@ -504,8 +517,9 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         # These dispatch tables describe the exact query shape, not an outer
         # bucket rounded up from it. Only addresses change in the device ABI.
         tail = live.late_layer_tail
-        if tail.extend_seq_lens_cpu != [self.num_tokens]:
-            raise RuntimeError("DSV4.1 tail graph requires one exact-length request")
+        expected = self.exact_tail_lengths or (self.num_tokens,)
+        if tuple(tail.extend_seq_lens_cpu) != expected:
+            raise RuntimeError("DSV4.1 tail request geometry changed after capture")
         self._copy_sequence_scalars(live)
         self.positions_token.copy_(tail.positions)
         self.out_loc_scratch.copy_(live.full_out_cache_loc)
@@ -519,11 +533,23 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         _copy_1d(self.cycle_state_block_table, live.dsv4_cycle_state_block_table)
         for ratio in self.ratios:
             pos_src = getattr(live, f"positions_cmp_padding_c{ratio}")
-            if pos_src.numel():
-                self.positions[ratio].copy_(pos_src)
             loc_src = getattr(live, f"c{ratio}_loc")
-            if loc_src.numel():
-                self.locs[ratio].copy_(loc_src)
+            positions, locations = self.positions[ratio], self.locs[ratio]
+            if self.exact_tail_lengths is None:
+                if pos_src.numel():
+                    positions.copy_(pos_src)
+                if loc_src.numel():
+                    locations.copy_(loc_src)
+            else:
+                pos_rows, loc_rows = pos_src.numel(), loc_src.numel()
+                if pos_rows > positions.numel() or loc_rows > locations.numel():
+                    raise RuntimeError("DSV4.1 tail compressor exceeded its captured capacity")
+                positions[:pos_rows].copy_(pos_src)
+                locations[:loc_rows].copy_(loc_src)
+                if pos_rows < positions.numel():
+                    positions[pos_rows:].zero_()
+                if loc_rows < locations.numel():
+                    locations[loc_rows:].fill_(self.tail_slot_skip)
             self.cmp_topk_length[ratio].copy_(
                 getattr(live, f"dsv41_cmp_topk_length_c{ratio}")
             )
