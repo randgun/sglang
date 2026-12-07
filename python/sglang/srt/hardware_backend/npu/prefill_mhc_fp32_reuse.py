@@ -35,7 +35,7 @@ def mhc_pre_reuse_fp32(
     sinkhorn_iters: int,
     hc_eps: float,
     rms_norm_eps: float,
-    pre_mix: torch.Tensor,
+    pre_mix: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Preserve the full GEMM and the native FP32 reduction order."""
     # The caller passes contiguous BF16 so this cast owns its storage.
@@ -53,11 +53,9 @@ def mhc_pre_reuse_fp32(
     for _ in range(sinkhorn_iters - 1):
         comb = comb / (comb.sum(-1, keepdim=True) + hc_eps)
         comb = comb / (comb.sum(-2, keepdim=True) + hc_eps)
-    # Mix with the previous sublayer's coefficients. Return the new pre-mix
-    # to the next sublayer along with the post and combine coefficients.
-    weights = pre_mix.float()
-    # The fused sum matches CANN's FP32 reduction order for the V4.1 Flash
-    # residual layout (four mHC streams, 5120 hidden elements per stream).
+    weights = pre if pre_mix is None else pre_mix.float()
+    # This vector reduction has been checked against CANN for the V4.1 Flash
+    # four-stream layout. Other layouts keep the native FP32 sum.
     if x.shape[1:] == (4, 5120):
         from sglang.srt.hardware_backend.npu.prefill_mhc_premix_kernel import (
             prefill_mhc_premix,

@@ -173,9 +173,10 @@ def mega_moe_destination(moe, rows: int) -> Optional[Mxfp8Handoff]:
     call in that forward -- gets None and quantizes as before. Both capture
     warmups and the captured graph itself already see it.
 
-    Tiled prefill staging is a miss by construction: it hands ``_stage_tile`` a
-    row slice per tile, so the tag lives on a tensor no consumer asks about and
-    only the first ``capacity`` rows could ever fit this registration anyway.
+    The producer can fill the routed input when all local rows fit in the
+    buffer. The first tile keeps the tagged tensor in this case, including
+    when another rank needs later tiles. Those calls keep participating with
+    zero local rows once this rank's input is consumed.
     """
     if not handoff_enabled():
         return None
