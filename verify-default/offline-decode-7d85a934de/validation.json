@@ -1,0 +1,12 @@
+{
+  "requests_exact": 64,
+  "tokens_exact": 51456,
+  "graph": 63,
+  "verify_steps": 16,
+  "side_stream": 22,
+  "engram_and_compress_kernel_counts": {
+    "engram_verify_hash_fused_kernel": 16,
+    "_fill_verify_compress_rows_kernel": 16
+  },
+  "attention_join_wait_us_median": 0.027
+}
