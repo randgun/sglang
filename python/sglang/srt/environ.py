@@ -2288,6 +2288,10 @@ class Envs:
     # dead-row sink into one Triton kernel before the per-layer V4 FP8 store.
     # The eager path launches norm/rope/sink for each stage every verify step.
     SGLANG_NPU_DSV41_FUSED_COMMIT_KV = EnvBool(True)
+    # Also fold the V4 608B FP8 packing into the fused commit kernel, dropping
+    # the three per-stage kv_compress_epilog launches. Falls back to the
+    # validated epilog when the kernel cannot match the row layout.
+    SGLANG_NPU_DSV41_FUSED_COMMIT_KV_QUANT = EnvBool(True)
     # DeepSeek-V4.1 bounded-replay tail: the tail runs no compressor (the source
     # layer's compressed KV / index K is written before the tail starts), so the
     # ratio row compaction that only feeds the compress kernels is dead work.

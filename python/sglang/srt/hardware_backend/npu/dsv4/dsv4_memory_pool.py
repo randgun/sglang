@@ -1353,16 +1353,10 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             cos_list.append(entry[0])
             sin_list.append(entry[1])
 
-        scratch = getattr(self, "_commit_kv_scratch", None)
-        if (
-            scratch is None
-            or scratch.shape[1] < rows
-            or scratch.device != stacked.device
-        ):
-            scratch = torch.empty(
-                (3, rows, 512), dtype=torch.bfloat16, device=stacked.device
-            )
-            self._commit_kv_scratch = scratch
+        bufs = [
+            pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+            for layer_id in layer_ids
+        ]
         slot_out = getattr(self, "_commit_kv_slot_out", None)
         if (
             slot_out is None
@@ -1373,6 +1367,37 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 (3, rows), dtype=torch.int32, device=stacked.device
             )
             self._commit_kv_slot_out = slot_out
+
+        if envs.SGLANG_NPU_DSV41_FUSED_COMMIT_KV_QUANT.get():
+            from sglang.kernels.ops.kvcache.dsv41_commit_kv import (
+                commit_kv_norm_rope_quant,
+            )
+
+            commit_kv_norm_rope_quant(
+                stacked,
+                rstd,
+                kv_weights,
+                cos_list,
+                sin_list,
+                [swa_loc, swa_loc, swa_loc],
+                [buf.view(torch.uint8) for buf in bufs],
+                [buf.view(torch.bfloat16) for buf in bufs],
+                [slot_out[0], slot_out[1], slot_out[2]],
+                int(pool.size),
+                rows,
+            )
+            return decide(True, f"3-stage V4_FP8 ring quant, rows={rows}")
+
+        scratch = getattr(self, "_commit_kv_scratch", None)
+        if (
+            scratch is None
+            or scratch.shape[1] < rows
+            or scratch.device != stacked.device
+        ):
+            scratch = torch.empty(
+                (3, rows, 512), dtype=torch.bfloat16, device=stacked.device
+            )
+            self._commit_kv_scratch = scratch
 
         commit_kv_norm_rope(
             stacked,
@@ -1386,8 +1411,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             int(pool.size),
             rows,
         )
-        for i, layer_id in enumerate(layer_ids):
-            buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+        for i, buf in enumerate(bufs):
             self._write_arch35_packed_kv(
                 buf=buf, loc=slot_out[i], cache=scratch[i]
             )
