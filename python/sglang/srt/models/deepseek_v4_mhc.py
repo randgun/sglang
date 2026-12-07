@@ -68,6 +68,8 @@ _is_xpu = is_xpu()
 # The fused all-reduce epilogues have world-size-templated kernels for TP2 and TP4.
 _FUSED_MHC_TP_SIZES = (2, 4)
 FUSED_MXFP8_PRODUCER_MAX_ROWS = 2048
+# Live rows per rank where the reusable FP32 workspace is used in eager mode.
+_NPU_PREFILL_MHC_WORKSPACE_MIN_ROWS = 16_384
 
 
 def fused_mxfp8_rows(rows: int) -> bool:
@@ -615,6 +617,7 @@ def _mhc_pre_impl() -> str:
         return override
     try:
         from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
         version = detect_cann_version()
     except Exception:
         return "auto"
@@ -651,7 +654,7 @@ def _npu_combine_premix(
     if (
         envs.SGLANG_NPU_PREFILL_MHC_REUSE_FP32.get()
         and impl == "torch_native"
-        and x.shape[0] >= 16_384
+        and x.shape[0] >= _NPU_PREFILL_MHC_WORKSPACE_MIN_ROWS
         and x.device.type == "npu"
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
@@ -659,7 +662,7 @@ def _npu_combine_premix(
         and get_forward().is_extend_in_batch
         and not is_in_prefill_graph_scope()
         and not torch.npu.is_current_stream_capturing()
-        and (apply_pre is None or apply_pre.shape == x.shape[:-1])
+        and apply_pre.shape == x.shape[:-1]
     ):
         from sglang.srt.hardware_backend.npu.prefill_mhc_fp32_reuse import (
             mhc_pre_reuse_fp32,

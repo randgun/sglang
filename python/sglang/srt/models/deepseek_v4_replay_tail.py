@@ -224,7 +224,9 @@ class DecoderReplayTail:
             max_rows=max_rows,
             label="Decoder tail graph",
             capture_scope=capture_scope,
-            capture_all_buckets=not (is_npu() and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND.get()),
+            capture_all_buckets=not (
+                is_npu() and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND.get()
+            ),
         )
         self._static_ids_global: dict[torch.dtype, torch.Tensor] = {}
         # Older, smaller sets stay alive for the graphs that write and read them.
@@ -308,7 +310,9 @@ class DecoderReplayTail:
             self.runner.ready(max(counts) if dp and counts else num_tokens)
             return False, None
         if is_npu():
-            chunk_limit = envs.SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS.get()
+            chunk_limit = (
+                envs.SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS.get()
+            )
             if chunk_limit > 0:
                 chunk_rows = get_schedule().chunked_prefill_size
                 if chunk_rows is None or chunk_rows > chunk_limit:
@@ -436,16 +440,20 @@ class DecoderReplayTail:
         # this CPU collective on every replay so all ranks choose the same
         # graph schema or all run eager. The blocking gather owns the buffers
         # until it returns, and the runner handles one forward at a time.
-        if self._mhc_schema_vote is None or self._mhc_schema_vote[1].numel() != num_ranks:
+        if (
+            self._mhc_schema_vote is None
+            or self._mhc_schema_vote[1].numel() != num_ranks
+        ):
             self._mhc_schema_vote = (
                 torch.empty(1, dtype=torch.int64, device="cpu"),
                 torch.empty(num_ranks, dtype=torch.int64, device="cpu"),
             )
         local, peers = self._mhc_schema_vote
-        code = sum(int(present) << i for i, present in enumerate(schema))
+        has_pre, has_normed, has_stats = schema
+        code = has_pre | (has_normed << 1) | (has_stats << 2)
         local.fill_(code)
         all_gather_single(peers, local, group=get_parallel().tp_group.cpu_group)
-        return all(peer == code for peer in peers.tolist())
+        return peers.tolist().count(code) == num_ranks
 
     def run(
         self,
@@ -480,16 +488,18 @@ class DecoderReplayTail:
             # An idle DP rank runs the extend's graph, with no rows of its own.
             forward_batch = copy.copy(forward_batch)
             forward_batch.forward_mode = ForwardMode.EXTEND
-        gather = dp_rows is not None and get_moe_a2a_backend().is_none()
+        moe_backend = get_moe_a2a_backend()
+        gather = dp_rows is not None and moe_backend.is_none()
         # Ranks in the DP layout the MoE sees: all of them when it gathers.
         # AscendOps sizes its DP-wide collectives from the same full count list.
-        full_counts = gather or get_moe_a2a_backend().is_ascend_ops()
+        full_counts = gather or moe_backend.is_ascend_ops()
         layout = None if dp_rows is None else (len(dp_rows) if full_counts else 1)
         gather_ids = gather and self._model.late_layer_vl_routing
         if input_ids_global is None:
             input_ids_global = input_ids
         preserve_mhc_state = (
-            eager_npu_tail and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_PRESERVE_MHC_STATE.get()
+            eager_npu_tail
+            and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_PRESERVE_MHC_STATE.get()
         )
         if preserve_mhc_state:
             leaves, state_key, rebuild = _flatten_npu_tail_state(state)

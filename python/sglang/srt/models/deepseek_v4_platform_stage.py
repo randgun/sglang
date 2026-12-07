@@ -151,6 +151,9 @@ class NonCudaDecoderMixin:
             if mhc.is_local_extend(forward_batch)
             else (self.local_boundary, self.next_boundary)
         )
+        # When available, the Ascend mHC handoff can write the routed MXFP8
+        # input during attention post, before MegaGate writes the routing data.
+        attn_post_writes_workspace = local_boundary.npu_mxfp8 is not None
         stats_stream = None
         if mhc.use_stats_stream(self.hc_cfg, forward_batch, state.residual):
             stats_stream = self.hc_stats_stream
@@ -177,6 +180,9 @@ class NonCudaDecoderMixin:
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x
+            if attn_post_writes_workspace:
+                # All ranks cross this boundary, including ranks with no rows.
+                wait_prefill_workspace_fence()
             return mhc.run_attn_post(
                 self.attn_hc,
                 y,
@@ -198,9 +204,9 @@ class NonCudaDecoderMixin:
             fuse_all_reduce_mhc = self._can_fuse_ffn_mhc and can_fuse_all_reduce(
                 x.shape[0], self.hc_cfg.hidden
             )
-            # This is before routing, including the gate that writes top-k
-            # directly into the symmetric workspace, and runs on idle ranks.
-            wait_prefill_workspace_fence()
+            if not attn_post_writes_workspace:
+                # MegaGate is the first writer on the regular path.
+                wait_prefill_workspace_fence()
             y = self._run_moe_ffn_dp_sync(
                 x,
                 forward_batch,
