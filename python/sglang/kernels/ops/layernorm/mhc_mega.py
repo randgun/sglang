@@ -48,9 +48,11 @@ def mhc_mega_boundary(
     hc = residual.shape[1]
     updated = torch.empty_like(residual)
     normalized = torch.empty_like(x)
-    next_pre = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
-    next_post = torch.empty_like(next_pre)
-    next_comb = torch.empty_like(comb)
+    next_pre_2d = torch.empty((rows, hc), device=x.device, dtype=torch.float32)
+    next_post_2d = torch.empty((rows, hc), device=x.device, dtype=torch.float32)
+    next_pre = next_pre_2d.unsqueeze(-1)
+    next_post = next_post_2d.unsqueeze(-1)
+    next_comb = torch.empty((rows, hc, hc), device=x.device, dtype=torch.float32)
     y_shared_sf = None
     shared_sf_block_m = 0
     if moe_input is not None:
@@ -86,4 +88,4 @@ def mhc_mega_boundary(
         y_shared_sf=y_shared_sf,
         shared_sf_block_m=shared_sf_block_m,
     )
-    return updated, normalized, (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb)
+    return updated, normalized, (next_pre_2d, next_post_2d, next_comb)

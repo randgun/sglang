@@ -125,6 +125,7 @@ class NonCudaDecoderMixin:
         super().refresh_mhc_norm_weight_cache()
         self.local_boundary = None
         self.next_boundary = None
+        self._extend_boundaries = (None, None)
 
     @cached_property
     def _can_fuse_attn_mhc(self):

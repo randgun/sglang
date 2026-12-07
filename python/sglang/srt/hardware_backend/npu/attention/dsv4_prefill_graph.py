@@ -15,8 +15,8 @@
 
 A captured segment records kernels that read attention / compressor metadata
 by tensor address.  Capture therefore allocates one capacity-sized metadata
-object per token bucket and replay refreshes its contents in place.  Nothing
-in this module may replace a tensor object after capture.
+object per token bucket and replay refreshes its contents in place. No tensor
+read by a captured kernel may be replaced after capture.
 
 The two model generations have different storage protocols and therefore get
 separate metadata classes over one shared lifecycle:
@@ -37,6 +37,10 @@ layout, sentinels and lifecycle stay in the concrete class.
 Ordinary Prefill graphs admit one request (``MAX_PREFILL_GRAPH_REQS``).
 The opt-in V4.1 decoder tail can capture several equal SWA windows together.
 It allocates exactly the live request slots and reuses that request geometry.
+
+With DeepInfer index-K, sources keep live-sized metadata and dynamic workspace
+at eager breaks. Only their per-source TopK outputs are copied into stable
+buffers consumed by captured MQSMLA attention; native QLI/QSLI tables are unused.
 """
 
 from __future__ import annotations
@@ -481,6 +485,49 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.index_page_tables = {}
         self.swa_shared_with_full = False
         self.window_layout: Optional[NPUPrefillWindowLayout] = None
+        self.eager_index_sources = False
+        self.source_metadata = None
+        self.eager_topk_buffers: Dict[int, torch.Tensor] = {}
+
+    def bind_eager_topk(
+        self, layer_id: int, *, width: int, device: torch.device
+    ) -> torch.Tensor:
+        """Publish stable storage even when capture defers the eager producer."""
+        dst = self.eager_topk_buffers.get(layer_id)
+        if dst is None:
+            dst = torch.full(
+                (self.num_tokens, width), -1, dtype=torch.int32, device=device
+            )
+            self.eager_topk_buffers[layer_id] = dst
+        elif dst.shape != (self.num_tokens, width) or dst.device != device:
+            raise RuntimeError("DSV4.1 eager TopK ABI changed after capture")
+        self.topk_by_layer[layer_id] = dst
+        return dst
+
+    def stage_eager_topk(self, layer_id: int, topk: torch.Tensor) -> torch.Tensor:
+        """Bridge a dynamic DeepInfer output into the captured reader's storage."""
+        if (
+            topk.ndim != 2
+            or topk.dtype != torch.int32
+            or topk.shape[0] > self.num_tokens
+        ):
+            raise RuntimeError(
+                "DSV4.1 eager TopK does not fit the captured token bucket"
+            )
+        dst = self.bind_eager_topk(layer_id, width=topk.shape[1], device=topk.device)
+        rows = topk.shape[0]
+        # DeepSelect can write directly into this buffer's live prefix. Only
+        # legacy/eager producers with separate storage need the bridge copy.
+        if topk.data_ptr() != dst.data_ptr() or topk.stride() != dst.stride():
+            dst[:rows].copy_(topk)
+        if rows < self.num_tokens:
+            dst[rows:].fill_(-1)
+        return dst
+
+    def refresh(self, *, backend, live, forward_batch) -> None:
+        if self.eager_index_sources:
+            self.source_metadata = copy.copy(live)
+        super().refresh(backend=backend, live=live, forward_batch=forward_batch)
 
     @classmethod
     def allocate_exact_tail(cls, *, backend, live: ForwardMetadata):
@@ -510,7 +557,8 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         return state
 
     def clear_tail_index_outputs(self) -> None:
-        # Recording must bind the new producer outputs, not the warmup's.
+        # Native producers rebind their recorded outputs. Eager bridge storage
+        # in eager_topk_buffers survives both warmup and recording.
         self.topk_by_layer.clear()
         self.metadata.c1_topk_indices = None
         self.metadata.c2_topk_indices = None
@@ -520,6 +568,8 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
 
     def refresh_exact_tail(self, live: ForwardMetadata) -> None:
         """Update replay data in place without replacing captured buffers."""
+        if self.eager_index_sources:
+            self.source_metadata = copy.copy(live)
         tail = live.late_layer_tail
         expected = self.exact_tail_lengths or (self.num_tokens,)
         if tuple(tail.extend_seq_lens_cpu) != expected:
@@ -583,6 +633,13 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             dst.copy_(src)
 
     def _allocate_fields(self, *, backend, seed: ForwardMetadata) -> None:
+        self.eager_index_sources = getattr(
+            backend, "eager_low_ratio_prefill_sources", False
+        )
+        if self.eager_index_sources:
+            # _bind replaces the seed's eager row tensors. The dynamic source
+            # must retain its live-sized compressor/indexer metadata instead.
+            self.source_metadata = copy.copy(seed)
         self.ratios = list(backend._dsv41_low_ratios())
         if not self.ratios:
             raise RuntimeError(
@@ -813,17 +870,19 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             cmp_lengths_by_ratio={
                 ratio: self.cmp_topk_length[ratio] for ratio in self.ratios
             },
-        ) | backend._dsv41_index_dispatch_metadata(
-            cu_seqlens_q=self.actual_q_pa,
-            kv_lens=self.actual_kv,
-            positions=self.positions_token,
-            batch_size=self.max_reqs,
-            needs_candidate_metadata=any(
-                key.endswith("_qli_candidate_metadata")
-                or key.endswith("_qsli_metadata")
-                for key in captured
-            ),
         )
+        if not self.eager_index_sources:
+            dispatch |= backend._dsv41_index_dispatch_metadata(
+                cu_seqlens_q=self.actual_q_pa,
+                kv_lens=self.actual_kv,
+                positions=self.positions_token,
+                batch_size=self.max_reqs,
+                needs_candidate_metadata=any(
+                    key.endswith("_qli_candidate_metadata")
+                    or key.endswith("_qsli_metadata")
+                    for key in captured
+                ),
+            )
         self._copy_kernel_metadata(
             {key: value for key, value in dispatch.items() if key in captured},
             strict=True,
@@ -919,8 +978,8 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         metadata.late_layer_tail = None
         metadata.dsv4_explicit_state_block_tables = {}
         metadata.dsv4_max_input_capacity = self.num_tokens
-        # The per-layer source outputs are graph-pool tensors bound through
-        # topk_by_layer; the shared attributes must not masquerade as current.
+        # Per-source outputs are resolved through topk_by_layer (native graph
+        # tensors or eager bridges); the shared attributes are not current.
         metadata.c1_topk_indices = None
         metadata.c2_topk_indices = None
         metadata.dsv41_candidate_blocks = None

@@ -211,7 +211,8 @@ def ascend_ops_mega_moe_buffer(moe):
     When it already exists (after the first forward), the gate can write the
     top-k ids/weights there directly and skip that copy.
     """
-    dispatcher = getattr(getattr(moe, "experts", None), "dispatcher", None)
+    experts = getattr(moe, "experts", None)
+    dispatcher = getattr(experts, "dispatcher", None)
     if dispatcher is None:
         return None
     from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
@@ -222,7 +223,25 @@ def ascend_ops_mega_moe_buffer(moe):
         return None
     if dispatcher.moe_ascend_ops_config.fused_op_provider != "deepgemm":
         return None
-    return getattr(dispatcher, "_mega_moe_symm_buffer", None)
+    buf = getattr(dispatcher, "_mega_moe_symm_buffer", None)
+    if buf is not None:
+        return buf
+    group = getattr(dispatcher, "_fused_group", None)
+    if group is not None:
+        from sglang.srt.runtime_context import get_resources
+
+        buffers = get_resources().buffers.get("ascend_ops_mega_moe")
+        if isinstance(buffers, dict):
+            key = (
+                (group, "deepgemm_draft")
+                if getattr(experts, "is_draft", False)
+                else group
+            )
+            reg = buffers.get(key)
+            if reg is not None and getattr(reg, "provider", None) == "deepgemm":
+                dispatcher._mega_moe_symm_buffer = reg.handle
+                return reg.handle
+    return None
 
 
 def run_mega_gate(
@@ -237,6 +256,22 @@ def run_mega_gate(
     if moe.is_hash and input_ids is None:
         return None
     num_tokens = hidden_states.shape[0]
+    capturing = getattr(forward_batch, _ROW_MASKS_CAPTURING_ATTR, None)
+    if capturing is None:
+        capturing = _stream_is_capturing()
+    effective_bound = bound
+    if (
+        bound is not None
+        and not capturing
+        and forward_batch is not None
+        and not getattr(forward_batch, "attn_tp_sequence_sharded", False)
+        and get_parallel().attn_tp_size == 1
+    ):
+        non_padded_cpu = getattr(
+            forward_batch, "global_num_token_non_padded_cpu", None
+        )
+        if isinstance(non_padded_cpu, int) and non_padded_cpu >= num_tokens:
+            effective_bound = None
     use_image = (
         not moe.is_hash
         and moe.gate.e_score_correction_bias_vl is not None
@@ -245,7 +280,7 @@ def run_mega_gate(
     valid, image = _gate_row_masks(
         moe,
         num_tokens,
-        bound,
+        effective_bound,
         input_ids if use_image else None,
         hidden_states.device,
         forward_batch,
@@ -295,7 +330,7 @@ def run_mega_gate(
             num_routed_topk=top_k,
             top_k=top_k,
             layer_id=moe.layer_id,
-            num_token_non_padded=bound,
+            num_token_non_padded=effective_bound,
             weight_scale=(
                 routed_scaling_factor if in_buffer and not fused_in_topk else 1.0
             ),
@@ -323,7 +358,7 @@ def run_mega_gate(
         config,
         hidden_states.new_empty((0, moe.gate.weight.shape[0])),
         moe.layer_id,
-        num_token_non_padded=bound,
+        num_token_non_padded=effective_bound,
         expert_location_dispatch_info=dispatch_info,
         padded_rows_masked=True,
     )

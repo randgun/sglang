@@ -135,6 +135,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         finally:
             try:
                 self.end_cuda_graph_capture()
+                if is_npu():
+                    self._device_module.synchronize()
+                    self._device_module.empty_cache()
             finally:
                 self._capture_stream = None
 
@@ -168,6 +171,15 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 warmup_out, capacity_rows
             )
         buffer = self._shared_output_buffer
+        debug_out_rows = (
+            self._output_rows(warmup_out, size) if self._debug_eager else None
+        )
+        warmup_out = None
+        if is_npu():
+            # Warmup ran outside graph_pool_capture_scope and filled the ordinary
+            # allocator cache; release idle blocks before ACLGraph pool allocation.
+            self._device_module.synchronize()
+            self._device_module.empty_cache()
         with (
             self._hicache_graph_events.capture_scope()
             if self._hicache_graph_events is not None
@@ -186,7 +198,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 # output buffer.
                 # The warmup ran the same forward, so its output gives the
                 # captured rows.
-                out_rows = self._output_rows(warmup_out, size)
+                out_rows = debug_out_rows
 
                 @eager_on_graph
                 def forward_into_buffer(output_buffer: Any) -> None:
@@ -197,10 +209,20 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 out = forward_fn()
                 out_rows = self._output_rows(out, size)
                 self._copy_output_to_buffer(out, buffer, out_rows)
+                del out
 
         stored = self._slice_output(buffer, out_rows)
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = stored
+        if is_npu() and capture_inputs is not None:
+            for _break_only_attr in (
+                "_dsv41_deepinfer_loaded_kv",
+                "_dsv41_deepinfer_sparse_meta",
+                "_dsv41_deepinfer_decode_meta",
+                "_dsv41_checked_cann_headroom",
+            ):
+                if hasattr(capture_inputs, _break_only_attr):
+                    delattr(capture_inputs, _break_only_attr)
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
         self._capture_inputs[shape_key] = capture_inputs
 

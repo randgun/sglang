@@ -279,7 +279,7 @@ class Sampler(nn.Module):
                         logprobs_via_logsoftmax_kernel = (
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
-                    logits[:] = torch.softmax(logits, dim=-1)
+                    torch.softmax(logits, dim=-1, out=logits)
                 else:
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)

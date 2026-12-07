@@ -14,12 +14,39 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import envs
+
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
     from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
 
 
 logger = logging.getLogger(__name__)
+
+
+# One reused cell per process group: the device-side fence only needs a
+# matching collective, not any payload.
+_FENCE_BARRIER: dict = {}
+# Groups whose backend cannot be resolved for a tensor collective fall back to
+# the host join; remember them so the failure is not re-raised every step.
+_FENCE_HOST_ONLY: set = set()
+
+
+def _fence_barrier(group) -> torch.Tensor:
+    buf = _FENCE_BARRIER.get(id(group))
+    if buf is None:
+        buf = torch.zeros(1, dtype=torch.int32, device=torch.npu.current_device())
+        _FENCE_BARRIER[id(group)] = buf
+    return buf
+
+
+def _device_side_fence_ok(group) -> bool:
+    """True when this group can join on the device instead of the host."""
+    return (
+        group is not None
+        and envs.SGLANG_NPU_DEVICE_SIDE_MOE_FENCE.get()
+        and id(group) not in _FENCE_HOST_ONLY
+    )
 
 
 class _PrefillWorkspaceFence:
@@ -41,6 +68,26 @@ class _PrefillWorkspaceFence:
     def wait(self):
         if self.group is None:
             return
+        if (
+            envs.SGLANG_NPU_DEVICE_SIDE_MOE_FENCE.get()
+            and id(self.group) not in _FENCE_HOST_ONLY
+        ):
+            # Order this rank's kernel ahead of the barrier and every later
+            # write behind it, all on the compute stream. The host returns
+            # immediately so it can queue the next step while peers arrive.
+            try:
+                stream = torch.npu.current_stream()
+                if self.event is not None:
+                    stream.wait_event(self.event)
+                dist.all_reduce(
+                    _fence_barrier(self.group), group=self.group, async_op=True
+                )
+                self.group = None
+                return
+            except RuntimeError:
+                # Some process groups cannot resolve an NPU backend for a
+                # tensor collective; keep the host join below for those.
+                _FENCE_HOST_ONLY.add(id(self.group))
         # The event waits for this rank's kernel. The CPU barrier waits for
         # every other rank's event, so their remote reads have finished too.
         # Later attention work on this stream stays in flight.
@@ -342,6 +389,15 @@ def run_deepgemm_mega_moe(
         # can defer its fence because the next layer starts with attention.
         if fence is not None and tile_index + 1 == state.tile_count:
             fence.record(stream, state.tile_barrier_group)
+        elif _device_side_fence_ok(state.tile_barrier_group):
+            # Same join as ``_PrefillWorkspaceFence.wait`` for the untiled path:
+            # queue the peer barrier behind this tile on the compute stream so
+            # the host does not block here.
+            dist.all_reduce(
+                _fence_barrier(state.tile_barrier_group),
+                group=state.tile_barrier_group,
+                async_op=True,
+            )
         else:
             stream.synchronize()
             dist.barrier(group=state.tile_barrier_group)

@@ -67,6 +67,31 @@ def _device_free_bytes() -> Optional[int]:
     return None if mem_get_info is None else int(mem_get_info()[0])
 
 
+def _log_npu_graph_memory(label: str, rows: int, phase: str) -> None:
+    """Separate graph/allocator retention from memory outside torch's allocator."""
+    if is_cuda():
+        return
+    device_module = get_device_module()
+    mem_get_info = getattr(device_module, "mem_get_info", None)
+    if mem_get_info is None:
+        return
+    free, total = mem_get_info()
+    allocated = device_module.memory_allocated()
+    reserved = device_module.memory_reserved()
+    mib = 1 << 20
+    logger.info(
+        "%s: HBM rows=%d phase=%s allocated=%.1f MiB reserved=%.1f MiB "
+        "free=%.1f MiB outside_torch_reserved=%.1f MiB",
+        label,
+        rows,
+        phase,
+        allocated / mib,
+        reserved / mib,
+        free / mib,
+        (total - free - reserved) / mib,
+    )
+
+
 class _Graph:
     __slots__ = (
         "graph",
@@ -170,7 +195,7 @@ class RowBucketGraphRunner:
         graph_key = (key, input_key, count_key)
         if not may_capture and (rows, graph_key) not in self._graphs:
             return None
-        static = self._static_inputs(input_key, live)
+        static = self._static_inputs(input_key, live, rows=rows)
         for buf, t in zip(static, live):
             buf[:num_rows].copy_(t)
         # The eager breaks read the step's real row count off this view.
@@ -227,11 +252,19 @@ class RowBucketGraphRunner:
                     graph.graph.replay()
         return [None if t is None else t[:out_rows] for t in graph.outputs]
 
-    def _static_inputs(self, input_key, live) -> List[torch.Tensor]:
-        static = self._static.get(input_key)
+    def _static_inputs(
+        self, input_key, live, *, rows: Optional[int] = None
+    ) -> List[torch.Tensor]:
+        if not self._capture_all_buckets and rows is not None:
+            key = (rows, input_key)
+            alloc_rows = rows
+        else:
+            key = input_key
+            alloc_rows = self.max_rows
+        static = self._static.get(key)
         if static is None:
-            static = self._static[input_key] = [
-                t.new_zeros((self.max_rows, *t.shape[1:])) for t in live
+            static = self._static[key] = [
+                t.new_zeros((alloc_rows, *t.shape[1:])) for t in live
             ]
         return static
 
@@ -252,6 +285,16 @@ class RowBucketGraphRunner:
         # The layers read the step's batch; the copy's count tensor is the graph's.
         # Host-side row counts read during capture cover the whole bucket.
         capture_batch = copy.copy(forward_batch)
+        for _transient_attr in (
+            "_dsv41_deepinfer_loaded_kv",
+            "_dsv41_deepinfer_sparse_meta",
+            "_dsv41_checked_cann_headroom",
+            "_dsv4_npu_rope_memo",
+            "_rope_cos_sin_cache",
+            "_mega_gate_row_masks",
+        ):
+            if hasattr(capture_batch, _transient_attr):
+                delattr(capture_batch, _transient_attr)
         capture_batch.global_num_token_non_padded_cpu = rows
         packed_token_counts = None
         global_num_token_non_padded = None
@@ -310,6 +353,12 @@ class RowBucketGraphRunner:
                 start,
                 free_before,
             )
+            for _break_only_attr in (
+                "_dsv41_deepinfer_loaded_kv",
+                "_dsv41_deepinfer_sparse_meta",
+            ):
+                if hasattr(capture_batch, _break_only_attr):
+                    delattr(capture_batch, _break_only_attr)
             graph.global_num_token_non_padded = global_num_token_non_padded
             graph.packed_token_counts = packed_token_counts
             # The graph reads device tensors the scope put on the batch.
@@ -330,18 +379,26 @@ class RowBucketGraphRunner:
         set_graph_pool_id(pool)
         tp_group = get_parallel().tp_group
         graph = BreakableCUDAGraph()
+        if not is_cuda():
+            _log_npu_graph_memory(self.label, rows, "before_warmup_trim")
+            # Free the main stream's idle eager blocks before warming up on the
+            # dedicated capture stream, which cannot share stream-local caches.
+            device_module.synchronize()
+            device_module.empty_cache()
         with graph_capture(stream=get_or_create_global_graph_capture_stream()) as ctx:
             # The warmups run eagerly; their KV writes repeat the replay's.
             for _ in range(2):
                 device_module.synchronize()
                 tp_group.barrier()
                 body()
-            if not self._capture_all_buckets:
+            if not self._capture_all_buckets or not is_cuda():
                 # Lazy capture can start after a large eager batch has filled the
                 # ordinary allocator cache. The graph pool cannot reuse those
                 # idle blocks. Release them once, before starting ACLGraph.
                 device_module.synchronize()
+                _log_npu_graph_memory(self.label, rows, "after_warmup_before_trim")
                 device_module.empty_cache()
+            _log_npu_graph_memory(self.label, rows, "before_capture")
             with (
                 graph_pool_capture_scope(),
                 BreakableCUDAGraphCapture(
@@ -355,11 +412,23 @@ class RowBucketGraphRunner:
                 outputs = body()
         device_module.current_stream().wait_stream(ctx.stream)
         device_module.synchronize()
+        if not is_cuda():
+            # Eager breaks inside BreakableCUDAGraphCapture allocate on ctx.stream;
+            # release those stream-pinned cached blocks back to the driver now.
+            device_module.empty_cache()
+            _log_npu_graph_memory(self.label, rows, "after_capture_trim")
+        attn_backend = get_attn_backend()
+        retained_fm = (
+            attn_backend.forward_metadata
+            if is_cuda()
+            or getattr(attn_backend, "tail_attention_uses_fixed_metadata", False)
+            else None
+        )
         recorded = _Graph(
             graph,
             num_token_non_padded,
             outputs,
-            (capture_batch, get_attn_backend().forward_metadata),
+            (capture_batch, retained_fm),
         )
         seconds = time.perf_counter() - start
         free_after = _device_free_bytes()

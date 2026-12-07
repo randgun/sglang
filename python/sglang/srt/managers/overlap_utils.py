@@ -261,7 +261,7 @@ class ConfidenceRelay(msgspec.Struct):
             torch.get_device_module(self.device).current_stream().wait_event(
                 self.copy_done[last]
             )
-        self.confidence_buf[indices] = confidence.to(self.confidence_buf.dtype)
+        _scatter_rows_inplace(self.confidence_buf, indices, confidence)
 
     def issue_ring_copy(self, *, stream, publish_ready) -> None:
         if not self.initialized or stream is None or publish_ready is None:
@@ -304,6 +304,28 @@ class ConfidenceRelay(msgspec.Struct):
             confidence=self.conf_ring[slot][idx_cpu],
             generation=self.gen_ring[slot][idx_cpu],
         )
+
+
+def _scatter_rows_inplace(
+    dst: torch.Tensor, indices: torch.Tensor, src: torch.Tensor
+) -> None:
+    """Write ``dst[indices] = src`` without ``aclnnIndexPutImpl`` tiling/sync on NPU."""
+    src_cast = src if src.dtype == dst.dtype else src.to(dst.dtype)
+    if dst.device.type == "npu":
+        idx_i64 = (
+            indices
+            if indices.dtype == torch.int64 and indices.is_contiguous()
+            else indices.to(torch.int64).contiguous()
+        )
+        expected_shape = (idx_i64.shape[0], *dst.shape[1:])
+        src_view = (
+            src_cast
+            if tuple(src_cast.shape) == expected_shape
+            else src_cast.reshape(expected_shape)
+        )
+        dst.index_copy_(0, idx_i64, src_view)
+        return
+    dst[indices] = src_cast
 
 
 class FutureMap:
@@ -637,7 +659,7 @@ class FutureMap:
         """Write only output_tokens_buf rows; for relays carrying no draft
         extras (stash() would lazy-init the spec bufs from the payload)."""
         self.flush_deferred_relay()
-        self.output_tokens_buf[indices] = bonus_tokens.to(self.output_tokens_buf.dtype)
+        _scatter_rows_inplace(self.output_tokens_buf, indices, bonus_tokens)
 
     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
         """Late-bind a spec mixed batch's decode tails (overlap): schedule-time
@@ -759,9 +781,7 @@ class FutureMap:
         if relay is not None and new_seq_lens is relay.published_seq_lens:
             relay.published_seq_lens = None
         else:
-            self.new_seq_lens_buf[indices] = new_seq_lens.to(
-                self.new_seq_lens_buf.dtype
-            )
+            _scatter_rows_inplace(self.new_seq_lens_buf, indices, new_seq_lens)
         publish_confidence = self.needs_confidence_relay and confidence is not None
         if publish_confidence:
             self.confidence_relay.scatter(indices, confidence)
@@ -788,8 +808,8 @@ class FutureMap:
             return
         if self.spec_algo.is_ngram():
             self._maybe_init_ngram_bufs(payload)
-            self.accept_tokens_buf[indices] = payload.accept_tokens
-            self.accept_lens_buf[indices] = payload.accept_lens
+            _scatter_rows_inplace(self.accept_tokens_buf, indices, payload.accept_tokens)
+            _scatter_rows_inplace(self.accept_lens_buf, indices, payload.accept_lens)
             return
         self._maybe_init_forward_bufs(payload)
         self._maybe_init_dsa_topk_indices_buf(payload)
@@ -797,28 +817,28 @@ class FutureMap:
         if relay is not None and payload.bonus_tokens is relay.published_bonus:
             relay.published_bonus = None
         else:
-            self.output_tokens_buf[indices] = payload.bonus_tokens.to(
-                self.output_tokens_buf.dtype
+            _scatter_rows_inplace(
+                self.output_tokens_buf, indices, payload.bonus_tokens
             )
 
         # Staging transitions refresh only the bonus token. Preserve top-k and
         # hidden state already published by the preceding target forward.
         if self.need_topk and payload.topk_p is not None:
             assert payload.topk_index is not None
-            self.topk_p_buf[indices] = payload.topk_p.to(self.topk_p_buf.dtype)
-            self.topk_index_buf[indices] = payload.topk_index.to(
-                self.topk_index_buf.dtype
-            )
+            _scatter_rows_inplace(self.topk_p_buf, indices, payload.topk_p)
+            _scatter_rows_inplace(self.topk_index_buf, indices, payload.topk_index)
         if self.need_hidden_states and payload.hidden_states is not None:
-            self.hidden_states_buf[indices] = payload.hidden_states.to(
-                self.hidden_states_buf.dtype
+            _scatter_rows_inplace(
+                self.hidden_states_buf, indices, payload.hidden_states
             )
         if self.draft_probs_buf is not None and payload.draft_probs is not None:
-            self.draft_probs_buf[indices] = payload.draft_probs
+            _scatter_rows_inplace(self.draft_probs_buf, indices, payload.draft_probs)
         if (
             self.dsa_topk_indices_buf is not None
             and payload.dsa_topk_indices is not None
         ):
-            self.dsa_topk_indices_buf[indices] = payload.dsa_topk_indices.to(
+            _scatter_rows_inplace(
+                self.dsa_topk_indices_buf, indices, payload.dsa_topk_indices
+            ).to(
                 self.dsa_topk_indices_buf.dtype
             )

@@ -510,6 +510,98 @@ def _simulate_balanced_routing_kernel(
 # Per-launch seed for the uniform (RANDOM=True) path: varies across eager calls so
 # the random base differs, while being baked at CUDA-graph capture (graph-safe).
 _simulate_uniform_seed = 0
+_BALANCED_IDS_BANK_CACHE: dict[tuple, torch.Tensor] = {}
+_BALANCED_WEIGHTS_BANK_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def _try_copy_cached_balanced_routing(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    num_experts: int,
+    num_ranks: int,
+    experts_per_rank: int,
+    deal_offset: int,
+    inv_k: float,
+) -> bool:
+    """Serve deterministic round-robin balanced routing from a precomputed shifted bank.
+
+    For ``RANDOM=False`` and no padding/physical-map overrides, ``gid(deal)`` is
+    periodic in ``deal`` with period ``num_experts``. Writing
+    ``deal_offset % num_experts = q * k + r`` gives
+    ``t * k + j + eff_offset = (t + q) * k + j + r``, so ``k`` precomputed rows
+    of length ``cap_tokens + (num_experts // k) + 1`` cover every layer offset
+    with one contiguous slice copy instead of 40 Triton launches per step.
+    """
+    if topk_ids.device.type != "npu":
+        return False
+    num_tokens, k = topk_ids.shape
+    cap_tokens = max(4096, 1 << (max(1, num_tokens) - 1).bit_length())
+    max_q = (num_experts // k) + 1
+    total_rows = cap_tokens + max_q
+    device = topk_ids.device
+    ids_key = (device, topk_ids.dtype, k, num_experts, num_ranks, total_rows)
+    w_key = (device, topk_weights.dtype, k, float(inv_k), cap_tokens)
+
+    ids_bank = _BALANCED_IDS_BANK_CACHE.get(ids_key)
+    w_bank = _BALANCED_WEIGHTS_BANK_CACHE.get(w_key)
+    if ids_bank is None or w_bank is None:
+        is_capturing = getattr(torch.npu, "is_current_stream_capturing", None)
+        if callable(is_capturing) and is_capturing():
+            return False
+        if ids_bank is None:
+            ids_bank = torch.empty(
+                (k, total_rows, k), dtype=topk_ids.dtype, device=device
+            )
+            tmp_w = torch.empty(
+                (total_rows, k), dtype=topk_weights.dtype, device=device
+            )
+            block_k = triton.next_power_of_2(k)
+            step = max(num_experts // k, 1)
+            for r_off in range(k):
+                dst_r = ids_bank[r_off]
+                _simulate_balanced_routing_kernel[(total_rows,)](
+                    dst_r,
+                    tmp_w,
+                    num_experts,
+                    step,
+                    num_ranks,
+                    experts_per_rank,
+                    r_off,
+                    inv_k,
+                    0,
+                    0,
+                    1,
+                    dst_r.stride(0),
+                    dst_r.stride(1),
+                    tmp_w.stride(0),
+                    tmp_w.stride(1),
+                    dst_r,
+                    dst_r,
+                    dst_r,
+                    1,
+                    0,
+                    K=k,
+                    BLOCK_K=block_k,
+                    RANDOM=False,
+                    HAS_NON_PADDED=False,
+                    HAS_PHYSICAL_MAP=False,
+                )
+            _BALANCED_IDS_BANK_CACHE[ids_key] = ids_bank
+        if w_bank is None:
+            w_bank = torch.full(
+                (cap_tokens, k),
+                float(inv_k),
+                dtype=topk_weights.dtype,
+                device=device,
+            )
+            _BALANCED_WEIGHTS_BANK_CACHE[w_key] = w_bank
+
+    eff_offset = int(deal_offset) % int(num_experts)
+    q_shift, r_off = divmod(eff_offset, k)
+    topk_ids.copy_(ids_bank[r_off, q_shift : q_shift + num_tokens])
+    topk_weights.copy_(w_bank[:num_tokens])
+    return True
 
 
 def _simulate_balanced_routing(
@@ -577,6 +669,23 @@ def _simulate_balanced_routing(
     deal_offset = (
         (0 if layer_id is None else layer_id) + rank_rotation + expert_rotation
     )
+    inv_k = weight_scale / k
+    if (
+        not random
+        and seed is None
+        and num_token_non_padded is None
+        and to_physical_map is None
+        and _try_copy_cached_balanced_routing(
+            topk_ids,
+            topk_weights,
+            num_experts=num_experts,
+            num_ranks=num_ranks,
+            experts_per_rank=experts_per_rank,
+            deal_offset=deal_offset,
+            inv_k=inv_k,
+        )
+    ):
+        return
     if random and seed is None:
         seed = _simulate_uniform_seed
         _simulate_uniform_seed += 1
@@ -590,7 +699,7 @@ def _simulate_balanced_routing(
         num_ranks,
         experts_per_rank,
         deal_offset,
-        weight_scale / k,
+        inv_k,
         seed,
         token_shard_rank,
         num_token_shards,

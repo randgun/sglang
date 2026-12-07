@@ -4,8 +4,9 @@ All ``deepinfer`` imports for Group 1 (``fused_norm_rope_cast_store_kvcache``)
 and Group 2 (fused ``[wgate, wkv, scaled_weights_proj]`` +
 ``compress_and_update_state_prefill``) are isolated in this single module so the
 model, memory pool, and attention backend remain decoupled from ``deepinfer``
-internals. Targets MQSMLA Eager Prefill (``544B`` SWA KV, ``320B`` C1/C2 KV,
-``68B`` ``FP4_INDEX_KV_FORMAT`` Indexer K).
+internals. Targets MQSMLA Prefill (``544B`` SWA KV, ``320B`` C1/C2 KV,
+``68B`` ``FP4_INDEX_KV_FORMAT`` Indexer K). Static Q/KV row transforms also
+support fixed-metadata prefill graphs; dynamic index sources remain eager.
 """
 
 from __future__ import annotations
@@ -63,6 +64,24 @@ def is_dsv41_eager_prefill(forward_batch, device: torch.device | str | None = No
     ):
         return False
     return True
+
+
+def is_dsv41_graph_prefill(forward_batch, device, attn_backend) -> bool:
+    """Static row transforms may capture when attention owns fixed metadata.
+
+    Dynamic load/logits/DeepSelect sources retain the eager-only gate above.
+    The source bridge currently supports paged MQSMLA without CP or windows.
+    """
+    state = getattr(attn_backend.forward_metadata, "dsv4_prefill_graph_state", None)
+    mode = getattr(forward_batch, "forward_mode", None)
+    return bool(
+        state is not None
+        and getattr(state, "eager_index_sources", False)
+        and mode is not None
+        and mode.is_extend_without_speculative()
+        and use_dsv41_mqsmla_kv_layout()
+        and use_dsv41_tilelang_ops(device)
+    )
 
 
 @lru_cache(maxsize=1)
@@ -262,7 +281,7 @@ def ensure_layer_fused_compress_proj(layer) -> Tuple[Optional[torch.Tensor], Opt
     return layer._dsv41_npu_fused_compress_w, layer._dsv41_npu_scaled_index_w
 
 
-def prefill_fused_q_swa_kv(
+def prefill_transform_q_swa_kv(
     *,
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -275,11 +294,9 @@ def prefill_fused_q_swa_kv(
     nope_dim: int,
     rope_dim: int,
     q_out: Optional[torch.Tensor],
-    attn_backend,
-    layer_id: int,
-    forward_batch,
-) -> torch.Tensor:
-    """Fuse Q ``(norm + RoPE)`` and SWA KV ``(norm + RoPE)`` + MQSMLA 544B store."""
+    fuse_q: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Transform fixed-shape Q and SWA KV rows, leaving the cache-store boundary intact."""
     (
         _,
         _,
@@ -301,21 +318,26 @@ def prefill_fused_q_swa_kv(
         offset=nope_dim,
     )
 
-    direct_q_out = (
-        q_out
-        if q_out is not None
-        and q_out.shape == q.shape
-        and q_out.dtype == q.dtype
-        and q_out.is_contiguous()
-        else None
-    )
-    q = fused_norm_rope_cast_store_kvcache(
-        q,
-        norm_args=NormArgs(q_norm_weight, q_eps) if q_norm_weight is not None else None,
-        rope_args=rope_args,
-        out_args=direct_q_out,
-    )
-    if q_out is not None and direct_q_out is None:
+    if fuse_q:
+        direct_q_out = (
+            q_out
+            if q_out is not None
+            and q_out.shape == q.shape
+            and q_out.dtype == q.dtype
+            and q_out.is_contiguous()
+            else None
+        )
+        q = fused_norm_rope_cast_store_kvcache(
+            q,
+            norm_args=(
+                NormArgs(q_norm_weight, q_eps) if q_norm_weight is not None else None
+            ),
+            rope_args=rope_args,
+            out_args=direct_q_out,
+        )
+        if q_out is not None and direct_q_out is None:
+            q_out.copy_(q)
+    elif q_out is not None:
         q_out.copy_(q)
 
     head_dim = nope_dim + rope_dim
@@ -325,6 +347,14 @@ def prefill_fused_q_swa_kv(
         norm_args=NormArgs(kv_norm_weight, kv_eps),
         rope_args=rope_args,
     )[:, 0]
+    return q, kv_roped
+
+
+def prefill_fused_q_swa_kv(
+    *, attn_backend, layer_id: int, forward_batch, **transform_kwargs
+) -> torch.Tensor:
+    """Transform Q/KV and store the MQSMLA 544B row through its native writer."""
+    q, kv_roped = prefill_transform_q_swa_kv(**transform_kwargs)
     attn_backend.store_cache(
         layer_id=layer_id,
         swa_k=kv_roped,
@@ -411,8 +441,9 @@ def _pre_flip_odd_state_slots(
     target_slot = (start_p - 1).clamp_min(0) % ring_size
     odd_req = ((start_p & 1) == 1) & (seq_q > 0)
     pre_mask = odd_req[:, None] & (s_arange[None, :] == target_slot[:, None])
-    cur = state_4d[b_idx]  # [bs, ring_size, 2, dim]
-    state_4d[b_idx] = torch.where(pre_mask[:, :, None, None], cur.flip(2), cur)
+    cur = state_4d.index_select(0, b_idx)  # [bs, ring_size, 2, dim]
+    updated = torch.where(pre_mask[:, :, None, None], cur.flip(2), cur)
+    state_4d.index_copy_(0, b_idx, updated)
     return pre_mask
 
 
@@ -427,7 +458,8 @@ def _post_flip_written_state_slots(
     """Restore ``(0=score, 1=latent) -> (0=kv, 1=score)`` on all ring slots left by prefill."""
     ring_size = int(state_4d.shape[1])
     if host_seq_q is not None and all(int(v) >= ring_size for v in host_seq_q):
-        state_4d[b_idx] = state_4d[b_idx].flip(2)
+        flipped = state_4d.index_select(0, b_idx).flip(2)
+        state_4d.index_copy_(0, b_idx, flipped)
         return
     s_arange = torch.arange(ring_size, dtype=torch.int32, device=state_4d.device)
     num_written = seq_q.clamp(min=0, max=ring_size)
@@ -435,8 +467,9 @@ def _post_flip_written_state_slots(
     post_mask = dist < num_written[:, None]
     if pre_mask is not None:
         post_mask = post_mask | pre_mask
-    cur = state_4d[b_idx]
-    state_4d[b_idx] = torch.where(post_mask[:, :, None, None], cur.flip(2), cur)
+    cur = state_4d.index_select(0, b_idx)
+    updated = torch.where(post_mask[:, :, None, None], cur.flip(2), cur)
+    state_4d.index_copy_(0, b_idx, updated)
 
 
 def prefill_compress_and_project(
@@ -509,12 +542,30 @@ def prefill_compress_and_project(
         and len(pre_pairs[1]) == bs_seq
     ):
         host_prefix, host_extend = pre_pairs
+    elif not in_tail:
+        pre_seq = getattr(fm, "_prepacked_prefill_seq", None)
+        cu_q_list = pre_seq.get("cu_q_list") if isinstance(pre_seq, dict) else None
+        pref_list = pre_seq.get("prefix_list") if isinstance(pre_seq, dict) else None
+        if (
+            isinstance(cu_q_list, list)
+            and len(cu_q_list) >= bs_seq + 1
+            and isinstance(pref_list, list)
+            and len(pref_list) >= bs_seq
+        ):
+            host_prefix = [int(x) for x in pref_list[:bs_seq]]
+            host_extend = [
+                int(cu_q_list[i + 1]) - int(cu_q_list[i]) for i in range(bs_seq)
+            ]
+        else:
+            host_prefix, host_extend = _host_prefill_seq_pairs(forward_batch, bs_seq)
+        setattr(fm, "_dsv41_host_seq_pairs", (host_prefix, host_extend))
     else:
-        host_prefix, host_extend = (
-            (None, None) if in_tail else _host_prefill_seq_pairs(forward_batch, bs_seq)
-        )
+        host_prefix, host_extend = None, None
 
-    b_idx = state_block_idx.to(torch.int64)
+    b_idx = getattr(fm, "_dsv41_c2_state_block_i64", None)
+    if b_idx is None or int(b_idx.numel()) != bs_seq:
+        b_idx = state_block_idx.to(torch.int64)
+        setattr(fm, "_dsv41_c2_state_block_i64", b_idx)
     pre_mask = _pre_flip_odd_state_slots(
         state_4d,
         b_idx,

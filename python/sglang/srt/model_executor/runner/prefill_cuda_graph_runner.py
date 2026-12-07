@@ -1378,7 +1378,19 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
         ):
             if not self.use_captured_attn_metadata:
-                attn_backend.init_forward_metadata(forward_batch)
+                has_tail_bucket = (
+                    self._is_breakable_backend
+                    and hasattr(attn_backend, "_prefill_graph_tail_bucket_rows")
+                )
+                if has_tail_bucket:
+                    attn_backend._prefill_graph_tail_bucket_rows = int(
+                        forward_batch.positions.shape[0]
+                    )
+                try:
+                    attn_backend.init_forward_metadata(forward_batch)
+                finally:
+                    if has_tail_bucket:
+                        attn_backend._prefill_graph_tail_bucket_rows = None
                 return
             metadata = (
                 attn_backend.init_forward_metadata_for_breakable_cuda_graph_capture(
@@ -1436,14 +1448,32 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             padded_view.input_ids = static_forward_batch.input_ids
             attn_backend.init_forward_metadata_out_graph(padded_view)
         elif not self.use_captured_attn_metadata:
+            has_tail_bucket = (
+                self._is_breakable_backend
+                and hasattr(attn_backend, "_prefill_graph_tail_bucket_rows")
+            )
             # An idle DP rank retains the padded graph shape for collective
             # participation, but has no real sparse queries or KV writes.
             if not (
                 attn_backend.skips_prefill_metadata_on_idle_dp_rank
                 and getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0
             ):
-                attn_backend.init_forward_metadata(forward_batch)
+                if has_tail_bucket:
+                    attn_backend._prefill_graph_tail_bucket_rows = int(shape_key.size)
+                try:
+                    attn_backend.init_forward_metadata(forward_batch)
+                finally:
+                    if has_tail_bucket:
+                        attn_backend._prefill_graph_tail_bucket_rows = None
+                if has_tail_bucket:
+                    attn_backend.prefill_graph_prepared_tail = getattr(
+                        attn_backend, "tail_forward_metadata", None
+                    )
                 build_snapshot = True
+            elif has_tail_bucket:
+                attn_backend.prefill_graph_prepared_tail = None
+            if has_tail_bucket:
+                attn_backend.prefill_graph_replay_batch = forward_batch
         else:
             assert self.attn_metadata_buffers is not None
             metadata = self.attn_metadata_buffers[shape_key]
@@ -1948,12 +1978,26 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     forward_batch
                 )
             else:
-                attn_backend.init_forward_metadata(forward_batch)
+                has_tail_bucket = (
+                    self._is_breakable_backend
+                    and hasattr(attn_backend, "_prefill_graph_tail_bucket_rows")
+                )
+                if has_tail_bucket:
+                    attn_backend._prefill_graph_tail_bucket_rows = int(
+                        forward_batch.positions.shape[0]
+                    )
+                try:
+                    attn_backend.init_forward_metadata(forward_batch)
+                finally:
+                    if has_tail_bucket:
+                        attn_backend._prefill_graph_tail_bucket_rows = None
         self.device_module.synchronize()
         get_parallel().tp_group.barrier()
         with self.backend.replay_session(), self._rank_barrier_scope(True):
             self._run_forward(forward_batch, num_tokens)
         self.device_module.synchronize()
+        if is_npu():
+            self.device_module.empty_cache()
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Primed the rank-barrier breaks of prefill shapes %s with one "
@@ -2627,7 +2671,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self.backend.replay_session(),
             (
                 self.model_runner.attn_backend.breakable_prefill_replay_scope()
-                if self.use_captured_attn_metadata
+                if (
+                    self.use_captured_attn_metadata
+                    or (
+                        self._is_breakable_backend
+                        and hasattr(
+                            self.model_runner.attn_backend,
+                            "breakable_prefill_replay_scope",
+                        )
+                    )
+                )
                 else nullcontext()
             ),
             self._rank_barrier_scope(

@@ -327,7 +327,9 @@ def npu_mega_moe_handoff_of(
         return None
 
     def produce(rows: torch.Tensor):
-        return mxfp8_handoff.mega_moe_destination(mlp, rows.shape[0])
+        return mxfp8_handoff.mega_moe_destination(
+            mlp, rows.shape[0], enabled_checked=True
+        )
 
     return produce
 
@@ -423,7 +425,7 @@ def make_boundary(
 
 
 def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor):
-    if not cfg.pre_from_prev:
+    if _is_npu or not cfg.pre_from_prev:
         return False
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
@@ -926,6 +928,16 @@ def _compute_triplet(
     return coefficients
 
 
+@lru_cache(maxsize=1)
+def _npu_has_mega_mhc_32sm() -> bool:
+    try:
+        import deep_gemm
+
+        return deep_gemm.get_num_sms() == 32
+    except Exception:
+        return False
+
+
 def _can_use_mega_mhc(cfg: HcConfig) -> bool:
     """Single-pass Mega-mHC boundary.
 
@@ -941,12 +953,7 @@ def _can_use_mega_mhc(cfg: HcConfig) -> bool:
             return False
         if is_batch_invariant_mode_enabled():
             return False
-        try:
-            import deep_gemm
-
-            return deep_gemm.get_num_sms() == 32
-        except Exception:
-            return False
+        return _npu_has_mega_mhc_32sm()
     if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return False
     if _is_hip:
@@ -1188,13 +1195,16 @@ def run_moe_post(
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
     input when a boundary is given); anything else is finalized here and takes
     the plain post."""
+    if not isinstance(out, MoEOutput):
+        coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
+        return _post_fusion(hc, out, residual, coefficients, next)
+
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         can_fuse_all_reduce,
     )
 
     if (
-        isinstance(out, MoEOutput)
-        and is_deferred_finalize(out.routed)
+        is_deferred_finalize(out.routed)
         # expert_weights rows are the true token count; gemm2_out is the expanded
         # [T x top_k (padded)] view and overstates the plane load by ~6x.
         and can_fuse_all_reduce(out.routed.expert_weights.shape[0], hc.cfg.hidden)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import functools
 import logging
 import time
@@ -66,7 +67,6 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0 import (
     PRE_LAYER0_TAIL_STAGE,
     join_pending_stage,
     optional_aux_stage,
-    record_stream_ready_event,
 )
 from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
@@ -1007,20 +1007,30 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
             tensor if real_num_tokens >= tensor.shape[0] else tensor[:real_num_tokens]
         )
 
-    get_attn_backend().forward_low_ratio_sources(
-        layer=layer,
-        x=_narrow(x),
-        q_lora=(
-            _hip.live_rows(q_lora, real_num_tokens)
-            if _is_hip
-            else _narrow(q_lora)
-        ),
-        positions=_narrow(positions),
-        forward_batch=forward_batch,
-    )
+    backend = get_attn_backend()
+    with backend.eager_prefill_source_scope(layer) if _is_npu else nullcontext():
+        backend.forward_low_ratio_sources(
+            layer=layer,
+            x=_narrow(x),
+            q_lora=(
+                _hip.live_rows(q_lora, real_num_tokens) if _is_hip else _narrow(q_lora)
+            ),
+            positions=_narrow(positions),
+            forward_batch=forward_batch,
+        )
 
 
-bcg_deepseek_v4_low_ratio_sources = eager_on_graph(deepseek_v4_low_ratio_sources)
+def _low_ratio_sources_on_capture(layer, x, q_lora, positions) -> None:
+    # eager_on_graph records the source without running it. The next captured
+    # segment still needs its output address, including after the tail resets
+    # the warmup's topk_by_layer bindings.
+    if _is_npu:
+        get_attn_backend().bind_eager_prefill_source_topk(layer)
+
+
+bcg_deepseek_v4_low_ratio_sources = eager_on_graph(
+    deepseek_v4_low_ratio_sources, on_capture=_low_ratio_sources_on_capture
+)
 
 
 class _NPUTailAttentionInputs(NamedTuple):
@@ -1044,7 +1054,14 @@ def _npu_tail_attention(
     if layer.compress_ratio in (1, 2) and (
         layer.compressor is not None or layer.indexer is not None
     ):
-        deepseek_v4_low_ratio_sources(layer, x, q_lora, positions)
+        backend = get_attn_backend()
+        sources = (
+            bcg_deepseek_v4_low_ratio_sources
+            if backend.tail_attention_uses_fixed_metadata
+            and backend.eager_low_ratio_prefill_sources
+            else deepseek_v4_low_ratio_sources
+        )
+        sources(layer, x, q_lora, positions)
     add_attn_output(
         query,
         query,
@@ -1077,12 +1094,14 @@ def deepseek_v4_write_tail_source_kv(layer, x, positions) -> None:
     # Like the sources above: the compressor syncs with the host.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
-    get_attn_backend().write_tail_source_kv(
-        layer=layer,
-        x=x[:real_num_tokens],
-        positions=positions[:real_num_tokens],
-        forward_batch=forward_batch,
-    )
+    backend = get_attn_backend()
+    with backend.eager_prefill_source_scope() if _is_npu else nullcontext():
+        backend.write_tail_source_kv(
+            layer=layer,
+            x=x[:real_num_tokens],
+            positions=positions[:real_num_tokens],
+            forward_batch=forward_batch,
+        )
 
 
 def _write_tail_source_kv_on_capture(layer, x, positions) -> None:
@@ -1102,6 +1121,19 @@ def deepseek_v4_engram_hash_ids(
 ) -> None:
     # The hasher reads per-request rows, so it cannot run inside the CUDA graph.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if forward_batch.extend_seq_lens_cpu is None or (
+        forward_batch.req_pool_indices is not None
+        and forward_batch.extend_start_loc is not None
+        and forward_batch.req_pool_indices.numel()
+        != forward_batch.extend_start_loc.numel()
+    ):
+        live_fb = getattr(get_attn_backend(), "prefill_graph_replay_batch", None)
+        if live_fb is not None and live_fb.extend_seq_lens_cpu is not None:
+            forward_batch = copy.copy(forward_batch)
+            forward_batch.extend_seq_lens_cpu = live_fb.extend_seq_lens_cpu
+            forward_batch.req_pool_indices = live_fb.req_pool_indices
+            forward_batch.extend_start_loc = live_fb.extend_start_loc
+            forward_batch.extend_seq_lens = live_fb.extend_seq_lens
     out.copy_(hasher(input_ids, forward_batch))
 
 
@@ -2989,8 +3021,8 @@ class MQALayer(MqaAttentionBase):
                     and k_rope_out is None
                     and not use_cp
                 ):
-                    # The KV branch below consumes this same pair of
-                    # activation and scale tensors after Wq-a.
+                    # Consume a Mega-mHC MXFP8 handoff directly or quantize once
+                    # for both Wq-a and Wkv.
                     native_mx_input = self._shared_native_prefill_mx_input(x)
                 if native_mx_input is None:
                     q_lora, _ = self.wq_a(x_linear)
@@ -3210,17 +3242,40 @@ class MQALayer(MqaAttentionBase):
                 kv, _ = self.wkv(x)
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
                 is_dsv41_eager_prefill,
-                prefill_fused_q_swa_kv,
+                is_dsv41_graph_prefill,
+                prefill_transform_q_swa_kv,
             )
 
             if (
                 self.is_dsv41
                 and not use_cp
-                and not in_replay_tail_graph()
-                and is_dsv41_eager_prefill(forward_batch, q.device)
+                and (
+                    (
+                        not in_replay_tail_graph()
+                        and not is_in_breakable_cuda_graph()
+                        and is_dsv41_eager_prefill(forward_batch, q.device)
+                    )
+                    or is_dsv41_graph_prefill(forward_batch, q.device, attn_backend)
+                )
                 and positions.numel() == q.shape[0]
             ):
-                q = prefill_fused_q_swa_kv(
+                if is_in_breakable_cuda_graph() and not getattr(
+                    attn_backend, "_logged_dsv41_graph_row_transform", False
+                ):
+                    attn_backend._logged_dsv41_graph_row_transform = True
+                    logger.info("DSV4.1 prefill graph uses fused Q/KV Norm+RoPE")
+                if not self.q_head_norm:
+                    cos4, sin4 = self._get_npu_rope_position_cache(
+                        forward_batch, positions, q.dtype, inverse=False
+                    )
+                    Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                        q,
+                        None,
+                        cos4,
+                        sin4,
+                        qk_nope_dim=self.qk_nope_head_dim,
+                    )
+                q, kv_for_cache = prefill_transform_q_swa_kv(
                     q=q,
                     kv=kv,
                     q_norm_weight=self.q_rms_norm_ones if self.q_head_norm else None,
@@ -3236,10 +3291,18 @@ class MQALayer(MqaAttentionBase):
                     nope_dim=self.qk_nope_head_dim,
                     rope_dim=self.qk_rope_head_dim,
                     q_out=q_out,
-                    attn_backend=attn_backend,
-                    layer_id=self.layer_id,
-                    forward_batch=forward_batch,
+                    fuse_q=self.q_head_norm,
                 )
+                if in_replay_tail_graph():
+                    # Preserve KV store -> eager indexer -> captured attention;
+                    # only the row-local norm/RoPE moves into the graph segment.
+                    tail_attention = _NPUTailAttentionInputs(kv_for_cache, q_lora)
+                else:
+                    attn_backend.store_cache(
+                        layer_id=self.layer_id,
+                        swa_k=kv_for_cache,
+                        forward_batch=forward_batch,
+                    )
                 kv = None
             else:
                 # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
@@ -3764,8 +3827,8 @@ class MQALayer(MqaAttentionBase):
                     # TRT-LLM returns BF16 even with FP8 queries.
                     dtype=x.dtype,
                 )
-                # Tail Indexer outputs are produced at eager breaks and read
-                # through live metadata. A captured reader would keep an old address.
+                # Fixed metadata owns stable per-source TopK bridges. Tail
+                # execution without that contract reads the live eager outputs.
                 attention_with_output = (
                     deepseek_v4_attention_with_output
                     if _is_npu
@@ -3996,32 +4059,33 @@ class MQALayer(MqaAttentionBase):
     ) -> bool:
         _is_decode = forward_batch.forward_mode.is_decode()
         _seen = getattr(type(self), "_v41f_rt_diag_seen", None)
-        if _seen is None:
-            _seen = set()
-            type(self)._v41f_rt_diag_seen = _seen
-        _mode = forward_batch.forward_mode.name.lower()
-        if _mode not in _seen:
-            _seen.add(_mode)
-            _d = {
-                "layer_id": self.layer_id,
-                "obj_id": id(self),
-                "mode": _mode,
-                "use_v41f": self.use_v41f_wv_o_proj,
-                "defer_all_reduce": defer_all_reduce,
-                "inv_rope_none": inv_rope is None,
-                "wo_a_quant_freqs_none": wo_a_quant_freqs is None,
-                "is_tensor": isinstance(o, torch.Tensor),
-                "T": o.shape[0] if isinstance(o, torch.Tensor) else None,
-                "dtype": str(o.dtype) if isinstance(o, torch.Tensor) else None,
-                "is_decode": _is_decode,
-            }
-            try:
-                import deep_gemm
+        if _seen is None or len(_seen) < 4:
+            if _seen is None:
+                _seen = set()
+                type(self)._v41f_rt_diag_seen = _seen
+            _mode = forward_batch.forward_mode
+            if _mode not in _seen:
+                _seen.add(_mode)
+                _d = {
+                    "layer_id": self.layer_id,
+                    "obj_id": id(self),
+                    "mode": _mode.name.lower(),
+                    "use_v41f": self.use_v41f_wv_o_proj,
+                    "defer_all_reduce": defer_all_reduce,
+                    "inv_rope_none": inv_rope is None,
+                    "wo_a_quant_freqs_none": wo_a_quant_freqs is None,
+                    "is_tensor": isinstance(o, torch.Tensor),
+                    "T": o.shape[0] if isinstance(o, torch.Tensor) else None,
+                    "dtype": str(o.dtype) if isinstance(o, torch.Tensor) else None,
+                    "is_decode": _is_decode,
+                }
+                try:
+                    import deep_gemm
 
-                _d["num_sms"] = deep_gemm.get_num_sms()
-            except Exception as _e:
-                _d["deep_gemm_err"] = repr(_e)
-            logger.info("v41f runtime diag: %s", _d)
+                    _d["num_sms"] = deep_gemm.get_num_sms()
+                except Exception as _e:
+                    _d["deep_gemm_err"] = repr(_e)
+                logger.info("v41f runtime diag: %s", _d)
         if (
             not self.use_v41f_wv_o_proj
             or defer_all_reduce
@@ -4054,17 +4118,12 @@ class MQALayer(MqaAttentionBase):
         ):
             return False
         if isinstance(o, tuple):
-            if len(o) != 2 or o[0].shape[0] == 0:
-                return False
-        elif (
-            not isinstance(o, torch.Tensor)
-            or o.shape[0] == 0
-            or o.dtype != torch.bfloat16
-        ):
-            return False
-        import deep_gemm
-
-        return deep_gemm.get_num_sms() == 32
+            return len(o) == 2 and o[0].shape[0] > 0
+        return (
+            isinstance(o, torch.Tensor)
+            and o.shape[0] > 0
+            and o.dtype == torch.bfloat16
+        )
 
     def _project_wv_o_fused(self, o, positions, forward_batch):
         if not getattr(self, "_v41f_wv_o_proj_logged", False):
@@ -4116,7 +4175,7 @@ class MQALayer(MqaAttentionBase):
     def _can_use_v41f_fp8_einsum(
         self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
     ) -> bool:
-        if (
+        return not (
             not self.use_v41f_wv_o_proj
             or defer_all_reduce
             or inv_rope is not None
@@ -4125,11 +4184,7 @@ class MQALayer(MqaAttentionBase):
             or o.shape[0] == 0
             or o.dtype != torch.bfloat16
             or forward_batch.forward_mode != ForwardMode.EXTEND
-        ):
-            return False
-        import deep_gemm
-
-        return deep_gemm.get_num_sms() == 32
+        )
 
     def _project_wv_o_einsum(self, o, positions, forward_batch):
         # Prefill counterpart of _project_wv_o_fused: keep the two GEMMs separate
@@ -5172,7 +5227,6 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
-        deferred_tail_rope_fn: Optional[Callable[[Any], None]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
@@ -5186,112 +5240,86 @@ class DeepseekV4Model(nn.Module):
         # correct -- only the overlap would be lost. Running the hash (and the
         # offload prefetch that reads it) on a side stream also keeps the ~15
         # eager aclnn launches of that chain off the head of the forward.
-        engram_input_ids = input_ids
-        engram_rows_cap = int(hidden_states.shape[0])
-        defer_aux_after_layer0 = (
-            _is_npu
-            and envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
-            and self.start_layer < self.end_layer
-            and self.layers[self.start_layer].engram is None
-            and (self.late_layer_start is None or self.start_layer < self.late_layer_start)
-            and not cp_extend
-            and not is_in_breakable_cuda_graph()
-            and not torch.npu.is_current_stream_capturing()
-        )
         engram_compute_stream = (
             torch.npu.current_stream()
-            if _is_npu and engram_input_ids.device.type == "npu"
+            if _is_npu and input_ids.device.type == "npu"
             else None
         )
-        pre_layer0_ready_event = (
-            record_stream_ready_event(engram_input_ids.device)
-            if defer_aux_after_layer0
-            else None
-        )
-
-        def _launch_engram_prep() -> None:
-            nonlocal hash_ids
-            engram_stage = (
-                optional_aux_stage(
-                    envs.SGLANG_OPT_DSV41_PRE_LAYER0_ENGRAM_STREAM.get(),
-                    PRE_LAYER0_ENGRAM_STAGE,
-                    engram_input_ids.device,
-                    ready_event=pre_layer0_ready_event,
-                )
-                if self.engram_hasher is not None
-                and not cp_extend
-                and forward_batch.forward_mode.is_extend()
-                and not is_in_breakable_cuda_graph()
-                else None
+        engram_stage = (
+            optional_aux_stage(
+                envs.SGLANG_OPT_DSV41_PRE_LAYER0_ENGRAM_STREAM.get(),
+                PRE_LAYER0_ENGRAM_STAGE,
+                input_ids.device,
             )
-            engram_scope = engram_stage if engram_stage is not None else nullcontext()
-            with engram_scope:
-                if self.engram_hasher is not None:
-                    if cp_extend:
-                        # N-gram hashing needs each token's predecessors, so hash the
-                        # whole prompt before selecting this CP rank's interleaved rows.
-                        total = int(forward_batch.attn_cp_metadata.total_seq_lens)
-                        global_input_ids = forward_batch.input_ids[:total]
-                        if is_in_breakable_cuda_graph():
-                            hash_ids = self.engram_hasher.new_hash_ids(global_input_ids)
-                            bcg_deepseek_v4_engram_hash_ids(
-                                self.engram_hasher, global_input_ids, hash_ids
-                            )
-                        else:
-                            hash_ids = self.engram_hasher(
-                                global_input_ids, forward_batch
-                            )
-                        parallel = get_parallel()
-                        hash_ids = hash_ids[
-                            parallel.attn_cp_rank :: parallel.attn_cp_size
-                        ]
-                        pad_rows = engram_rows_cap - hash_ids.shape[0]
-                        if pad_rows > 0:
-                            hash_ids = torch.cat(
-                                [
-                                    hash_ids,
-                                    hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:]),
-                                ]
-                            )
-                    elif (
-                        forward_batch.forward_mode.is_extend()
-                        and is_in_breakable_cuda_graph()
-                    ):
-                        hash_ids = self.engram_hasher.new_hash_ids(engram_input_ids)
+            if self.engram_hasher is not None
+            and not cp_extend
+            and forward_batch.forward_mode.is_extend()
+            and not is_in_breakable_cuda_graph()
+            else None
+        )
+        engram_scope = engram_stage if engram_stage is not None else nullcontext()
+        with engram_scope:
+            if self.engram_hasher is not None:
+                if cp_extend:
+                    # N-gram hashing needs each token's predecessors, so hash the
+                    # whole prompt before selecting this CP rank's interleaved rows.
+                    total = int(forward_batch.attn_cp_metadata.total_seq_lens)
+                    global_input_ids = forward_batch.input_ids[:total]
+                    if is_in_breakable_cuda_graph():
+                        hash_ids = self.engram_hasher.new_hash_ids(global_input_ids)
                         bcg_deepseek_v4_engram_hash_ids(
-                            self.engram_hasher, engram_input_ids, hash_ids
+                            self.engram_hasher, global_input_ids, hash_ids
                         )
                     else:
-                        hash_ids = self.engram_hasher(engram_input_ids, forward_batch)
-                if (
-                    hash_ids is not None
-                    and envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
-                    and not is_in_breakable_cuda_graph()
+                        hash_ids = self.engram_hasher(
+                            global_input_ids, forward_batch
+                        )
+                    parallel = get_parallel()
+                    hash_ids = hash_ids[
+                        parallel.attn_cp_rank :: parallel.attn_cp_size
+                    ]
+                    pad_rows = hidden_states.shape[0] - hash_ids.shape[0]
+                    if pad_rows > 0:
+                        hash_ids = torch.cat(
+                            [
+                                hash_ids,
+                                hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:]),
+                            ]
+                        )
+                elif (
+                    forward_batch.forward_mode.is_extend()
+                    and is_in_breakable_cuda_graph()
                 ):
-                    # The Engram tables are read from host DRAM through the offload
-                    # pool and the lookup only needs the hash ids, which are ready
-                    # before layer 0. Start every Engram layer's gather on its own
-                    # stream now; the layer's forward joins it before its wkv
-                    # projection and the deferred result hides under the dense
-                    # layers in between. Inside a stage this prefetch is ordered
-                    # after the hash by that stage's own stream.
-                    for engram_layer_id in self.engram_layout.layer_ids:
-                        engram = self.layers[engram_layer_id].engram
-                        if engram is not None:
-                            engram.prefetch(
-                                hash_ids[:, engram.layer_hash_index], forward_batch
-                            )
+                    hash_ids = self.engram_hasher.new_hash_ids(input_ids)
+                    bcg_deepseek_v4_engram_hash_ids(
+                        self.engram_hasher, input_ids, hash_ids
+                    )
+                else:
+                    hash_ids = self.engram_hasher(input_ids, forward_batch)
             if (
-                engram_stage is not None
-                and hash_ids is not None
-                and engram_compute_stream is not None
+                hash_ids is not None
+                and envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
+                and not is_in_breakable_cuda_graph()
             ):
-                hash_ids.record_stream(engram_compute_stream)
-
-        if not defer_aux_after_layer0:
-            if deferred_tail_rope_fn is not None:
-                deferred_tail_rope_fn(None)
-            _launch_engram_prep()
+                # The Engram tables are read from host DRAM through the offload
+                # pool and the lookup only needs the hash ids, which are ready
+                # before layer 0. Start every Engram layer's gather on its own
+                # stream now; the layer's forward joins it before its wkv
+                # projection and the deferred result hides under the dense
+                # layers in between. Inside a stage this prefetch is ordered
+                # after the hash by that stage's own stream.
+                for engram_layer_id in self.engram_layout.layer_ids:
+                    engram = self.layers[engram_layer_id].engram
+                    if engram is not None:
+                        engram.prefetch(
+                            hash_ids[:, engram.layer_hash_index], forward_batch
+                        )
+        if (
+            engram_stage is not None
+            and hash_ids is not None
+            and engram_compute_stream is not None
+        ):
+            hash_ids.record_stream(engram_compute_stream)
         tail = None
         if (
             self.late_layer_start is not None
@@ -5556,13 +5584,6 @@ class DeepseekV4Model(nn.Module):
                             forward_batch=forward_batch,
                             input_ids_global=input_ids_global,
                         )
-            if defer_aux_after_layer0 and i == self.start_layer:
-                # Layer 0 (~3 ms of Attention + MoE) is now queued on the main
-                # compute stream; launch side-stream tail RoPE and Engram hashing
-                # here so their host Python dispatch hides under Layer 0's NPU run.
-                if deferred_tail_rope_fn is not None:
-                    deferred_tail_rope_fn(pre_layer0_ready_event)
-                _launch_engram_prep()
         if _is_cuda:
             state = residual_batch.read_output(
                 hidden_states, forward_batch, hc_boundary.FinalRead(), None
@@ -5845,7 +5866,6 @@ class DeepseekV4Model(nn.Module):
 
         run_tbo = self._can_run_tbo(forward_batch) and not capture_dspark
 
-        deferred_tail_rope_fn: Optional[Callable[[], None]] = None
         if _is_npu and not run_tbo:
             # Rope cos/sin for the whole forward: one bf16 gather per rope
             # config on the current stream, before the layer loop forks the
@@ -5877,49 +5897,32 @@ class DeepseekV4Model(nn.Module):
                     )
                 tail_begin = max(self.start_layer, self.late_layer_start)
                 if tail_begin < self.end_layer:
-                    tail_positions = tail_obj.positions
-                    tail_device = positions.device
                     tail_compute_stream = (
                         torch.npu.current_stream()
-                        if tail_device.type == "npu"
+                        if positions.device.type == "npu"
                         else None
                     )
-                    tail_attn_reps = self._unique_rope_attn_modules(
-                        tail_begin, self.end_layer
+                    tail_rope_stage = optional_aux_stage(
+                        envs.SGLANG_OPT_DSV41_PRE_LAYER0_MULTISTREAM.get(),
+                        PRE_LAYER0_TAIL_STAGE,
+                        positions.device,
                     )
-
-                    def _prime_tail_rope(ready_event=None) -> None:
-                        tail_rope_stage = optional_aux_stage(
-                            envs.SGLANG_OPT_DSV41_PRE_LAYER0_MULTISTREAM.get(),
-                            PRE_LAYER0_TAIL_STAGE,
-                            tail_device,
-                            ready_event=ready_event,
-                        )
-                        with (
-                            tail_rope_stage
-                            if tail_rope_stage is not None
-                            else nullcontext()
-                        ):
-                            prime_rope_cos_sin(
-                                tail_attn_reps,
-                                forward_batch,
-                                tail_positions,
-                                merge=True,
-                                consumer_stream=(
-                                    tail_compute_stream
-                                    if tail_rope_stage is not None
-                                    else None
-                                ),
-                            )
-
-                    if (
-                        self.hc_pre_from_prev_sublayer
-                        and self.start_layer < head_end
-                        and not torch.npu.is_current_stream_capturing()
+                    with (
+                        tail_rope_stage
+                        if tail_rope_stage is not None
+                        else nullcontext()
                     ):
-                        deferred_tail_rope_fn = _prime_tail_rope
-                    else:
-                        _prime_tail_rope(None)
+                        prime_rope_cos_sin(
+                            self._unique_rope_attn_modules(tail_begin, self.end_layer),
+                            forward_batch,
+                            tail_obj.positions,
+                            merge=True,
+                            consumer_stream=(
+                                tail_compute_stream
+                                if tail_rope_stage is not None
+                                else None
+                            ),
+                        )
             else:
                 prime_rope_cos_sin(
                     self._unique_rope_attn_modules(self.start_layer, self.end_layer),
@@ -5952,7 +5955,6 @@ class DeepseekV4Model(nn.Module):
                     input_ids_global,
                     capture_dspark,
                     dspark_aux_hidden_states,
-                    deferred_tail_rope_fn=deferred_tail_rope_fn,
                 )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
@@ -6029,6 +6031,23 @@ class DeepseekV4Model(nn.Module):
             attn_backend.forward_metadata, "dsv41_verify_metadata_multi_stream", False
         ):
             attn_backend.join_verify_index_metadata()
+        if (
+            _is_npu
+            and not is_in_breakable_cuda_graph()
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            prefill_gather = getattr(attn_backend, "_dsv41_prefill_gather", None)
+            if prefill_gather:
+                prefill_gather.clear()
+            for _fb_scratch in (
+                "_dsv41_deepinfer_loaded_kv",
+                "_dsv41_deepinfer_sparse_meta",
+                "_dsv41_checked_cann_headroom",
+                "_dsv4_npu_rope_memo",
+                "_rope_cos_sin_cache",
+            ):
+                if hasattr(forward_batch, _fb_scratch):
+                    delattr(forward_batch, _fb_scratch)
 
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.

@@ -2181,13 +2181,13 @@ class Envs:
     # Prefill-graph shapes of at least this many tokens run the tail from the tail
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
-    SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION = EnvBool(True)
+    SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION = EnvBool(_default_npu)
     # Opt-in NPU port of the tail graphs: the CUDA path above is always on, while
     # the NPU capture is still validated operator by operator, so it stays off
     # unless asked for.  A failed capture disables it and falls back to eager.
     SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU = EnvBool(False)
     SGLANG_NPU_DECODER_TAIL_GRAPH_CAPTURE_QUEUE_SWITCH = EnvBool(False)
-    SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND = EnvBool(False)
+    SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND = EnvBool(_default_npu)
     SGLANG_NPU_DECODER_TAIL_GRAPH_PRESERVE_MHC_STATE = EnvBool(False)
     # Optional per-rank parent chunk limit for eager Ascend tail capture.
     SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS = EnvInt(0)
@@ -2271,12 +2271,17 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
-    SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE = EnvBool(False)
+    SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE = EnvBool(_default_npu)
     SGLANG_NPU_PREFILL_ENGRAM_EXACT_WORKSPACE = EnvBool(False)
     SGLANG_NPU_PREFILL_MHC_REUSE_FP32 = EnvBool(False)
     SGLANG_NPU_EXPERIMENT_PREFILL_NATIVE_WQKV_REUSE = EnvBool(False)
     SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING = EnvBool(False)
     SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE = EnvBool(False)
+    # Join the MegaMoE prefill workspace fence on the device instead of the
+    # host: enqueue the cross-rank barrier on the current stream so the next
+    # writer queues behind it, instead of blocking the CPU on
+    # event.synchronize() + a synchronous all-reduce once per prefill step.
+    SGLANG_NPU_DEVICE_SIDE_MOE_FENCE = EnvBool(True)
     SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBool(False)
     # Start NPU MemFabric Engram host-table lookups on a side stream before
     # layer 0. Off by default: pre-staging every Engram layer holds extra HBM

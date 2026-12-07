@@ -141,15 +141,33 @@ def take(
 
 def _symm_buffer_of(moe) -> Any:
     """The DeepGEMM-Ascend EP symmetric buffer behind this MoE module."""
-    candidates = (
-        moe,
-        getattr(moe, "experts", None),
-        getattr(getattr(moe, "experts", None), "dispatcher", None),
-    )
-    for candidate in candidates:
+    buffer = getattr(moe, "_mega_moe_symm_buffer", None)
+    if buffer is not None:
+        return buffer
+    experts = getattr(moe, "experts", None)
+    dispatcher = getattr(experts, "dispatcher", None)
+    for candidate in (experts, dispatcher):
         buffer = getattr(candidate, "_mega_moe_symm_buffer", None)
         if buffer is not None:
+            moe._mega_moe_symm_buffer = buffer
             return buffer
+    if dispatcher is not None:
+        group = getattr(dispatcher, "_fused_group", None)
+        if group is not None:
+            from sglang.srt.runtime_context import get_resources
+
+            buffers = get_resources().buffers.get("ascend_ops_mega_moe")
+            if isinstance(buffers, dict):
+                key = (
+                    (group, "deepgemm_draft")
+                    if getattr(experts, "is_draft", False)
+                    else group
+                )
+                reg = buffers.get(key)
+                if reg is not None and getattr(reg, "provider", None) == "deepgemm":
+                    dispatcher._mega_moe_symm_buffer = reg.handle
+                    moe._mega_moe_symm_buffer = reg.handle
+                    return reg.handle
     return None
 
 
@@ -161,12 +179,19 @@ def _stages_through_the_buffer(moe) -> bool:
     provider and the MC2 low-latency path take their activations as arguments and
     never read the symmetric buffer.
     """
+    cached = getattr(moe, "_mxfp8_stages_deepgemm", None)
+    if cached is not None:
+        return cached
     dispatcher = getattr(getattr(moe, "experts", None), "dispatcher", None)
     config = getattr(dispatcher, "moe_ascend_ops_config", None)
-    return getattr(config, "fused_op_provider", None) == "deepgemm"
+    res = getattr(config, "fused_op_provider", None) == "deepgemm"
+    moe._mxfp8_stages_deepgemm = res
+    return res
 
 
-def mega_moe_destination(moe, rows: int) -> Optional[Mxfp8Handoff]:
+def mega_moe_destination(
+    moe, rows: int, *, enabled_checked: bool = False
+) -> Optional[Mxfp8Handoff]:
     """The symmetric-buffer rows the next MegaMoE will load, if writable.
 
     The DeepGEMM provider registers the buffer on the layer's first MoE call, so
@@ -178,13 +203,18 @@ def mega_moe_destination(moe, rows: int) -> Optional[Mxfp8Handoff]:
     preserves the tagged tensor, even if peers need more tiles; later calls
     keep serving peers with zero local rows.
     """
-    if not handoff_enabled():
+    if not enabled_checked and not handoff_enabled():
         return None
-    if not _stages_through_the_buffer(moe):
+    if rows <= 0 or not _stages_through_the_buffer(moe):
         return None
     buffer = _symm_buffer_of(moe)
     if buffer is None:
         return None
+    cache = getattr(moe, "_mxfp8_moe_dest_cache", None)
+    if cache is not None:
+        hit = cache.get(rows)
+        if hit is not None and hit.buffer is buffer:
+            return hit
     x, sf = getattr(buffer, "x", None), getattr(buffer, "x_sf", None)
     if x is None or sf is None or x.dim() != 2 or sf.dim() != 2:
         return None
@@ -195,14 +225,19 @@ def mega_moe_destination(moe, rows: int) -> Optional[Mxfp8Handoff]:
     hidden = x.shape[1]
     if hidden <= 0 or hidden % HIDDEN_MULTIPLE or sf.shape[1] * 64 != hidden:
         return None
-    if rows <= 0 or rows > min(x.shape[0], sf.shape[0]):
+    if rows > min(x.shape[0], sf.shape[0]):
         return None
     # A borrowed view over the registration, not a copy: the kernel writes the
     # exact rows MegaMoE pulls from.
     dst_x, dst_sf = x[:rows], sf[:rows]
     if not dst_x.is_contiguous() or not dst_sf.is_contiguous():
         return None
-    return Mxfp8Handoff(rows, dst_x, dst_sf, True, buffer)
+    handoff = Mxfp8Handoff(rows, dst_x, dst_sf, True, buffer)
+    if cache is None:
+        cache = moe._mxfp8_moe_dest_cache = {}
+    if len(cache) < 32:
+        cache[rows] = handoff
+    return handoff
 
 
 def attention_destination(

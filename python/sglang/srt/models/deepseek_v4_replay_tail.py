@@ -217,7 +217,10 @@ class DecoderReplayTail:
         self._layer_ids = layer_ids
         self._layers = None
         capture_scope = nullcontext
-        if is_npu() and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_CAPTURE_QUEUE_SWITCH.get():
+        if is_npu() and (
+            envs.SGLANG_NPU_DECODER_TAIL_GRAPH_CAPTURE_QUEUE_SWITCH.get()
+            or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+        ):
             capture_scope = _npu_tail_capture_queue
         self.runner = RowBucketGraphRunner(
             row_step=row_step,
@@ -303,15 +306,26 @@ class DecoderReplayTail:
             or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
         ):
             # The tail graph runs from the prefill graph's break; feed its warm
-            # gate here and leave the inline eager tail path unchanged.
+            # gate here and leave the inline eager tail path unchanged so an
+            # over-bucket eager fallback (e.g. chunk4k) does not allocate a
+            # second post-KV-sizing ACLGraph pool on top of prefill BCG.
             counts = forward_batch.global_num_tokens_cpu
             self.runner.ready(max(counts) if dp and counts else num_tokens)
             return False, None
         if is_npu():
             chunk_limit = envs.SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS.get()
             if chunk_limit > 0:
+                counts = forward_batch.global_num_tokens_cpu
+                step_max_tokens = max(counts) if dp and counts else num_tokens
                 chunk_rows = get_schedule().chunked_prefill_size
-                if chunk_rows is None or chunk_rows > chunk_limit:
+                per_rank_chunk = (
+                    None
+                    if chunk_rows is None
+                    else -(-chunk_rows // max(1, get_parallel().attn_dp_size))
+                )
+                if per_rank_chunk is None or per_rank_chunk > chunk_limit or (
+                    step_max_tokens > chunk_limit
+                ):
                     return False, None
         if not (tail is not None or (dp and forward_batch.is_extend_in_batch)):
             return False, None
@@ -955,8 +969,14 @@ class DecoderReplayTail:
                 # One position gather for the whole tail. Without it every layer
                 # records its own gather into the graph (four gathers plus a neg,
                 # per layer), and only the first layer's copy is ever reused.
+                unique_rope = getattr(model, "_unique_rope_attn_modules", None)
+                rope_modules = (
+                    unique_rope(self._layer_ids.start, self._layer_ids.stop)
+                    if callable(unique_rope)
+                    else (model.layers[i].self_attn for i in self._layer_ids)
+                )
                 prime_rope_cos_sin(
-                    (model.layers[i].self_attn for i in self._layer_ids),
+                    rope_modules,
                     forward_batch,
                     positions,
                 )
