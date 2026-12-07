@@ -5104,11 +5104,10 @@ class DeepseekV4Model(nn.Module):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
+        defer_moe_fence = _is_npu and envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get()
         for i in range(self.start_layer, self.end_layer):
-            if (
-                _is_npu
-                and envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get()
-                and (i == self.late_layer_start or self.layers[i].engram is not None)
+            if defer_moe_fence and (
+                i == self.late_layer_start or self.layers[i].engram is not None
             ):
                 # Before auxiliary collectives or entering/replaying a graph.
                 wait_prefill_workspace_fence()

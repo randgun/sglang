@@ -340,8 +340,8 @@ class RowBucketGraphRunner:
                 # Lazy capture can start after a large eager batch has filled the
                 # ordinary allocator cache. The graph pool cannot reuse those
                 # idle blocks. Release them once, before starting ACLGraph.
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
+                device_module.synchronize()
+                device_module.empty_cache()
             with (
                 graph_pool_capture_scope(),
                 BreakableCUDAGraphCapture(

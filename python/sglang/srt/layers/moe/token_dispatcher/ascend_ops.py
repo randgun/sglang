@@ -269,6 +269,7 @@ class AscendOpsDispatcher(BaseDispatcher):
 
         self._deepgemm_tile_barrier_group = None
         self._deepgemm_defer_prefill_fence = False
+        self._deepgemm_fence_small_chunk = False
         if (
             envs.SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING.get()
             and self.moe_ascend_ops_config.prefill == "fused_op"
@@ -300,6 +301,7 @@ class AscendOpsDispatcher(BaseDispatcher):
                 return
             self._deepgemm_tile_barrier_group = cpu_group
             self._deepgemm_defer_prefill_fence = defer_fence
+            self._deepgemm_fence_small_chunk = defer_fence and not large_chunk
             if large_chunk:
                 # Keep the #128 staging size for existing users. The larger
                 # eager tile is paired with a fence before the next writer.
@@ -399,36 +401,29 @@ class AscendOpsDispatcher(BaseDispatcher):
         tile_count = 1
         tile_barrier_group = None
         rows_per_tile = self._fused_buffer_capacity
-        if (
-            self._deepgemm_tile_barrier_group is not None
-            and is_prefill
-            and (
-                max_rows > rows_per_tile
-                or (
-                    self._deepgemm_defer_prefill_fence
-                    and (
-                        max_rows == rows_per_tile
-                        or (
-                            max_rows > PREFILL_WORKSPACE_TILE_ROWS
-                            and not is_large_prefill_chunk()
-                            and not torch.npu.is_current_stream_capturing()
-                        )
-                    )
-                )
+        if is_prefill and self._deepgemm_tile_barrier_group is not None:
+            # A peer can still read this workspace even when the batch fits
+            # in one tile. Fence full tiles and the eager small-chunk path
+            # when the deferred fence is enabled.
+            needs_fence = max_rows > rows_per_tile or (
+                self._deepgemm_defer_prefill_fence and max_rows == rows_per_tile
             )
-        ):
-            # The eager single-tile path also reuses the communication workspace.
-            # Use the same fence as a multi-tile prefill before the next layer.
-            # Dispatch has already checked that every DeepGEMM rank received DP counts.
-            # Validate the local count before using the largest peer count for tile order.
-            if dp_rows[self.ep_rank] != num_tokens or min(dp_rows) < 0:
-                raise ValueError(
-                    "DeepGEMM Prefill tiling requires unpadded DP row counts"
+            if not needs_fence and self._deepgemm_fence_small_chunk:
+                needs_fence = (
+                    max_rows > PREFILL_WORKSPACE_TILE_ROWS
+                    and not torch.npu.is_current_stream_capturing()
                 )
-            if torch.npu.is_current_stream_capturing():
-                raise RuntimeError("DeepGEMM Prefill tiling requires eager execution")
-            tile_count = (max_rows + rows_per_tile - 1) // rows_per_tile
-            tile_barrier_group = self._deepgemm_tile_barrier_group
+            if needs_fence:
+                # Every rank uses the largest peer count to choose the number
+                # of calls. Ranks with no local rows still serve peer experts.
+                if dp_rows[self.ep_rank] != num_tokens or min(dp_rows) < 0:
+                    raise ValueError(
+                        "DeepGEMM Prefill tiling requires unpadded DP row counts"
+                    )
+                if torch.npu.is_current_stream_capturing():
+                    raise RuntimeError("DeepGEMM Prefill tiling requires eager execution")
+                tile_count = (max_rows + rows_per_tile - 1) // rows_per_tile
+                tile_barrier_group = self._deepgemm_tile_barrier_group
         return AscendOpsDispatchOutput(
             hidden_states=hidden_states,
             hidden_states_scale=None,

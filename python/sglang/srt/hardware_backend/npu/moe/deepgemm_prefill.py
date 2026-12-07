@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 
 class _PrefillWorkspaceFence:
+    """Track the last use of the symmetric buffer within one eager forward."""
+
     def __init__(self):
         self.event = None
         self.group = None
@@ -39,8 +41,9 @@ class _PrefillWorkspaceFence:
     def wait(self):
         if self.group is None:
             return
-        # Only drain through the previous MegaMoE. The same stream can
-        # already have postprocessing and the next layer's attention queued.
+        # The event waits for this rank's kernel. The CPU barrier waits for
+        # every other rank's event, so their remote reads have finished too.
+        # Later attention work on this stream stays in flight.
         self.event.synchronize()
         dist.barrier(group=self.group)
         self.group = None
@@ -56,6 +59,7 @@ _workspace_fence = ContextVar("deepgemm_prefill_workspace_fence", default=None)
 
 @contextmanager
 def defer_prefill_workspace_fence():
+    """Defer the last tile's peer fence until the next buffer writer."""
     fence = _PrefillWorkspaceFence()
     token = _workspace_fence.set(fence)
     try:
@@ -70,6 +74,7 @@ def defer_prefill_workspace_fence():
 
 
 def wait_prefill_workspace_fence():
+    """Wait at the next writer or before another collective or graph replay."""
     fence = _workspace_fence.get()
     if fence is not None:
         fence.wait()
@@ -317,8 +322,8 @@ def run_deepgemm_mega_moe(
                 state.topk_weights,
                 sentinel_output,
             )
-        # Every peer must finish reading this generation before any peer
-        # stages the next. Intermediate tiles still block before reusing the buffer.
+        # Intermediate tiles reuse the workspace immediately. The last tile
+        # can defer its fence because the next layer starts with attention.
         if fence is not None and tile_index + 1 == state.tile_count:
             fence.record(stream, state.tile_barrier_group)
         else:

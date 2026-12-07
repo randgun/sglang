@@ -47,7 +47,7 @@ bash "$KIT/run.sh" 2048 4096 8192 16384 32768
 | --- | --- |
 | `hardware_backend/npu/moe/deepgemm_prefill.py` 和 `layers/moe/token_dispatcher/ascend_ops.py` | 开启延后同步后，大块前端采用 16,384 行物理 tile。32K 按两块执行。同层两块之间依旧等所有 rank 读完共享区。最后一块记录设备 event，在下一层首次写共享区前再等待。 |
 | `models/deepseek_v4_mhc.py` | 在兼容的 eager Prefill 中复用 FP32 临时区。四路 V4.1 Flash 布局使用融合 pre-mix，其余形状继续用原 FP32 求和。 |
-| `models/deepseek_v4_replay_tail.py` | 按需捕获 decoder 尾图，捕获前临时切换任务队列级别，结束后恢复。将 eager mHC 已有的归一化输出和系数一起传给图。尾图状态延续了 [#134](https://github.com/randgun/sglang/pull/134) 的修复。 |
+| `models/deepseek_v4_replay_tail.py` | 按需捕获 decoder 尾图，捕获前临时切换任务队列级别，结束后恢复。将 eager mHC 已算出的归一化输出和系数一并传给图。各 rank 每步确认可选张量布局，复用两个 CPU 小缓冲。布局不一致时一同回退 eager。尾图状态延续了 [#134](https://github.com/randgun/sglang/pull/134) 的修复。 |
 | `models/deepseek_v4.py` 和 `hardware_backend/npu/quantization` | Wq-a 和 Wkv 接受相同 MXFP8 激活布局时，复用一次输入量化。 |
 
 ## 对齐测量口径
