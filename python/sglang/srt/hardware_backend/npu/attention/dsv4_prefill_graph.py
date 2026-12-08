@@ -459,7 +459,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
     positions: Dict[int, torch.Tensor]
     locs: Dict[int, torch.Tensor]
     cmp_topk_length: Dict[int, torch.Tensor]
-    index_page_tables: Dict[int, torch.Tensor]
+    expanded_index_page_tables: Dict[int, torch.Tensor]
     live_mask: torch.Tensor
     positions_token: torch.Tensor
     out_loc_scratch: torch.Tensor
@@ -478,7 +478,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.positions = {}
         self.locs = {}
         self.cmp_topk_length = {}
-        self.index_page_tables = {}
+        self.expanded_index_page_tables = {}
         self.swa_shared_with_full = False
         self.window_layout: Optional[NPUPrefillWindowLayout] = None
 
@@ -561,8 +561,9 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             self.cmp_topk_length[ratio].copy_(
                 getattr(live, f"dsv41_cmp_topk_length_c{ratio}")
             )
+        for ratio, dst in self.expanded_index_page_tables.items():
             _copy_table(
-                self.index_page_tables[ratio],
+                dst,
                 getattr(live, f"c{ratio}_index_page_table"),
                 f"tail c{ratio} index page table",
             )
@@ -653,9 +654,11 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                     f"a positive multiple of {DSV41_INDEX_PAGE_SIZE}; got "
                     f"page_size={page_size} ratio={ratio}"
                 )
-            self.index_page_tables[ratio] = torch.zeros(
-                (max_reqs, page_cols * stride), **int32
-            )
+            # One index page per full page has the same page IDs.
+            if stride > 1:
+                self.expanded_index_page_tables[ratio] = torch.zeros(
+                    (max_reqs, page_cols * stride), **int32
+                )
 
         self.cycle_state_block_table = torch.zeros(max_reqs, **int32)
 
@@ -810,14 +813,15 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             DSV41_INDEX_PAGE_SIZE,
         )
 
-        for ratio, dst in self.index_page_tables.items():
+        for ratio, dst in self.expanded_index_page_tables.items():
             expanded = expand_index_page_table(
                 self.full_block_table,
                 full_page_size=int(backend.page_size),
                 compress_ratio=ratio,
                 index_page_size=DSV41_INDEX_PAGE_SIZE,
             )
-            _copy_table(dst, expanded, f"c{ratio}_index_page_table")
+            # Expansion covers the entire fixed-width full table, including padding.
+            dst.copy_(expanded)
 
     def _fill_idle(self, backend) -> None:
         # Defensive only: the first delivery sends an all-idle DP group eager.
@@ -841,7 +845,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.full_block_table.zero_()
         if not self.swa_shared_with_full:
             self.swa_page_table.zero_()
-        for dst in self.index_page_tables.values():
+        for dst in self.expanded_index_page_tables.values():
             dst.zero_()
         self.cycle_state_block_table.zero_()
 
@@ -865,7 +869,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             setattr(
                 metadata,
                 f"c{ratio}_index_page_table",
-                self.index_page_tables[ratio],
+                self.expanded_index_page_tables.get(ratio, self.full_block_table),
             )
             setattr(
                 metadata,

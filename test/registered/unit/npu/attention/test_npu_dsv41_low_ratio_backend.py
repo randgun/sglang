@@ -3229,6 +3229,7 @@ class TestV41ExactTailGraph(CustomTestCase):
             self.assertEqual(addresses[2][0].item(), 3968)
             self.assertEqual(state.win_floor.tolist(), [3968] * 128)
             self.assertEqual(state.full_block_table.tolist(), [[4, 0, 0, 0]])
+            self.assertIs(state.metadata.c2_index_page_table, state.full_block_table)
             self.assertIsNone(backend.forward_metadata.late_layer_tail)
             raise RuntimeError("abort this capture")
         self.assertIs(backend.forward_metadata, second)
@@ -3419,15 +3420,15 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertEqual(state.locs[2].shape, (5,))
         # The eager block tables are full request-pool width, not live width.
         self.assertEqual(state.full_block_table.shape, (1, 4))
-        self.assertEqual(state.index_page_tables[1].shape, (1, 8))
-        self.assertEqual(state.index_page_tables[2].shape, (1, 4))
+        self.assertEqual(seed.c1_index_page_table.shape, (1, 8))
+        self.assertEqual(seed.c2_index_page_table.shape, (1, 4))
         self.assertIs(seed.block_tables, state.full_block_table)
         self.assertIs(seed.swa_page_table, state.swa_page_table)
         self.assertIs(state.swa_page_table, state.full_block_table)
         self.assertIs(seed.c1_page_table, state.full_block_table)
         self.assertIs(seed.c2_page_table, state.full_block_table)
-        self.assertIs(seed.c1_index_page_table, state.index_page_tables[1])
-        self.assertIs(seed.c2_index_page_table, state.index_page_tables[2])
+        self.assertIsNot(seed.c1_index_page_table, seed.block_tables)
+        self.assertIs(seed.c2_index_page_table, seed.block_tables)
         self.assertIs(seed.dsv41_win_sparse_indices, state.win_sparse_indices)
         self.assertIs(seed.dsv4_prefill_graph_state, state)
         self.assertIs(seed.kernel_metadata, state.kernel_metadata)
@@ -3448,6 +3449,21 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertEqual(seed.dsv4_explicit_state_block_tables, {})
         self.assertFalse(hasattr(state, "state_tables"))
         self.assertFalse(hasattr(state, "c4_page_table"))
+
+    def test_both_index_tables_expand_when_full_pages_are_larger(self):
+        backend = _v41_prefill_backend()
+        backend.page_size = 4 * DSV41_INDEX_PAGE_SIZE
+        seed = _v41_prefill_seed(
+            num_tokens=8,
+            extent=8,
+            prefix=0,
+            block_tables=torch.tensor([[3, 7]], dtype=torch.int32),
+        )
+        Dsv41PrefillGraphMetadata.allocate(backend=backend, seed=seed, num_tokens=8)
+        self.assertEqual(
+            seed.c1_index_page_table.tolist(), [[12, 13, 14, 15, 28, 29, 30, 31]]
+        )
+        self.assertEqual(seed.c2_index_page_table.tolist(), [[6, 7, 14, 15]])
 
     def test_refresh_updates_in_place_and_neutralizes_dead_rows(self):
         backend, seed, state, _, _ = self._allocate()
@@ -3502,7 +3518,26 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertIs(seed.actual_seq_lengths_q_pa, state.actual_q_pa)
         self.assertIs(seed.dsv41_live_mask_buf, state.live_mask)
         self.assertEqual(
-            state.index_page_tables[1].tolist(), [[6, 7, 8, 9, 10, 11, 12, 13]]
+            seed.c1_index_page_table.tolist(), [[6, 7, 8, 9, 10, 11, 12, 13]]
+        )
+
+        shorter = _v41_prefill_seed(
+            num_tokens=8,
+            extent=2,
+            prefix=0,
+            block_tables=torch.tensor([[8, 9]], dtype=torch.int32),
+        )
+        state.refresh(
+            backend=backend,
+            live=shorter,
+            forward_batch=_v41_prefill_batch(positions=[0, 1], out_cache_loc=[8, 9]),
+        )
+        self.assertEqual(
+            seed.c2_index_page_table.data_ptr(), pointers["full_block_table"]
+        )
+        self.assertEqual(seed.c2_index_page_table.tolist(), [[8, 9, 0, 0]])
+        self.assertEqual(
+            seed.c1_index_page_table.tolist(), [[16, 17, 18, 19, 0, 1, 0, 1]]
         )
 
     def test_refresh_honors_the_bounded_replay_window_floor(self):
@@ -3569,7 +3604,7 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
             )
 
     def test_idle_replay_neutralizes_all_state(self):
-        backend, _, state, _, _ = self._allocate(num_tokens=4)
+        backend, seed, state, _, _ = self._allocate(num_tokens=4, separate_swa=True)
         idle = SimpleNamespace(
             forward_mode=SimpleNamespace(is_idle=lambda: True),
             global_num_token_non_padded_cpu=0,
@@ -3581,6 +3616,7 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertEqual(state.win_sparse_indices[:, 0, 0].tolist(), [0, 0, 0, 0])
         self.assertEqual(state.cycle_state_block_table.tolist(), [0])
         self.assertEqual(state.actual_q_pa.tolist(), [0, 1])
+        self.assertFalse(seed.c2_index_page_table.any())
 
     def test_bind_drops_the_eager_tail_marker(self):
         # A leftover LateLayerTail would shadow the capacity swa_loc buffer in
