@@ -2248,6 +2248,9 @@ class Envs:
     # 130 us eager torch). Takes precedence over the vendor tile hash below;
     # set false to fall back to it, or to the torch chain with both off.
     SGLANG_NPU_ENGRAM_HASH_TRITON = EnvBool(True)
+    # A/B the historical Ascend prefill hash + history commit path against
+    # the baseline above. Set false to keep the baseline prefill path.
+    SGLANG_OPT_ENGRAM_NPU_TRITON = EnvBool(True)
     # Vendor tile_kernels engram_hash on NPU: the xor/fold/mod chain in one
     # kernel. Registered int32 hash params gate it; only reached when
     # SGLANG_NPU_ENGRAM_HASH_TRITON is off (its measured A5 wall time, 64 us at
