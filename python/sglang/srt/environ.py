@@ -2296,6 +2296,9 @@ class Envs:
     # FlashMLA prefill/decode kernels. Pure-prefill deployments set this to
     # keep the pre-cutover operator and skip the request-window contract.
     SGLANG_NPU_DSV41_MQSMLA = EnvBool(False)
+    # Ascend 950 V4.1 FlashMLA: fuse RMSNorm, RoPE and the FP4 main KV write
+    # during Decode and Target Verify. Read once when the backend starts.
+    SGLANG_NPU_DSV41_FUSED_DECODE_CMP_KV = EnvBool(False)
     # DeepSeek-V4.1 NPU: build the request-window layout with the fused Triton
     # kernel instead of the per-row PyTorch fallback chain. The fallback issues
     # dozens of host ops (where/repeat_interleave/scatter/arange/cumsum) per

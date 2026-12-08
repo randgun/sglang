@@ -1781,8 +1781,6 @@ class LowRatioCompressAscendBackendMixin:
                 state_block_table=fm.dsv4_cycle_state_block_table,
             )
         out_dim = kv.shape[-1]
-        kv = torch_npu.npu_rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
-        latent = kv.clone()
 
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
@@ -1791,11 +1789,51 @@ class LowRatioCompressAscendBackendMixin:
         freqs_cis = layer.freqs_cis
         table = Dsv4NpuRoPE.for_freqs(freqs_cis, getattr(layer, "rotary_emb", None))
         rope_dim = freqs_cis.shape[-1] * 2
-        # Projection and normalization use the replay inputs. The RoPE
-        # positions and compressed write slots come from the metadata stream.
+        fused_cache = None
+        if self._fuse_decode_cmp_kv and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+                NPUDSV4KVLayout,
+            )
+
+            item = self.token_to_kv_pool.layer_mapping[layer.layer_id]
+            if (
+                item.compress_kv_pool.layout is NPUDSV4KVLayout.V41_CMP_FP4
+                and out_dim == 512
+                and rope_dim in (64, 128)
+                and kv.dtype == compressor.norm.weight.dtype == torch.bfloat16
+            ):
+                fused_cache = item.compress_kv_pool.kv_buffer[item.compress_layer_id]
+
+        if fused_cache is None:
+            kv = torch_npu.npu_rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
+            latent = kv.clone()
+
+        # Native RMSNorm can overlap metadata production. Both writers need
+        # the new positions and slots before they can gather or store a row.
         self._join_verify_attention_metadata()
+        positions = getattr(fm, f"positions_cmp_padding_c{ratio}")
+        slot = getattr(fm, f"c{ratio}_loc", None)
+        if slot is None:
+            raise RuntimeError(
+                f"DeepSeek-V4.1 ratio {ratio} has no c-pool slot metadata: "
+                "the compress-loc builder has not been run for this mode yet."
+            )
+        if fused_cache is not None:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_decode_kv_store import (
+                normalize_rotate_store_main_kv,
+            )
+
+            cos, sin = table.ensure_tables(torch.bfloat16, allow_build=False)
+            return normalize_rotate_store_main_kv(
+                kv, compressor.norm.weight, compressor.norm.eps,
+                cos, sin, positions, slot, fused_cache,
+            )
+
         cos, sin = table.get_cos_sin(
-            getattr(fm, f"positions_cmp_padding_c{ratio}"),
+            positions,
             kv.dtype,
             view_4d=True,
             # the fp32 table is built at model init; never build one inside
@@ -1811,12 +1849,6 @@ class LowRatioCompressAscendBackendMixin:
             qk_nope_dim=out_dim - rope_dim,
         )
 
-        slot = getattr(fm, f"c{ratio}_loc", None)
-        if slot is None:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 ratio {ratio} has no c-pool slot metadata: "
-                "the compress-loc builder has not been run for this mode yet."
-            )
         self.token_to_kv_pool.set_compress_buffer(layer.layer_id, slot, kv, None, False)
         return latent
 
@@ -4118,6 +4150,9 @@ class DeepseekV4AscendAttnBackend(
             self._dsv4_has_low_ratio
             and is_npu_arch35()
             and not self.token_to_kv_pool.v41_uses_mqsmla
+        )
+        self._fuse_decode_cmp_kv = (
+            self.use_dsv41_flashmla and envs.SGLANG_NPU_DSV41_FUSED_DECODE_CMP_KV.get()
         )
         if self._dsv4_has_low_ratio:
             if is_npu_arch35():
