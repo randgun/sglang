@@ -16,8 +16,8 @@ class TestPrefillWorkspaceCutoff(unittest.TestCase):
             (None, False),
             (0, False),
             (4096, False),
-            (8192, False),
-            (16383, False),
+            (8192, True),
+            (16383, True),
             (16384, True),
             (32768, True),
         ):

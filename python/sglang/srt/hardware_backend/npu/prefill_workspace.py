@@ -4,7 +4,7 @@ from sglang.srt.runtime_context import get_schedule
 
 # Each staging buffer holds this many rows. The configured chunk can be larger.
 PREFILL_WORKSPACE_TILE_ROWS = 4_096
-_MIN_TILED_PREFILL_CHUNK_ROWS = 16_384
+_MIN_TILED_PREFILL_CHUNK_ROWS = 8_192
 
 
 def is_large_prefill_chunk() -> bool:

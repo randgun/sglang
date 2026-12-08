@@ -151,6 +151,13 @@ class NonCudaDecoderMixin:
             if mhc.is_local_extend(forward_batch)
             else (self.local_boundary, self.next_boundary)
         )
+        # A configured producer may write the EP buffer during attention post.
+        # Use its configuration so short and idle ranks wait at the same point.
+        fence_before_attn_post = (
+            _mhc_is_npu
+            and local_boundary is not None
+            and local_boundary.npu_mxfp8 is not None
+        )
         stats_stream = None
         if mhc.use_stats_stream(self.hc_cfg, forward_batch, state.residual):
             stats_stream = self.hc_stats_stream
@@ -177,6 +184,8 @@ class NonCudaDecoderMixin:
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x
+            if fence_before_attn_post:
+                wait_prefill_workspace_fence()
             return mhc.run_attn_post(
                 self.attn_hc,
                 y,
@@ -198,9 +207,9 @@ class NonCudaDecoderMixin:
             fuse_all_reduce_mhc = self._can_fuse_ffn_mhc and can_fuse_all_reduce(
                 x.shape[0], self.hc_cfg.hidden
             )
-            # This is before routing, including the gate that writes top-k
-            # directly into the symmetric workspace, and runs on idle ranks.
-            wait_prefill_workspace_fence()
+            if not fence_before_attn_post:
+                # Routing or staging is the first writer without a handoff.
+                wait_prefill_workspace_fence()
             y = self._run_moe_ffn_dp_sync(
                 x,
                 forward_batch,

@@ -678,7 +678,7 @@ def _npu_combine_premix(
     if (
         envs.SGLANG_NPU_PREFILL_MHC_REUSE_FP32.get()
         and impl == "torch_native"
-        and x.shape[0] >= 16_384
+        and x.shape[0] >= 8_192
         and x.device.type == "npu"
         and x.dtype == torch.bfloat16
         and x.is_contiguous()

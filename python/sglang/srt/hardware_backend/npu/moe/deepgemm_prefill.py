@@ -310,7 +310,11 @@ def run_deepgemm_mega_moe(
     idle_buffers = None
     for tile_index in range(state.tile_count):
         start = tile_index * tile_rows
-        if start < rows:
+        if tile_index == 0 and rows <= tile_rows:
+            # Keep the MXFP8 handoff tag when the first tile covers this rank,
+            # including when peers need later tiles with no local rows.
+            run_tile(x, state.topk_ids, state.topk_weights, output)
+        elif start < rows:
             tile = slice(start, start + tile_rows)
             run_tile(
                 x[tile],
