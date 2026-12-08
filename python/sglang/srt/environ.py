@@ -1332,6 +1332,15 @@ class Envs:
     # row and a full 32-core Ascend 950; layers that own an indexer keep the
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
+    # Fuse the V4.1-Flash eager prefill attention (Q-RoPE + sparse attention +
+    # O-RoPE + output FP8 cast) into the FlashMLA
+    # fused_norm_rope_attn_rope_cast.prefill kernel, mirroring the decode
+    # fusion. The output (fp8, sf) pair feeds the same v41f o projections.
+    # Replay-tail graphs, DSA-CP and speculative extend keep the bare kernel.
+    # On by default after the 12-08 A/B: GSM8K 0.984 vs 0.992 baseline and a
+    # 4k steady prefill step -2.6% wall (-34% on the attention chain); set to
+    # 0 to fall back to the bare kernel.
+    SGLANG_NPU_V41F_FUSED_PREFILL = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill

@@ -55,7 +55,14 @@ class NPUDSV4KVLayout(str, enum.Enum):
 
     @property
     def quant_mode(self):
-        """Scale encoding for the writer paired with this row layout."""
+        """Descriptive label of the V4.1 row encoding; None = not quantized.
+
+        The V4.1 rows have native writers (``_write_dsv41_e8m0_kv`` for the
+        window, the vendored FlashMLA store for the compressed side), so the
+        label documents the byte semantics rather than an op argument. The V4
+        rows go through ``kv_compress_epilog``, whose encoding comes from the
+        runtime quant path and changes with the CANN release.
+        """
         return {
             NPUDSV4KVLayout.V4_BF16: None,
             NPUDSV4KVLayout.V41_BF16: None,
@@ -106,6 +113,9 @@ class NPUDSV4KVLayout(str, enum.Enum):
         head = nope_dim + rope_dim
         assert head > 0, head
         data = head // 2 if self.is_compressed else head
+        # FlashMLA writes one scale byte per group (ue8m0 per 32 for the
+        # 528 B window row, e4m3 per 16 for the 288 B compressed row);
+        # MQSMLA writes two bytes per group.
         scale_size = 2 if self.is_mqsmla else 1
         raw = data + scale_size * -(-head // self.quant_group)
         align = self.row_alignment

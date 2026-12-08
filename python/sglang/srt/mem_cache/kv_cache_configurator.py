@@ -2182,10 +2182,38 @@ class KVCacheConfigurator:
             pool_cls = DSV4NPUTokenToKVPool
             kv_layout_kwargs = {}
             if self.is_draft_worker:
-                # Draft rows are read by the V4 sparse-attention op, so pin the
-                # pool generation instead of relying on ``compression_ratios``
-                # having been emptied to ``[0] * layers`` above.
-                kv_layout_kwargs = {"npu_window_generation": "v4"}
+                # Pin the pool generation instead of relying on
+                # ``compression_ratios`` having been emptied to
+                # ``[0] * layers`` above. The A3 (non-arch35) draft forward
+                # reads rows through the V4 sparse-attention op, so its pool
+                # stays V4. On arch35 the DSpark draft forward runs the
+                # FlashMLA decode API instead (see the attention backend's
+                # ``use_dsv41_flashmla``), whose kernels only accept
+                # 528B V41_SWA_FP8 window rows: a V4-pinned pool reports
+                # 608B rows and the decode call rejects them
+                # (detect_kv_cache_format_for_headdim_512). The v41 pin
+                # flips the window layout, the pool class
+                # (DSV41NPUSingleKVPool), the row writer
+                # (_write_dsv41_packed_kv) and the request-window ring row
+                # width together, so readers and writers stay consistent.
+                # Other draft algorithms keep the V4 rows their attention
+                # body reads; DSpark only, matching the backend's
+                # ``_is_dspark_draft_worker`` gate.
+                from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+                from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                    is_dspark_spec,
+                )
+
+                v41_draft = (
+                    is_npu_arch35()
+                    and is_dspark_spec()
+                    and any(
+                        ratio in (1, 2) for ratio in self.model_config.compress_ratios
+                    )
+                )
+                kv_layout_kwargs = {
+                    "npu_window_generation": "v41" if v41_draft else "v4"
+                }
         else:
             pool_cls = DeepSeekV4TokenToKVPool
             kv_layout, compressed_kv_layout = select_dsv4_kv_layout()

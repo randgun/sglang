@@ -760,6 +760,30 @@ def _freqs_cis_to_cos_sin(
     return cos, sin
 
 
+_V41F_COS_SIN_TABLES: dict[
+    Tuple[Tuple[Tuple[str, object], ...], str], torch.Tensor
+] = {}
+
+
+def _shared_cos_sin_table(rope_kwargs: dict, device: torch.device) -> torch.Tensor:
+    """Interleaved ``[max_pos, rope_dim]`` fp32 table shared across layers.
+
+    ``setup_v41f_qkv_lora`` runs per layer, and ``precompute_cos_sin_table``
+    has no cache of its own -- each layer paid a fresh full-length fp32 copy
+    (~256 MB x 40 layers ~= 10 GB). The table is a pure function of the rope
+    kwargs, so one entry per (kwargs, device) serves every layer with the same
+    RoPE configuration; layers with a distinct compress ratio get their own.
+    """
+    key = (tuple(sorted(rope_kwargs.items())), str(device))
+    table = _V41F_COS_SIN_TABLES.get(key)
+    if table is None:
+        from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
+
+        table = precompute_cos_sin_table(**rope_kwargs).to(device)
+        _V41F_COS_SIN_TABLES[key] = table
+    return table
+
+
 def _fp8_wo_a_einsum(
     o_fp8: torch.Tensor,
     o_s: torch.Tensor,
@@ -1983,14 +2007,10 @@ class MQALayer(MqaAttentionBase):
         except Exception as err:
             logger.warning("v41f_qkv_lora weight prep failed: %s", err)
             return
-        from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
-
         self._v41f_qkv_w = (qkv_w.detach().contiguous(), qkv_scale)
         self._v41f_qb_w = (qb_w.detach().contiguous(), qb_scale)
         self._v41f_index_q_dim = index_q_dim
-        self._v41f_cos_sin = precompute_cos_sin_table(**self.rope_kwargs).to(
-            qkv_w.device
-        )
+        self._v41f_cos_sin = _shared_cos_sin_table(self.rope_kwargs, qkv_w.device)
         self.use_v41f_qkv_lora = True
         # A5 FlashMLA decode can take the raw q_b and fuse Q-RoPE + attention +
         # O-RoPE + the output FP8 cast. It only pays off when the fused WV+O
@@ -2020,6 +2040,16 @@ class MQALayer(MqaAttentionBase):
         return bool(getattr(self.attn_mqa, "_v41f_fused_flashmla", False)) and bool(
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
+        )
+
+    def _use_fused_flashmla_prefill(self, forward_batch) -> bool:
+        return bool(getattr(self.attn_mqa, "_v41f_fused_flashmla", False)) and bool(
+            forward_batch.forward_mode.is_extend_without_speculative()
+            and not is_cp_active(forward_batch)
+            # The replay tail already consumes decode-shaped (fp8, sf) pairs
+            # through the bare kernel; leave the captured tail graphs alone.
+            and not in_replay_tail_graph()
+            and envs.SGLANG_NPU_V41F_FUSED_PREFILL.get()
         )
 
     def _forward_prepare_v41f_qkv_lora(
@@ -2322,6 +2352,27 @@ class MQALayer(MqaAttentionBase):
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
             return q
+        if getattr(self.attn_mqa, "_v41f_fused_flashmla_prefill_call", False):
+            # The fused prefill kernel applies Q-RoPE (and Q-norm) internally
+            # from ``_v41f_positions``/``_v41f_cos_sin``; hand it the raw q_b.
+            # Reachability: this branch only serves non-NPU ``_compute_q_b``
+            # callers (CUDA/HIP prefill; the multi-stream prepares exclude
+            # DSV4.1). The NPU prefill computes q_b inline in
+            # ``_forward_prepare`` and skips its rope there (the ``_is_npu``
+            # branch); since the fused kernel is NPU-only, the binding is
+            # always false on CUDA/HIP and this branch guards a future port.
+            if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
+                # The unified-fp8 q_out store ropes through fused_q_norm_rope;
+                # that pool never coexists with the FlashMLA swa pool this
+                # fusion requires. Fail fast rather than double-rope silently.
+                raise RuntimeError(
+                    "The fused FlashMLA prefill cannot serve the unified-fp8 "
+                    "q_out store path; disable SGLANG_NPU_V41F_FUSED_PREFILL."
+                )
+            if q_out is None:
+                return q
+            q_out.copy_(q)
+            return q_out
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
@@ -3119,13 +3170,26 @@ class MQALayer(MqaAttentionBase):
             cos4, sin4 = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
+            if getattr(self.attn_mqa, "_v41f_fused_flashmla_prefill_call", False):
+                # The fused prefill kernel ropes q internally from
+                # _v41f_positions/_v41f_cos_sin and expects raw q_b; rope only
+                # the KV here (same call shape as the multi-stream KV block)
+                # or q is roped twice and generation derails.
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    kv.unsqueeze(1),
+                    None,
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+            else:
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    kv.unsqueeze(1),
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
             kv_for_cache = kv
             if use_cp:
                 kv_for_cache = cp_gather_full_sequence_states(
@@ -3482,6 +3546,13 @@ class MQALayer(MqaAttentionBase):
         self.attn_mqa._v41f_fused_flashmla_call = (
             getattr(attn_backend, "use_dsv41_flashmla", False)
             and self._use_fused_flashmla_decode(forward_batch)
+            and not defer_all_reduce
+        )
+        # Same binding for the fused eager prefill kernel: attention, prepare
+        # and the o projection must agree per forward on who ropes/casts.
+        self.attn_mqa._v41f_fused_flashmla_prefill_call = (
+            getattr(attn_backend, "use_dsv41_flashmla", False)
+            and self._use_fused_flashmla_prefill(forward_batch)
             and not defer_all_reduce
         )
         # The fused kernel must rope with the same positions the model would
@@ -3877,7 +3948,9 @@ class MQALayer(MqaAttentionBase):
                 "inv_rope_none": inv_rope is None,
                 "wo_a_quant_freqs_none": wo_a_quant_freqs is None,
                 "is_tensor": isinstance(o, torch.Tensor),
-                "T": o.shape[0] if isinstance(o, torch.Tensor) else None,
+                "T": o[0].shape[0] if isinstance(o, tuple) else (
+                    o.shape[0] if isinstance(o, torch.Tensor) else None
+                ),
                 "dtype": str(o.dtype) if isinstance(o, torch.Tensor) else None,
                 "is_decode": _is_decode,
             }
@@ -3888,6 +3961,9 @@ class MQALayer(MqaAttentionBase):
             except Exception as _e:
                 _d["deep_gemm_err"] = repr(_e)
             logger.info("v41f runtime diag: %s", _d)
+        # The fused attention output is a (fp8, sf) tuple; row count lives on
+        # the fp8 tensor. Normalize before the mode branches touch o.shape.
+        rows = o[0].shape[0] if isinstance(o, tuple) else o.shape[0]
         if (
             not self.use_v41f_wv_o_proj
             or defer_all_reduce
@@ -3914,7 +3990,7 @@ class MQALayer(MqaAttentionBase):
                         is not None
                     )
                     and forward_batch.forward_mode.is_extend_without_speculative()
-                    and o.shape[0] <= _V41F_TAIL_MAX_TOKENS
+                    and rows <= _V41F_TAIL_MAX_TOKENS
                 )
             )
         ):
@@ -3987,8 +4063,19 @@ class MQALayer(MqaAttentionBase):
             or defer_all_reduce
             or inv_rope is not None
             or wo_a_quant_freqs is not None
-            or not isinstance(o, torch.Tensor)
-            or o.shape[0] == 0
+        ):
+            return False
+        if isinstance(o, tuple):
+            # Fused FlashMLA prefill output: (fp8, sf) in the Ascend DeepGEMM
+            # layout, O-RoPE already applied. The tuple can only come from the
+            # fused attention binding, so accept exactly the modes that
+            # binding enables (EXTEND/MIXED without speculative; is_extend()
+            # also covers TARGET_VERIFY, which the fusion excludes).
+            if len(o) != 2 or o[0].shape[0] == 0:
+                return False
+            return bool(forward_batch.forward_mode.is_extend_without_speculative())
+        if (
+            o.shape[0] == 0
             or o.dtype != torch.bfloat16
             or forward_batch.forward_mode != ForwardMode.EXTEND
         ):
@@ -4001,23 +4088,37 @@ class MQALayer(MqaAttentionBase):
         # Prefill counterpart of _project_wv_o_fused: keep the two GEMMs separate
         # but let fp8_einsum emit the intermediate MXFP8 + int16 UE8M0 so wo_b
         # never sees a BF16 `mid`.
-        cos4, sin4 = self._get_npu_rope_position_cache(
-            forward_batch, positions, o.dtype, inverse=True
-        )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            o,
-            None,
-            cos4,
-            sin4,
-            qk_nope_dim=self.qk_nope_head_dim,
-        )
-        o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
-            o, dst_type=torch.float8_e4m3fn
-        )
-        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
-        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
-        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        if isinstance(o, tuple):
+            # Fused FlashMLA prefill already applied the inverse (O-)RoPE and
+            # emitted the per-32 FP8 pair in the Ascend DeepGEMM layout.
+            # fp8_einsum accepts the kernel's native MN-major int16 scale
+            # factors as-is (probed 12-06: kernel-native, production-MN-major
+            # and row-major all produce identical results).
+            if not getattr(self, "_v41f_fused_prefill_logged", False):
+                logger.info(
+                    "v41f fused prefill active: T=%d (fp8,sf) -> fp8_einsum",
+                    o[0].shape[0],
+                )
+                self._v41f_fused_prefill_logged = True
+            x_fp8, x_sf = o
+        else:
+            cos4, sin4 = self._get_npu_rope_position_cache(
+                forward_batch, positions, o.dtype, inverse=True
+            )
+            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                o,
+                None,
+                cos4,
+                sin4,
+                qk_nope_dim=self.qk_nope_head_dim,
+            )
+            o = o.view(o.shape[0], self.n_local_groups, -1)
+            x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+                o, dst_type=torch.float8_e4m3fn
+            )
+            # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
+            x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
+            x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
         t = x_fp8.shape[0]
         mid_dim = self.n_local_groups * self.o_lora_rank
         mid_fp8 = torch.empty(
