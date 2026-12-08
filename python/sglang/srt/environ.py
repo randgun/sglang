@@ -2170,7 +2170,7 @@ class Envs:
     # Prefill-graph shapes of at least this many tokens run the tail from the tail
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
-    SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION = EnvBool(False)
+    SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION = EnvBool(True)
     # Opt-in NPU port of the tail graphs: the CUDA path above is always on, while
     # the NPU capture is still validated operator by operator, so it stays off
     # unless asked for.  A failed capture disables it and falls back to eager.

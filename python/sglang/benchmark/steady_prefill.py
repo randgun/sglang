@@ -777,8 +777,8 @@ def summarize(
                 prev_end = float(r[2])
 
     per_rank = [token / span for token, span in zip(tokens, spans)]
-    avg_step_ms = max(span / step * 1000.0 for span, step in zip(spans, steps))
-    per_device_tps = min(per_rank) / devices_per_rank
+    avg_step_ms = spans[0] / steps[0] * 1000.0
+    per_device_tps = per_rank[0] / devices_per_rank
 
     warmup_end_iter = int(filtered_traces[0][eff_warmup - 1][0]) if eff_warmup > 0 else -1
     steady_ttfts_ms = [
@@ -803,7 +803,7 @@ def summarize(
         "prefill_step_p50_ms": _percentile(step_ms_rank0, 0.50) if step_ms_rank0 else avg_step_ms,
         "prefill_step_max_ms": max(step_ms_rank0) if step_ms_rank0 else avg_step_ms,
         "prefill_tokens_per_s_per_rank": per_rank,
-        # Conservative (PR #47): slowest rank's rate, per device in its attention group.
+        # Match DeepInfer's DP0 reporting, normalized by its attention-group size.
         "prefill_tokens_per_s_per_device": per_device_tps,
         "prefill_tokens_per_s_per_gpu": per_device_tps,
     }
