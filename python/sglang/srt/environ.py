@@ -2341,6 +2341,13 @@ class Envs:
     SGLANG_OPT_FP8_WO_A_FUSED_INVROPE = EnvBool(False)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
+    # DSV4.1 NPU index-K: allocate one combined [pages, page_size, 1, 68]
+    # buffer (block-wide [S*64 data][S*4 scale]) and have
+    # indexer_prologue_k_dsl write it with storage_mode=1. This is the layout
+    # DeepInfer's FP4 index-K / mqa_logits kernels consume, without a separate
+    # wk projection GEMM. On by default so the V4.1 indexer runs only the
+    # DeepInfer fused ops (prologue store, mqa_logits, topk, candidates).
+    SGLANG_OPT_USE_DEEPINFER_INDEX_K = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(

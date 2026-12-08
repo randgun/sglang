@@ -789,3 +789,18 @@ for _op, _module in (
         )
     )
 del _op, _module
+
+for _op in (
+    "prepare_ascend_paged_mqa_rows",
+    "ascend_sorted_candidate_lengths",
+    "map_ascend_sparse_mqa_indices_",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_op}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.dsv4.paged_mqa_ascend:{_op}",
+            capabilities=frozenset({CapabilityRequirement.NPU}),
+        )
+    )
+del _op
