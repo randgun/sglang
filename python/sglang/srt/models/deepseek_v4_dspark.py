@@ -1002,7 +1002,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     stage.post_attention_layernorm,
                     accepts_mxfp8=False,
                     hc=stage.ffn_hc,
-                    npu_mxfp8=mhc.npu_mega_moe_handoff_of(stage.mlp),
+                    npu_mxfp8=(
+                        mhc.npu_mega_moe_handoff_of(stage.mlp) if _is_npu else None
+                    ),
                 ),
                 attention,
             )

@@ -655,7 +655,8 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         return mhc.HcState(self.hc_post(x, residual, post, comb), pre)
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
-        # MegaMHC attaches the MXFP8 handoff to this token-major tensor.
+        # Pass token-major input by identity so the dispatcher finds the
+        # MXFP8 rows that MegaMHC staged for this tensor.
         token_major = x.ndim == 2
         rows = x if token_major else x.reshape(-1, self.dim)
         output = self._run_moe_ffn_dp_sync(
