@@ -311,6 +311,21 @@ class EngramHasher(nn.Module):
         self.register_buffer("multipliers", multipliers, persistent=False)
         self.register_buffer("primes", torch.tensor(layout.primes), persistent=False)
         self.register_buffer("offsets", torch.tensor(offsets), persistent=False)
+        if (
+            is_npu()
+            and layout.max_ngram_size == 4
+            and max(layout.num_embeddings) <= torch.iinfo(torch.int32).max
+            and vocab_size <= torch.iinfo(torch.int32).max
+        ):
+            self.register_buffer(
+                "_tilelang_token_map", self.token_map.to(torch.int32), persistent=False
+            )
+            self.register_buffer(
+                "_tilelang_primes", self.primes.to(torch.int32), persistent=False
+            )
+            self.register_buffer(
+                "_tilelang_offsets", self.offsets.to(torch.int32), persistent=False
+            )
         self.image_token_id: Optional[int] = None
         self.history: Optional[torch.Tensor] = None
         self.pad_row = 0
@@ -592,6 +607,31 @@ class EngramHasher(nn.Module):
                 step *= 2
             blocked = flags
         params = (self.token_map, self.multipliers, self.primes, self.offsets)
+        tilelang_primes = getattr(self, "_tilelang_primes", None)
+        if (
+            tilelang_primes is not None
+            and tokens.device.type == "npu"
+            and tokens.device == self.token_map.device
+            and tokens.numel()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+                get_tile_kernels_op,
+            )
+
+            op = get_tile_kernels_op(tokens.device, "engram", "engram_hash")
+            if op is not None:
+                ids = torch.where(
+                    blocked, self.pad_id, self._tilelang_token_map[tokens]
+                )
+                hashes = op(
+                    ids.contiguous(),
+                    self.multipliers,
+                    tilelang_primes,
+                    self._tilelang_offsets,
+                )
+                return hashes.transpose(0, 1).to(
+                    dtype=torch.int64, memory_format=torch.contiguous_format
+                ), tokens
         if tokens.device != self.token_map.device:
             if self._cpu_hash_params is None:
                 self._cpu_hash_params = tuple(t.cpu() for t in params)
