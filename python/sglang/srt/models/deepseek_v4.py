@@ -1889,6 +1889,14 @@ class MQALayer(MqaAttentionBase):
         self._v41f_wv = (wv_data, wv_scale)
         self._v41f_o = (o_data, o_scale)
         self.use_v41f_wv_o_proj = True
+        from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.inv_rope_mxfp8_quant import (
+            prime_inv_rope_mxfp8_quant,
+        )
+
+        prime_inv_rope_mxfp8_quant(
+            self.freqs_cis,
+            num_heads=self.n_local_heads,
+        )
 
     def setup_v41f_qkv_lora(self) -> None:
         """Prepare the DeepGEMM fused QKV-LoRA decode projection for NPU.
@@ -4016,6 +4024,55 @@ class MQALayer(MqaAttentionBase):
 
         return deep_gemm.get_num_sms() == 32
 
+    def _quantize_post_attn_wv_input(
+        self, o: torch.Tensor, positions: torch.Tensor, forward_batch
+    ):
+        from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.inv_rope_mxfp8_quant import (
+            can_use_inv_rope_mxfp8_quant,
+            fused_inv_rope_mxfp8_quant,
+        )
+
+        if can_use_inv_rope_mxfp8_quant(
+            o,
+            positions,
+            self.freqs_cis,
+            n_groups=self.n_local_groups,
+            qk_nope_dim=self.qk_nope_head_dim,
+        ):
+            if not getattr(type(self), "_npu_fused_inv_rope_mxfp8_logged", False):
+                type(self)._npu_fused_inv_rope_mxfp8_logged = True
+                logger.info(
+                    "NPU fused post-attn inv-RoPE + MXFP8 + MN-major SF active: T=%d heads=%d groups=%d",
+                    int(o.shape[0]),
+                    int(o.shape[1]),
+                    int(self.n_local_groups),
+                )
+            return fused_inv_rope_mxfp8_quant(
+                o,
+                positions,
+                self.freqs_cis,
+                n_groups=self.n_local_groups,
+            )
+
+        cos4, sin4 = self._get_npu_rope_position_cache(
+            forward_batch, positions, o.dtype, inverse=True
+        )
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            o,
+            None,
+            cos4,
+            sin4,
+            qk_nope_dim=self.qk_nope_head_dim,
+        )
+        o = o.view(o.shape[0], self.n_local_groups, -1)
+        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+            o, dst_type=torch.float8_e4m3fn
+        )
+        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major.
+        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
+        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        return x_fp8, x_sf
+
     def _project_wv_o_fused(self, o, positions, forward_batch):
         if not getattr(self, "_v41f_wv_o_proj_logged", False):
             rows = o[0].shape[0] if isinstance(o, tuple) else o.shape[0]
@@ -4032,25 +4089,9 @@ class MQALayer(MqaAttentionBase):
             # re-permute the scales: v41f_wv_o_proj reads them stride-aware.
             x_fp8, x_sf = o
         else:
-            # Fused path consumes the post-attention output exactly like the NPU
-            # wo_a branch: inverse RoPE in place, then view to [T, G, D].
-            cos4, sin4 = self._get_npu_rope_position_cache(
-                forward_batch, positions, o.dtype, inverse=True
+            x_fp8, x_sf = self._quantize_post_attn_wv_input(
+                o, positions, forward_batch
             )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                o,
-                None,
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
-            o = o.view(o.shape[0], self.n_local_groups, -1)
-            x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
-                o, dst_type=torch.float8_e4m3fn
-            )
-            # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major.
-            x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
-            x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
         y = torch.empty(
             (x_fp8.shape[0], self.hidden_size),
             dtype=torch.bfloat16,
@@ -4085,23 +4126,9 @@ class MQALayer(MqaAttentionBase):
         # Prefill counterpart of _project_wv_o_fused: keep the two GEMMs separate
         # but let fp8_einsum emit the intermediate MXFP8 + int16 UE8M0 so wo_b
         # never sees a BF16 `mid`.
-        cos4, sin4 = self._get_npu_rope_position_cache(
-            forward_batch, positions, o.dtype, inverse=True
+        x_fp8, x_sf = self._quantize_post_attn_wv_input(
+            o, positions, forward_batch
         )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            o,
-            None,
-            cos4,
-            sin4,
-            qk_nope_dim=self.qk_nope_head_dim,
-        )
-        o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
-            o, dst_type=torch.float8_e4m3fn
-        )
-        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
-        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
-        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
         t = x_fp8.shape[0]
         mid_dim = self.n_local_groups * self.o_lora_rank
         mid_fp8 = torch.empty(
