@@ -345,13 +345,30 @@ def npu_w8a8_mxfp8_linear(
     backend on NPU (see ``fp8_utils._dispatch_auto_backend``).
 
     The loading path requantizes block-FP8 weights into the Ascend 950 MXFP8 layout;
-    activations are quantized per call. ``block_size`` is retained for the shared
-    block-FP8 backend interface and ``input_scale`` is unused because activation
-    scales are always dynamic here.
+    BF16/FP16 activations are quantized per call. A caller with native MXFP8
+    rows can instead provide E4M3 and their paired group-32 E8M0 scales.
     """
     if weight.dtype != torch.float8_e4m3fn:
         raise ValueError(
             f"npu_w8a8_mxfp8_linear expects float8_e4m3fn weights, got {weight.dtype}"
+        )
+
+    if (
+        input_scale is not None
+        and input.dtype == torch.float8_e4m3fn
+        and input.ndim == 2
+        and input_scale.device == input.device
+        and input_scale.dtype in (torch.uint8, _get_float8_e8m0fnu_dtype())
+        and input.shape[1] % (2 * MXFP8_BLOCK_SIZE) == 0
+        and input_scale.shape == (input.shape[0], input.shape[1] // 64, 2)
+    ):
+        return npu_mxfp8_matmul_from_activation(
+            input.contiguous(),
+            input_scale.view(_get_float8_e8m0fnu_dtype()).contiguous(),
+            weight,
+            weight_scale,
+            torch.bfloat16,
+            bias,
         )
 
     original_dtype = input.dtype

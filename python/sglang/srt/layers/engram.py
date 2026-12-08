@@ -1796,16 +1796,7 @@ class EngramEmbedding(nn.Module):
             rows := self._dp_column_exchange_rows(forward_batch)
         ):
             out = self._dp_column_exchange_lookup(indices, rows)
-            if self._log_first_column_exchange:
-                logger.info(
-                    "Engram %s column exchange selected for %s (%d rows/rank)",
-                    self._column_exchange_phase.capitalize(),
-                    "a graph bucket"
-                    if forward_batch.global_num_tokens_padded_cpu is None
-                    else "an eager batch",
-                    rows,
-                )
-                self._log_first_column_exchange = False
+            self._log_column_exchange(forward_batch, rows)
             return out.view(*indices.shape, self.dim)
 
         exchanges = (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL)
@@ -1875,6 +1866,30 @@ class EngramEmbedding(nn.Module):
         self, indices: torch.Tensor, rows: int
     ) -> torch.Tensor:
         """Route IDs to column owners and return BF16 rows in token order."""
+
+        def lookup(global_ids):
+            # Each received column belongs to this shard. Reuse the ID buffer.
+            values = self._dequant_device_rows(global_ids.sub_(self.row_start))
+            # Match the default BF16 SUM's signed-zero behavior.
+            return values.contiguous().add_(0.0)
+
+        chunks = self._exchange_column_rows(indices, rows, lookup)
+        return chunks.transpose(0, 1).reshape(rows, -1)
+
+    def _log_column_exchange(self, forward_batch: ForwardBatch, rows: int):
+        if self._log_first_column_exchange:
+            logger.info(
+                "Engram %s column exchange selected for %s (%d rows/rank)",
+                self._column_exchange_phase.capitalize(),
+                "a graph bucket"
+                if forward_batch.global_num_tokens_padded_cpu is None
+                else "an eager batch",
+                rows,
+            )
+            self._log_first_column_exchange = False
+
+    def _exchange_column_rows(self, indices, rows, lookup_rows):
+        """Look up global IDs on their owners; return [owner, token, payload]."""
         group = get_parallel().tp_group
         columns = self._cols_per_rank
         # Each peer receives its columns for all tokens from this requester.
@@ -1889,18 +1904,9 @@ class EngramEmbedding(nn.Module):
         group.all_to_all_single(ids_from_requesters.view(-1), ids_by_owner)
         del ids_by_owner
 
-        # The hash limits each column's IDs to its table segment. Because
-        # shard_range splits on those boundaries, every received ID is local.
-        # Reuse this private receive buffer for the shard-local IDs.
-        ids_from_requesters.sub_(self.row_start)
-        vectors_for_requesters = self._dequant_device_rows(
-            ids_from_requesters
-        ).contiguous()
+        vectors_for_requesters = lookup_rows(ids_from_requesters)
         del ids_from_requesters
 
-        # The default SUM adds positive zeros from other owners. Preserve its
-        # signed-zero behavior after the BF16 cast.
-        vectors_for_requesters.add_(0.0)
         # Exchange in the opposite direction: each owner returns only the
         # vectors it looked up, in the same order as the incoming IDs.
         vectors_from_owners = torch.empty_like(vectors_for_requesters)
@@ -1908,13 +1914,7 @@ class EngramEmbedding(nn.Module):
             vectors_from_owners.view(-1), vectors_for_requesters.view(-1)
         )
         del vectors_for_requesters
-        # [owner rank, token, column * dim] -> concatenate each token's columns.
-        width_per_owner = columns * self.dim
-        return (
-            vectors_from_owners.view(self.tp_size, rows, width_per_owner)
-            .transpose(0, 1)
-            .reshape(rows, self.tp_size * width_per_owner)
-        )
+        return vectors_from_owners.view(self.tp_size, rows, -1)
 
     def _dp_reduce_scatter_lookup(
         self, ids: torch.Tensor, sizes: list[int]
@@ -1993,6 +1993,7 @@ class EngramEmbedding(nn.Module):
         forward_batch: ForwardBatch,
         *,
         cp_shard_counts=None,
+        lookup_rows=None,
     ) -> torch.Tensor:
         """Look up every DP rank's indices in the global DP buffer and reduce them."""
         rows = get_global_dp_buffer_len()
@@ -2004,8 +2005,12 @@ class EngramEmbedding(nn.Module):
             ids_global, indices.clone(), forward_batch, cp_shard_counts=cp_shard_counts
         )
         if rows == 0:
-            return self.new_rows(indices)
-        values = self._owned_rows(ids_global).view(rows, -1)
+            return (
+                self.new_rows(indices) if lookup_rows is None else lookup_rows(indices)
+            )
+        values = (lookup_rows or self._owned_rows)(ids_global)
+        row_shape = values.shape[1:]
+        values = values.flatten(1)
         local = torch.empty(
             (indices.shape[0], values.shape[1]),
             dtype=values.dtype,
@@ -2035,7 +2040,7 @@ class EngramEmbedding(nn.Module):
                 dp_reduce_scatter_tensor(local, values)
         else:
             dp_scatter(local, self._reduce_owned_rows(values), forward_batch)
-        return local.view(*indices.shape, self.dim)
+        return local.view(indices.shape[0], *row_shape)
 
 
 def _engram_gate_fused_supported(forward_batch, x: torch.Tensor) -> bool:
@@ -2255,22 +2260,19 @@ class Engram(nn.Module):
         layer."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
-            self.embed.staged_by_scheduler
-            and forward_batch is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and is_in_breakable_cuda_graph()
-        ):
-            # Every replay stages new rows, so the lookup runs between segments.
-            emb = self.embed.new_rows(hash_ids)
-            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
-        else:
-            emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
+        kv = None
+        if x.device.type == "npu" and gate_basis is None:
+            from sglang.srt.hardware_backend.npu.dsv4.engram_prefill import (
+                try_packed_wkv,
+            )
+
+            kv = try_packed_wkv(self, hash_ids, forward_batch)
+        if kv is None:
+            emb = self._embedding_for_wkv(hash_ids, forward_batch, cp_all_tokens)
+            if x.shape[0]:
+                kv, _ = self.wkv(emb.flatten(-2))
         if x.shape[0] == 0:
-            # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
-            # empty M.
             return x
-        kv, _ = self.wkv(emb.flatten(-2))
         image_ids = input_ids if self.image_token_id is not None else None
         return engram_gate(
             x,
@@ -2284,6 +2286,19 @@ class Engram(nn.Module):
             gate_basis,
             forward_batch=forward_batch,
         )
+
+    def _embedding_for_wkv(self, hash_ids, forward_batch, cp_all_tokens):
+        if (
+            self.embed.staged_by_scheduler
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and is_in_breakable_cuda_graph()
+        ):
+            # Every replay stages new rows, so the lookup runs between segments.
+            emb = self.embed.new_rows(hash_ids)
+            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+            return emb
+        return self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
 
     def prefetch(
         self, hash_ids: torch.Tensor, forward_batch: Optional[ForwardBatch] = None
