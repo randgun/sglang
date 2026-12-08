@@ -411,7 +411,7 @@ def _print_summary(
         lines += [
             "-" * 78,
             f" [SGLang Native Steady-Prefill 结果] (reqs/DP={reqs_per_dp}, warmup={warmup_used}, steps/rank={steps_desc})",
-            f"   ★ 输入吞吐 (未命中 {non_cached_tokens // 1024}K 实算口径, PR #47 最慢卡保守口径):",
+            f"   ★ 输入吞吐 (未命中 {non_cached_tokens // 1024}K 实算口径, DP0 口径):",
             f"     - 单卡输入吞吐 (Per NPU)   : {per_npu:10.1f} tokens/s/NPU",
             f"     - {ep_size}卡总输入吞吐 (Total)    : {total_tps:10.1f} tokens/s",
             f"   ☆ 等效全长吞吐 (含 {cached_tokens // 1024}K 缓存命中, 共 {total_len // 1024}K/req):",
