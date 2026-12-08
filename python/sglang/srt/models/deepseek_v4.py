@@ -569,9 +569,26 @@ def _apply_wo_a_bf16_matmul(
     fp8_grid: bool = False,
     emit_fp8: bool = False,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
-    # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
-    # on the exact validated TP4 shapes and write token-major output directly.
+    # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R].
     global _wo_a_aiter_batched_gemm_disabled
+    if (
+        _is_npu
+        and fast_path
+        and is_target_verify
+        and 0 < o.shape[0] <= 16
+        and o.shape[1:] == (8, 4096)
+        and wo_a.shape == (8, 1024, 4096)
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        and o.is_contiguous()
+        and wo_a.is_contiguous()
+    ):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if is_npu_arch35() and hasattr(torch_npu, "npu_transpose_batchmatmul"):
+            # Fuse both layout conversions without changing BF16 weights.
+            return torch_npu.npu_transpose_batchmatmul(
+                o, wo_a, perm_x1=(1, 0, 2), perm_x2=(0, 2, 1), perm_y=(1, 0, 2)
+            )
     # the gfx950 routes, like the CUDA ones, are V4.1's (fast_path); DSv4 keeps the
     # aiter batched GEMM / einsum below
     hip_fast_path = fast_path and _is_hip and _is_gfx95_supported
