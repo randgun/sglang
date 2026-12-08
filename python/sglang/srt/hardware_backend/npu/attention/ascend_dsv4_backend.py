@@ -4252,6 +4252,15 @@ class DeepseekV4AscendAttnBackend(
         # extend layout; the captured scatter reads it by address.
         self.prefill_graph_replay_batch: Optional[ForwardBatch] = None
         self.prefill_graph_prepared_tail: Optional[ForwardMetadata] = None
+        self.prefill_graph_active_tail: Optional[LateLayerTail] = None
+        kv_sources = getattr(hf, "kv_source_layer_ids", ())
+        self._dsv41_late_layer_start: Optional[int] = (
+            max(kv_sources)
+            if self.enable_decoder_swa_bounded_replay
+            and getattr(hf, "hc_pre_from_prev_sublayer", False)
+            and kv_sources
+            else None
+        )
         self._prefill_tail_graph_metadata: dict[tuple, Dsv41PrefillGraphMetadata] = {}
         self.tail_attention_uses_fixed_metadata = False
         self.prefill_graph_late_layer_saved: Optional[tuple] = None
@@ -6847,6 +6856,7 @@ class DeepseekV4AscendAttnBackend(
         finally:
             self.prefill_graph_replay_batch = None
             self.prefill_graph_prepared_tail = None
+            self.prefill_graph_active_tail = None
             self.prefill_graph_late_layer_saved = None
             self.tail_source_kv_layer_id = None
 
@@ -6994,6 +7004,7 @@ class DeepseekV4AscendAttnBackend(
         *,
         static_forward_batch: Optional[ForwardBatch] = None,
     ) -> None:
+        self.prefill_graph_active_tail = None
         state = getattr(capture_metadata, "dsv4_prefill_graph_state", None)
         if state is None:
             raise RuntimeError(

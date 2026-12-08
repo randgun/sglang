@@ -345,9 +345,27 @@ def _mxfp8_shared_input_quant(wq_a, wkv, x):
         or x.shape[0] == 0
     ):
         return None
-    qx, scale = torch.ops.npu.npu_dynamic_mx_quant(
-        x, dst_type=torch.float8_e4m3fn
-    )
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.dsv4.mxfp8_handoff import (
+            fallback_scale_alg,
+            handoff_sf_bytes,
+            take,
+        )
+
+        staged = take(x, routed=True)
+        if staged is not None and staged.buffer is None:
+            return (
+                staged.x_fp8,
+                handoff_sf_bytes(staged).reshape(x.shape[0], x.shape[1] // 64, 2),
+                x.shape,
+            )
+        qx, scale = torch.ops.npu.npu_dynamic_mx_quant(
+            x,
+            dst_type=torch.float8_e4m3fn,
+            **({"scale_alg": alg} if (alg := fallback_scale_alg()) is not None else {}),
+        )
+        return (qx, scale, x.shape)
+    qx, scale = torch.ops.npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
     return (qx, scale, x.shape)
 
 
@@ -2627,7 +2645,8 @@ class MQALayer(MqaAttentionBase):
             stream_q.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            if self.q_head_norm:
+                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -2792,6 +2811,48 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _npu_wqkv_native_mxfp8_mode(self) -> Optional[str]:
+        """Cached NPU MXFP8 sharing/handoff eligibility for ``wqkv_a`` or ``(wq_a, wkv)``."""
+        if "_npu_wqkv_mx_mode_cache" in self.__dict__:
+            return self.__dict__["_npu_wqkv_mx_mode_cache"]
+        mode: Optional[str] = None
+        if _is_npu and self.is_dsv41 and not self.use_fused_qk_norm_rope:
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                npu_w8a8_mxfp8_linear,
+            )
+
+            linears = (self.wqkv_a,) if self.fuse_wqa_wkv else (self.wq_a, self.wkv)
+            all_modelslim = True
+            all_fp8_block = True
+            for linear in linears:
+                method = getattr(linear, "quant_method", None)
+                if (
+                    method is None
+                    or getattr(linear, "bias", None) is not None
+                    or getattr(linear, "mxfp8_tp_padding", None)
+                ):
+                    all_modelslim = False
+                    all_fp8_block = False
+                    break
+                if not hasattr(method, "apply_pre_quantized"):
+                    all_modelslim = False
+                if (
+                    not isinstance(method, Fp8LinearMethod)
+                    or not method.block_quant
+                    or method.use_npu_block_fp8
+                    or method.use_mxfp8
+                    or (method.block_fp8_as_mxfp8 and linear.block_fp8_mxfp8_ready)
+                    or method.w8a8_block_fp8_linear is not npu_w8a8_mxfp8_linear
+                    or linear.weight.dtype != torch.float8_e4m3fn
+                ):
+                    all_fp8_block = False
+            if all_fp8_block:
+                mode = "fp8_block_as_mxfp8"
+            elif all_modelslim:
+                mode = "modelslim_mxfp8"
+        self.__dict__["_npu_wqkv_mx_mode_cache"] = mode
+        return mode
+
     def _shared_native_prefill_mx_input(
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -2802,32 +2863,41 @@ class MQALayer(MqaAttentionBase):
             or x.shape[0] == 0
             or x.dtype != torch.bfloat16
             or not x.is_contiguous()
+            or self._npu_wqkv_native_mxfp8_mode() is None
         ):
             return None
-        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
-            npu_w8a8_mxfp8_linear,
+        from sglang.srt.hardware_backend.npu.dsv4.mxfp8_handoff import (
+            fallback_scale_alg,
+            handoff_enabled,
+            handoff_sf_bytes,
+            take,
         )
 
-        for linear in (self.wq_a, self.wkv):
-            method = linear.quant_method
-            if (
-                not isinstance(method, Fp8LinearMethod)
-                or not method.block_quant
-                or method.use_npu_block_fp8
-                or method.use_mxfp8
-                or (method.block_fp8_as_mxfp8 and linear.block_fp8_mxfp8_ready)
-                or method.w8a8_block_fp8_linear is not npu_w8a8_mxfp8_linear
-                or linear.weight.dtype != torch.float8_e4m3fn
-                or linear.bias is not None
-                or getattr(linear, "mxfp8_tp_padding", None)
-            ):
-                return None
-        return torch.ops.npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
+        staged = take(x, routed=True)
+        if staged is not None and staged.buffer is None:
+            return (
+                staged.x_fp8,
+                handoff_sf_bytes(staged).reshape(x.shape[0], x.shape[1] // 64, 2),
+            )
+        if not (
+            handoff_enabled()
+            or envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            or envs.SGLANG_NPU_EXPERIMENT_PREFILL_NATIVE_WQKV_REUSE.get()
+        ):
+            return None
+        return torch.ops.npu.npu_dynamic_mx_quant(
+            x,
+            dst_type=torch.float8_e4m3fn,
+            **({"scale_alg": alg} if (alg := fallback_scale_alg()) is not None else {}),
+        )
 
     @staticmethod
     def _project_native_mx_activation(
         linear, activation: tuple[torch.Tensor, torch.Tensor]
     ) -> torch.Tensor:
+        method = linear.quant_method
+        if hasattr(method, "apply_pre_quantized"):
+            return method.apply_pre_quantized(linear, *activation, activation[0].shape)
         from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
             npu_mxfp8_matmul_from_activation,
         )
@@ -2872,7 +2942,21 @@ class MQALayer(MqaAttentionBase):
         shared_q = None
         native_mx_input = None
         if self.fuse_wqa_wkv:
-            qkv_a, _ = self.wqkv_a(x_linear)
+            fused_mx_input = None
+            if (
+                _is_npu
+                and self.is_dsv41
+                and x_linear is x
+                and not self.use_fused_qk_norm_rope
+                and k_nope_out is None
+                and k_rope_out is None
+                and not use_cp
+            ):
+                fused_mx_input = self._shared_native_prefill_mx_input(x)
+            if fused_mx_input is None:
+                qkv_a, _ = self.wqkv_a(x_linear)
+            else:
+                qkv_a = self._project_native_mx_activation(self.wqkv_a, fused_mx_input)
             q_lora = qkv_a[..., : self.q_lora_rank]
         else:
             shared_q = _mxfp8_shared_input_quant(self.wq_a, self.wkv, x_linear)
@@ -2881,18 +2965,14 @@ class MQALayer(MqaAttentionBase):
             else:
                 if (
                     _is_npu
-                    and envs.SGLANG_NPU_EXPERIMENT_PREFILL_NATIVE_WQKV_REUSE.get()
                     and self.is_dsv41
-                    and forward_batch.forward_mode.is_extend_without_speculative()
                     and x_linear is x
                     and not self.use_fused_qk_norm_rope
                     and k_nope_out is None
                     and k_rope_out is None
                     and not use_cp
-                    and not is_in_breakable_cuda_graph()
-                    and not in_replay_tail_graph()
                 ):
-                    # The eager KV branch below consumes this same pair of
+                    # The KV branch below consumes this same pair of
                     # activation and scale tensors after Wq-a.
                     native_mx_input = self._shared_native_prefill_mx_input(x)
                 if native_mx_input is None:
@@ -3103,6 +3183,8 @@ class MQALayer(MqaAttentionBase):
 
             if qkv_a is not None:
                 kv = qkv_a[..., self.q_lora_rank :]
+            elif shared_q is not None:
+                kv = _apply_pre_quantized(self.wkv, shared_q)
             elif native_mx_input is not None:
                 kv = self._project_native_mx_activation(self.wkv, native_mx_input)
                 native_mx_input = None
@@ -3348,6 +3430,8 @@ class MQALayer(MqaAttentionBase):
             and not is_cp_active(forward_batch)
             and not (_is_hip and self.compressor is None)
             and self.compress_ratio not in (1, 2)
+            # V4.1 L0/L1 also require its ordered NPU Q/KV preparation.
+            and not (_is_npu and self.is_dsv41)
         ) or (
             _is_npu
             and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
@@ -5764,23 +5848,42 @@ class DeepseekV4Model(nn.Module):
         # LogitsProcessor._get_hidden_states_to_store); every other request would
         # pay a full-length [tokens, hc*hidden] allocation and copy for nothing.
         capture_hidden = forward_batch.capture_hidden_mode.need_capture()
+        defer_npu_tail_scatter = (
+            _is_npu
+            and getattr(self, "_defer_npu_tail_scatter_to_postprocess", False)
+            and getattr(self.config, "model_type", None) == "deepseek_v41"
+            and self.pp_group.world_size == 1
+            and get_parallel().attn_cp_size == 1
+            and not capture_dspark
+            and not cuda_cp_tail
+            and not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+        )
         if tail is not None and (not capture_dspark or cuda_cp_tail):
-            # The logits processor indexes rows by the full extend layout.
-            hidden_states = _scatter_tail_rows(
-                tail=tail,
-                rows=hidden_states,
-                num_tokens=num_tokens,
-                zero=cuda_cp_tail,
-            )
-            if capture_hidden:
-                pre_hc_head = _scatter_tail_rows(
+            if defer_npu_tail_scatter:
+                if (
+                    not is_in_breakable_cuda_graph()
+                    and not torch.npu.is_current_stream_capturing()
+                ):
+                    attn_backend.prefill_graph_active_tail = tail
+                if not capture_hidden:
+                    pre_hc_head = None
+            else:
+                # The logits processor indexes rows by the full extend layout.
+                hidden_states = _scatter_tail_rows(
                     tail=tail,
-                    rows=pre_hc_head,
+                    rows=hidden_states,
                     num_tokens=num_tokens,
                     zero=cuda_cp_tail,
                 )
-            else:
-                pre_hc_head = None
+                if capture_hidden:
+                    pre_hc_head = _scatter_tail_rows(
+                        tail=tail,
+                        rows=pre_hc_head,
+                        num_tokens=num_tokens,
+                        zero=cuda_cp_tail,
+                    )
+                else:
+                    pre_hc_head = None
         if capture_dspark:
             return (hidden_states, pre_hc_head), _finalize_dspark_aux(
                 dspark_aux_hidden_states, tail, num_tokens, cuda_cp_tail
@@ -5878,6 +5981,9 @@ class DeepseekV4ForCausalLM(
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
+        )
+        self.model._defer_npu_tail_scatter_to_postprocess = (
+            _is_npu and getattr(config, "model_type", None) == "deepseek_v41"
         )
         self.pp_group = get_parallel().pp_group
         if self.pp_group.is_last_rank:
@@ -6139,6 +6245,10 @@ class DeepseekV4ForCausalLM(
         input_ids, input_embeds = self.prepare_language_model_inputs(
             input_ids, forward_batch, input_embeds
         )
+        if _is_npu and getattr(
+            self.model, "_defer_npu_tail_scatter_to_postprocess", False
+        ):
+            get_attn_backend().prefill_graph_active_tail = None
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
             hidden_states = self.model.forward(
                 input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
@@ -6200,6 +6310,56 @@ class DeepseekV4ForCausalLM(
 
         logits_metadata = forward_batch
         tail = self._get_dspark_prefill_tail(forward_batch)
+        npu_compact_tail = False
+        if (
+            _is_npu
+            and getattr(self.model, "_defer_npu_tail_scatter_to_postprocess", False)
+            and get_parallel().attn_cp_size == 1
+            and self.pp_group.world_size == 1
+        ):
+            attn_backend = get_attn_backend()
+            npu_tail = getattr(attn_backend, "prefill_graph_active_tail", None)
+            if npu_tail is not None:
+                attn_backend.prefill_graph_active_tail = None
+                if (
+                    tail is None
+                    and not forward_batch.forward_mode.is_idle()
+                    and forward_batch._original_forward_mode != ForwardMode.IDLE
+                ):
+                    n = int(
+                        npu_tail.real_rows_count
+                        if npu_tail.real_rows_count is not None
+                        else npu_tail.token_indices.shape[0]
+                    )
+                    hidden_states = hidden_states[:n]
+                    if pre_hc_head is not None:
+                        pre_hc_head = pre_hc_head[:n]
+                    if (
+                        forward_batch.capture_hidden_mode.need_capture()
+                        or forward_batch.return_logprob
+                    ):
+                        num_tokens = int(input_ids.shape[0])
+
+                        def _scatter_live_npu_tail(rows: torch.Tensor) -> torch.Tensor:
+                            full = rows.new_empty((num_tokens, rows.shape[1]))
+                            if npu_tail.contiguous_start is not None:
+                                start = int(npu_tail.contiguous_start)
+                                full[start : start + n].copy_(rows)
+                            else:
+                                full.index_copy_(0, npu_tail.token_indices[:n], rows)
+                            return full
+
+                        hidden_states = _scatter_live_npu_tail(hidden_states)
+                        if (
+                            forward_batch.capture_hidden_mode.need_capture()
+                            and pre_hc_head is not None
+                        ):
+                            pre_hc_head = _scatter_live_npu_tail(pre_hc_head)
+                        else:
+                            pre_hc_head = None
+                    else:
+                        tail = npu_tail
+                        npu_compact_tail = True
         token_indices = None
         if tail is not None:
             # CP output has been gathered into compact global request order.
@@ -6249,7 +6409,7 @@ class DeepseekV4ForCausalLM(
                 None if aux_hidden_states is not None else pre_hc_head
             ),
         )
-        if tail is not None:
+        if tail is not None and not npu_compact_tail:
             output.hidden_states_token_indices = token_indices
         return output
 

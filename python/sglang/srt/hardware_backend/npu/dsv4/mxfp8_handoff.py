@@ -50,9 +50,10 @@ SCALE_ALG_CEIL = 1
 
 # Row bound for the scratch ``gemm`` flavour only. That consumer is the fused
 # DSv4.1 QKV kernel, which runs for decode and target verify, so the pair is a
-# per-graph temporary. The ``routed`` flavour has no bound of its own: it fills
-# the rows of the EP registration, which is already sized for prefill.
+# per-graph temporary. Native attention also uses a scratch pair, while MegaMoE
+# borrows the EP registration, which is already sized for prefill.
 MAX_HANDOFF_ROWS = 4096
+MAX_NATIVE_ATTN_HANDOFF_ROWS = 32768
 
 # The producer is the same kernel in both flavours, and it requires the hidden
 # size it normalizes to be a positive multiple of 1024.
@@ -204,9 +205,11 @@ def mega_moe_destination(moe, rows: int) -> Optional[Mxfp8Handoff]:
     return Mxfp8Handoff(rows, dst_x, dst_sf, True, buffer)
 
 
-def attention_destination(rows: int, hidden: int, device) -> Optional[Mxfp8Handoff]:
+def attention_destination(
+    rows: int, hidden: int, device, *, enabled_checked: bool = False
+) -> Optional[Mxfp8Handoff]:
     """A per-forward MXFP8 pair for the fused QKV kernel's activation input."""
-    if not handoff_enabled():
+    if not enabled_checked and not handoff_enabled():
         return None
     if rows <= 0 or rows > MAX_HANDOFF_ROWS or rows % 4 or hidden % HIDDEN_MULTIPLE:
         return None
@@ -217,6 +220,24 @@ def attention_destination(rows: int, hidden: int, device) -> Optional[Mxfp8Hando
         (rows, hidden // 64), (1, rows), dtype=torch.int16, device=device
     )
     return Mxfp8Handoff(rows, x_fp8, sf, False)
+
+
+def native_attention_destination(
+    rows: int, hidden: int, device, *, enabled_checked: bool = False
+) -> Optional[Mxfp8Handoff]:
+    """A per-forward row-major MXFP8 pair for native NPU ``wq_a``/``wkv`` projections."""
+    if not enabled_checked and not handoff_enabled():
+        return None
+    if (
+        rows <= 0
+        or rows > MAX_NATIVE_ATTN_HANDOFF_ROWS
+        or hidden <= 0
+        or hidden % HIDDEN_MULTIPLE
+    ):
+        return None
+    x_fp8 = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=device)
+    sf = torch.empty((rows, hidden // 64), dtype=torch.int16, device=device)
+    return Mxfp8Handoff(rows, x_fp8, sf, True)
 
 
 def handoff_sf_bytes(handoff: Mxfp8Handoff) -> torch.Tensor:
