@@ -1,0 +1,4 @@
+1d3e6527da781f123fe01567b13e46c577ef85bb7a2c0c5d2aee38b13d5fd4d8  sglang/python/sglang/srt/models/deepseek_v4_mhc.py
+3da0d8e95a232a2ac2121b5637caa8250902ad0083d6dead046a34503fe95e68  deepgemm/deep_gemm/include/deep_gemm/mega_moe.hpp
+e2eafff49fe7e43ffe43bb4ec2ccc30c745169c2e7aac2b609305719d2290461  deepgemm/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
+df3fdf0afae0cd0ba0d64797948dd9038d567b814387b70ea191f99d6952356b  deepgemm/csrc/apis/aclnn.hpp
