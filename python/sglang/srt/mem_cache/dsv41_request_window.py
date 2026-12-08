@@ -1,3 +1,4 @@
+import logging
 from typing import Optional
 
 import msgspec
@@ -8,12 +9,17 @@ from sglang.kernels.ops.kvcache.dsv4_request_window_copy import (
     commit_packed_rows,
     copy_packed_rows,
 )
-from sglang.srt.environ import InvariantCheckLevel
+from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level
 
+logger = logging.getLogger(__name__)
+
 _is_hip = is_hip()
+# Cleared once if the fused Triton layout cannot run on this NPU, so the
+# fallback is used for the rest of the process instead of retrying per step.
+_FUSED_NPU_OK = True
 
 # A window row the replay expects but no longer holds; that request's attention
 # would read the wrong rows.
@@ -107,40 +113,66 @@ def window_layout(
 ):
     """padded_rows pads the layout past the live rows; emit_write_loc=False lets
     A3 callers overwrite write_loc later (padded_rows requires the default)."""
+    global _FUSED_NPU_OK
+
     n = pos.numel()
     if n == 0:
         raise ValueError("request-window layout needs at least one query")
     if padded_rows is not None and not emit_write_loc:
         raise ValueError("padded_rows requires emit_write_loc")
     # torch_npu aliases Tensor.is_cuda to is_npu, so select the CUDA kernel by
-    # the device type instead of the tensor flag.
-    if req.device.type == "cuda" and not _is_hip:
-        from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
-
-        group, first, last = (
-            _first_row_offsets(req) if row_offsets is None else row_offsets[:3]
-        )
-        if (
-            num_groups is not None
-            and resolve_level() >= InvariantCheckLevel.WARN
+    # the device type instead of the tensor flag. NPU opts into the same fused
+    # kernel: the PyTorch fallback below issues dozens of host ops per
+    # decode/verify step, which dominates the inter-step critical path.
+    fused = req.device.type == "cuda" and not _is_hip
+    if not fused and req.device.type == "npu":
+        # Keep the Triton launch out of graph capture: the captured graph must
+        # hold the recordable aten chain, and the eager path is where the host
+        # op count actually matters.
+        fused = (
+            _FUSED_NPU_OK
+            and envs.SGLANG_NPU_DSV41_FUSED_WINDOW_LAYOUT.get()
             and not _capturing()
-        ):
-            expect(_WINDOW_GROUPS_FIT, group[-1:] < num_groups, msg="request runs")
-        return WindowLayout(
-            **build_window_layout(
-                req,
-                pos,
-                group,
-                first,
-                last,
-                zero_row=zero_row,
-                window=window,
-                capacity=capacity,
-                floor=floor,
-                num_groups=num_groups,
-                padded_rows=padded_rows,
-            )
         )
+    if fused:
+        try:
+            from sglang.kernels.ops.kvcache.dsv41_window_layout import (
+                build_window_layout,
+            )
+
+            group, first, last = (
+                _first_row_offsets(req) if row_offsets is None else row_offsets[:3]
+            )
+            if (
+                num_groups is not None
+                and resolve_level() >= InvariantCheckLevel.WARN
+                and not _capturing()
+            ):
+                expect(_WINDOW_GROUPS_FIT, group[-1:] < num_groups, msg="request runs")
+            return WindowLayout(
+                **build_window_layout(
+                    req,
+                    pos,
+                    group,
+                    first,
+                    last,
+                    zero_row=zero_row,
+                    window=window,
+                    capacity=capacity,
+                    floor=floor,
+                    num_groups=num_groups,
+                    padded_rows=padded_rows,
+                )
+            )
+        except Exception:
+            if req.device.type != "npu":
+                raise
+            _FUSED_NPU_OK = False
+            logger.warning(
+                "DSV4.1 fused request-window layout is unavailable on this NPU; "
+                "falling back to the PyTorch path for the rest of the process.",
+                exc_info=True,
+            )
     req = req.to(torch.int64)
     pos = pos.to(torch.int64)
     device = pos.device
@@ -255,7 +287,14 @@ def copy_packed_tokens(src, dst, src_loc, dst_loc, *, page_size, layout=KVLayout
 
 
 def _capturing() -> bool:
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    if torch.cuda.is_available():
+        return torch.cuda.is_current_stream_capturing()
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        try:
+            return torch.npu.is_current_stream_capturing()
+        except Exception:
+            return False
+    return False
 
 
 class PackedWindowView(msgspec.Struct, frozen=True, kw_only=True):

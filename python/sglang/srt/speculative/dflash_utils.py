@@ -1185,6 +1185,10 @@ def build_speculative_verify_target_probs(
         vocab_size = int(next_token_logits.shape[-1])
         repeated_top_ks.clamp_(min=1, max=vocab_size)
         if max_top_k is None:
+            # SamplerParams already computed the batch max host-side; reuse it
+            # instead of a device max + .item() sync on every verify step.
+            max_top_k = sampling_info.max_top_k
+        if max_top_k is None:
             max_top_k = int(repeated_top_ks.max().item())
         else:
             max_top_k = int(max_top_k)

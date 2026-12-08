@@ -72,6 +72,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _dsv41_is_capturing() -> bool:
+    """Whether the current stream is inside a graph capture (CUDA or NPU)."""
+    if torch.cuda.is_available():
+        return torch.cuda.is_current_stream_capturing()
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        try:
+            return torch.npu.is_current_stream_capturing()
+        except Exception:
+            return False
+    return False
+
+
+def _dsv41_fused_attn_meta(t: torch.Tensor) -> bool:
+    """Whether to build the FlashMLA window/cmp lengths with the fused kernel.
+
+    Kept out of graph capture: the captured graph must hold the recordable
+    PyTorch chain, and the eager path is where the host op count matters.
+    """
+    return (
+        t.device.type == "npu"
+        and envs.SGLANG_NPU_DSV41_FUSED_ATTN_META.get()
+        and not _dsv41_is_capturing()
+    )
+
+
 # Ascend 950 kv-quant KV layout: nope is quantized in groups of 64 and the RoPE half is
 # stored unquantized, so the kernels need both dimensions spelled out.
 _NPU_ARCH35_KV_ROPE_HEAD_DIM = 64
@@ -2579,6 +2604,18 @@ class LowRatioCompressAscendBackendMixin:
                 f"positions={t}"
             )
         topk = int(indices.shape[-1])
+        if _dsv41_fused_attn_meta(positions):
+            from sglang.kernels.ops.kvcache.dsv41_attn_meta import fill_window
+
+            fill_window(
+                positions,
+                floor,
+                live_mask,
+                indices.view(-1, topk),
+                lengths.view(-1),
+                topk,
+            )
+            return
         offsets = torch.arange(topk, dtype=positions.dtype, device=positions.device)
         valid_len = torch.clamp(positions + 1, max=topk)
         window_start = positions - valid_len + 1
@@ -2633,6 +2670,17 @@ class LowRatioCompressAscendBackendMixin:
                 "DSV4.1 compressed length capacity mismatch: "
                 f"dst={tuple(dst.shape)} positions={positions.numel()}"
             )
+        if _dsv41_fused_attn_meta(positions):
+            from sglang.kernels.ops.kvcache.dsv41_attn_meta import fill_cmp
+
+            fill_cmp(
+                positions,
+                live_mask,
+                dst.view(-1),
+                int(ratio),
+                int(self._dsv4_index_topk),
+            )
+            return
         lens = ((positions + 1) // ratio).clamp_max(int(self._dsv4_index_topk))
         if live_mask is not None:
             lens = torch.where(live_mask, lens, torch.zeros_like(lens))

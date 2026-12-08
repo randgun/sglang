@@ -50,8 +50,8 @@ def measured_scheduler(*args, **kwargs):
             torch_npu.npu.synchronize()
             p = torch_npu.profiler
             profiler = p.profile(
-                activities=[p.ProfilerActivity.CPU, p.ProfilerActivity.NPU],
-                record_shapes=True, on_trace_ready=p.tensorboard_trace_handler(str(output)),
+                activities=[p.ProfilerActivity.NPU],
+                on_trace_ready=p.tensorboard_trace_handler(str(output)),
                 experimental_config=p._ExperimentalConfig(profiler_level=p.ProfilerLevel.Level1),
             )
             profiler.start()
@@ -98,14 +98,21 @@ def summarize(traces, warmup, steps, batch, nextn, acceptance):
     # iteration numbers so a partial DP batch on any node invalidates that step.
     ranks = [{row[0]: row[1:] for row in trace} for trace in traces]
     common = sorted(set.intersection(*(set(rank) for rank in ranks)))
+    required = warmup + steps + 1
     consecutive = 0
+    longest = 0
     for index, iteration in enumerate(common):
         consecutive = consecutive + 1 if index and iteration == common[index - 1] + 1 else 1
-        if consecutive >= warmup + steps + 1:
+        longest = max(longest, consecutive)
+        if consecutive >= required:
             start = iteration - steps
             break
     else:
-        raise ValueError(f"No common steady window: eligible steps per rank = {[len(r) for r in ranks]}")
+        raise ValueError(
+            f"No common steady window: need {required} consecutive full-batch timestamps "
+            f"across all ranks, found {len(common)} shared, longest streak {longest}. "
+            f"Eligible timestamps per rank: {[len(r) for r in ranks]}"
+        )
     seconds = [r[iteration][0] - r[start][0] for r in ranks]
     if min(seconds) <= 0:
         raise ValueError("Non-increasing completion timestamps")
@@ -123,8 +130,13 @@ def summarize(traces, warmup, steps, batch, nextn, acceptance):
 
 async def workload(engine, args, dp, nextn, vocabulary):
     prefix_len = args.input_len - args.suffix_len
-    limit = (args.warmup_steps + args.measure_steps + args.bench_profile_steps + 8) * (1 + nextn)
-    sampling = dict(temperature=0.3, top_p=0.95, top_k=1024, ignore_eos=True)
+    limit = (
+        args.warmup_steps + args.measure_steps + args.bench_profile_steps
+        + args.bench_extra_decode_steps
+    ) * (1 + nextn)
+    sampling = dict(temperature=0, top_k=1, ignore_eos=True)
+    if args.bench_sampling == "deepinfer":
+        sampling.update(temperature=0.3, top_k=1024, top_p=0.95)
 
     async def seed_rank(rank):
         rng = random.Random(args.bench_seed + rank)
@@ -171,12 +183,22 @@ def main(argv=None):
     parser.add_argument("--measure-steps", type=int, default=60)
     parser.add_argument("--bench-profile-steps", type=int, default=0)
     parser.add_argument("--bench-profile-dp-rank", type=int, default=0)
+    parser.add_argument(
+        "--bench-extra-decode-steps", type=int, default=8,
+        help="Extend the per-request output budget by this many full-acceptance steps "
+             "to allow DP ranks to reach full batch at different times (default: 8).",
+    )
     parser.add_argument("--assumed-acceptance", type=float, default=0.75)
+    parser.add_argument(
+        "--bench-sampling", choices=("greedy", "deepinfer"), default="greedy",
+        help="Use greedy target sampling (default) or DeepInfer's temperature=0.3, top_k=1024, top_p=0.95.",
+    )
     parser.add_argument("--bench-seed", type=int, default=42)
     parser.add_argument("--run-dir", type=Path, required=True, help="Fresh shared directory per launch")
     args = parser.parse_args(argv)
     if not (0 < args.suffix_len <= args.input_len and args.measure_steps > 0
-            and args.warmup_steps >= 0 and args.decode_batch_size_per_dp > 0
+            and args.warmup_steps >= 0 and args.bench_extra_decode_steps >= 0
+            and args.decode_batch_size_per_dp > 0
             and 0 <= args.assumed_acceptance <= 1):
         parser.error("Invalid workload or measurement window")
     server = ServerArgs.from_cli_args(args)
@@ -226,7 +248,8 @@ def main(argv=None):
                          args.decode_batch_size_per_dp, nextn, args.assumed_acceptance)
         data.update(input_len=args.input_len, suffix_len=args.suffix_len, dp=dp,
                     batch_per_dp=args.decode_batch_size_per_dp, nextn=nextn,
-                    assumed_acceptance=args.assumed_acceptance)
+                    assumed_acceptance=args.assumed_acceptance, bench_sampling=args.bench_sampling,
+                    bench_extra_decode_steps=args.bench_extra_decode_steps)
         output = json.dumps(data, indent=2)
         (folder / "result.json").write_text(output)
         print(output, flush=True)

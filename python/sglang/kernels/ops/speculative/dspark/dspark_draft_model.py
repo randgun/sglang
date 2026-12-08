@@ -212,7 +212,9 @@ class CommitKvProj:
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
     ) -> list[torch.Tensor]:
-        if main_x.is_cuda and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears):
+        if (main_x.is_cuda or _is_npu) and _fused_commit_kv_proj_supported(
+            wkv_linears=wkv_linears
+        ):
             return cls.triton(
                 main_x=main_x,
                 wkv_linears=wkv_linears,
@@ -261,7 +263,22 @@ def commit_kv_proj_fused(
     num_stages = len(wkv_linears)
     stacked = _stacked_wkv_weight(wkv_linears=wkv_linears)
 
-    if stacked.mxfp8_scale is not None:
+    if _is_npu:
+        # Ascend MXFP8: one GEMM over the stacked [in, 3*out] weight also
+        # quantizes the shared input once instead of once per stage.
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            npu_w8a8_mxfp8_linear,
+        )
+
+        kv_all = npu_w8a8_mxfp8_linear(
+            input=main_x,
+            weight=stacked.weight,
+            block_size=[1, 64],
+            weight_scale=stacked.fp8_scale,
+            input_scale=None,
+            bias=None,
+        )
+    elif stacked.mxfp8_scale is not None:
         quant_method = wkv_linears[0].quant_method
         if quant_method.mxfp8_dense_backend.is_gfx95_mxfp8_aiter():
             kv_all = quant_method.w8a8_mxfp8_linear(
@@ -360,11 +377,41 @@ def _dequant_supported(linear: torch.nn.Module) -> bool:
     return tuple(linear.weight_scale_inv.shape) == expected_scale_shape
 
 
+def _npu_mxfp8_stack_applies(*, wkv_linears: list[torch.nn.Module]) -> bool:
+    """Whether the Ascend MXFP8 weights can stack along the output dim.
+
+    The NPU loader keeps ``weight`` as ``[in, out]`` and ``weight_scale_inv`` as
+    ``[in // 64, out, 2]`` transposed views; all stages must share the same
+    shape and the kernel needs K divisible by two 64-wide groups.
+    """
+    first = wkv_linears[0]
+    weight = getattr(first, "weight", None)
+    scale = getattr(first, "weight_scale_inv", None)
+    if weight is None or scale is None:
+        return False
+    if weight.dtype != torch.float8_e4m3fn or weight.dim() != 2:
+        return False
+    in_dim, out_dim = weight.shape
+    if in_dim % 128 != 0 or out_dim <= 0:
+        return False
+    expected_scale = (in_dim // 64, out_dim, 2)
+    for linear in wkv_linears:
+        w = getattr(linear, "weight", None)
+        s = getattr(linear, "weight_scale_inv", None)
+        if w is None or s is None:
+            return False
+        if tuple(w.shape) != (in_dim, out_dim) or w.dtype != torch.float8_e4m3fn:
+            return False
+        if tuple(s.shape) != expected_scale:
+            return False
+    return True
+
+
 def _fused_commit_kv_proj_supported(*, wkv_linears: list[torch.nn.Module]) -> bool:
     """Whether _build_stacked_wkv_weight can handle these weights; unsupported
     quant schemes fall back to the per-linear torch path in execute()."""
     if _is_npu:
-        return False
+        return _npu_mxfp8_stack_applies(wkv_linears=wkv_linears)
     if _block_quant_stack_applies(wkv_linears=wkv_linears):
         return True
     return all(_dequant_supported(linear) for linear in wkv_linears)
@@ -373,6 +420,17 @@ def _fused_commit_kv_proj_supported(*, wkv_linears: list[torch.nn.Module]) -> bo
 def _build_stacked_wkv_weight(
     *, wkv_linears: list[torch.nn.Module]
 ) -> _StackedWkvWeight:
+    if _is_npu:
+        # Stack in the [out, in] source layout, then transpose back so the
+        # result keeps the K-major stride the Ascend MXFP8 kernel scans.
+        weight = torch.cat(
+            [linear.weight.transpose(0, 1) for linear in wkv_linears], dim=0
+        ).transpose(0, 1)
+        scale = torch.cat(
+            [linear.weight_scale_inv.transpose(0, 1) for linear in wkv_linears],
+            dim=0,
+        ).transpose(0, 1)
+        return _StackedWkvWeight(weight=weight, fp8_scale=scale)
     if _block_quant_stack_applies(wkv_linears=wkv_linears):
         weight = torch.cat([linear.weight for linear in wkv_linears], dim=0)
         backend = getattr(wkv_linears[0].quant_method, "mxfp8_dense_backend", None)

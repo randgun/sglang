@@ -281,11 +281,19 @@ class NPURequestWindow(RequestWindow):
         self.layout = layout
         self.prepared = None
 
-    def _layout_inputs(self, req, counts, window, graph):
+    def _layout_inputs(self, req, counts, window, graph, cache_geometry):
         key = (tuple(counts.tolist()), window)
-        geometry = self._graph_geometry.get(key) if graph else None
+        # The geometry depends only on the per-request row counts and the
+        # window, never on the request slots, so a steady-state decode/verify
+        # batch reuses it across steps. Cache it for eager forwards too (not
+        # just graph capture): rebuilding it costs a nonzero/repeat_interleave/
+        # cumsum/cat chain plus a packed H2D on every step otherwise. Prefill
+        # counts vary per chunk, so only decode/verify (uniform counts) opt in.
+        cached = graph or cache_geometry
+        geometry = self._graph_geometry.get(key) if cached else None
+        slots = req.reshape(-1).to(device=self.tags.device, dtype=torch.int64)
         if geometry is not None:
-            return geometry, req.reshape(-1).to(torch.int64)
+            return geometry, slots
         groups = counts.numel()
         starts = counts.cumsum(0) - counts
         active = torch.nonzero(counts, as_tuple=True)[0]
@@ -326,16 +334,15 @@ class NPURequestWindow(RequestWindow):
             active.repeat_interleave(window),
             commit_rows,
         )
-        if not graph:
-            parts += (req.reshape(-1).to(device="cpu", dtype=torch.int64),)
-        # Pack host geometry and request slots into one prefill H2D transfer.
+        # Pack the host geometry into one H2D transfer; the request slots are
+        # sent separately so a cached geometry skips this transfer entirely.
         values = async_h2d_tensor(torch.cat(parts), self.tags.device).split(
             [v.numel() for v in parts]
         )
         geometry = _WindowGeometry(*values[:12], size, int(pages.max()))
-        if graph:
+        if cached:
             self._graph_geometry[key] = geometry
-        return geometry, req.reshape(-1).to(torch.int64) if graph else values[-1]
+        return geometry, slots
 
     def build_layout(
         self,
@@ -347,6 +354,7 @@ class NPURequestWindow(RequestWindow):
         floor=None,
         live=None,
         graph=False,
+        cache_geometry=False,
         history_needed=True,
     ) -> NPUWindowLayout:
         counts = torch.as_tensor(extend_lens_cpu, dtype=torch.int64, device="cpu")
@@ -363,7 +371,9 @@ class NPURequestWindow(RequestWindow):
             raise ValueError(
                 f"request-window lengths describe {total} rows for {rows} positions"
             )
-        geometry, slots = self._layout_inputs(req, counts, int(window), graph)
+        geometry, slots = self._layout_inputs(
+            req, counts, int(window), graph, cache_geometry
+        )
         owner = geometry.owner
         row_req = slots[owner]
         pos = positions.reshape(-1).to(torch.int64)
@@ -686,6 +696,9 @@ class NPURequestWindowController:
             extend_lens_cpu=lens_cpu,
             window=self.sliding_window,
             live=live,
+            # Decode/verify counts are uniform and repeat every step; prefill
+            # chunk lengths vary, so only the former are worth caching.
+            cache_geometry=not mode.is_extend_without_speculative(),
             history_needed=history_needed,
         )
         window.activate(layout)
@@ -696,7 +709,7 @@ class NPURequestWindowController:
         lengths = layout.lengths.unsqueeze(1).contiguous()
         fm.dsv41_win_sparse_indices = indices
         fm.dsv41_win_topk_length = lengths
-        fm.swa_page_table = self._page_table(
+        fm.swa_page_table = self._cached_page_table(
             layout,
             max(
                 layout.group_pages_max,
@@ -740,12 +753,13 @@ class NPURequestWindowController:
         metadata.swa_page_table = self._cached_page_table(layout, table_width)
 
     def _cached_page_table(self, layout, width: int) -> torch.Tensor:
-        """The window page table is fixed by the bucket's base/group_pages."""
+        """The window page table is fixed by base/group_pages and the width."""
         key = (
             int(layout.base.numel()),
             layout.base.data_ptr(),
             layout.group_pages.data_ptr(),
             self.device,
+            int(width),
         )
         table = self._graph_page_tables.get(key)
         if table is None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
+from functools import cached_property
 from typing import Iterable, List, Optional, Tuple
 
 import msgspec
@@ -40,6 +41,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
@@ -100,6 +102,18 @@ def apply_rotary_emb(
     return y
 
 
+def _resolve_npu_wo_a_bmm(is_dsv41: bool):
+    if (
+        is_dsv41
+        and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get()
+        and is_npu_arch35()
+    ):
+        import torch_npu
+
+        return torch_npu.npu_transpose_batchmatmul
+    return None
+
+
 class DSparkAttention(MqaAttentionBase):
     def __init__(
         self,
@@ -140,6 +154,7 @@ class DSparkAttention(MqaAttentionBase):
 
         self.alt_streams = alt_streams
         self._is_npu_arch22 = is_npu_arch22()
+        self._npu_wo_a_bmm = _resolve_npu_wo_a_bmm(self.is_dsv41)
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         if _is_npu:
             self.register_buffer(
@@ -334,6 +349,8 @@ class DSparkAttention(MqaAttentionBase):
 
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
+            if self._npu_wo_a_bmm is not None:
+                o = o.contiguous()
 
         if not _is_npu:
             fused_rope_inplace(
@@ -358,28 +375,52 @@ class DSparkAttention(MqaAttentionBase):
                 qk_nope_dim=o.shape[-1] - rd,
             )
 
-        o = o.view(
-            o.shape[0],
-            self.n_local_groups,
-            o.shape[1] * o.shape[2] // self.n_local_groups,
-        )
-        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        if not _is_npu:
-            o = _apply_wo_a_bf16_matmul(
-                o,
-                wo_a,
-                is_decode=forward_batch.forward_mode.is_decode(),
-                is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                fast_path=self.is_dsv41,
-            )
-        else:
-            o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
-        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+        value = self._project_wo_a(o, q.dtype, forward_batch.forward_mode).flatten(1)
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
             mhc.AttnOutput(out)
             if _is_cuda and defer_all_reduce and self.attn_tp_size > 1
             else out
+        )
+
+    def _project_wo_a(
+        self,
+        attention: torch.Tensor,
+        output_dtype: torch.dtype,
+        forward_mode: ForwardMode,
+    ) -> torch.Tensor:
+        tokens, heads, head_dim = attention.shape
+        grouped = attention.view(
+            tokens, self.n_local_groups, heads * head_dim // self.n_local_groups
+        )
+        weight = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        if not _is_npu:
+            return _apply_wo_a_bf16_matmul(
+                grouped,
+                weight,
+                is_decode=forward_mode.is_decode(),
+                is_target_verify=forward_mode.is_target_verify(),
+                fast_path=self.is_dsv41,
+            )
+        npu_bmm = self._npu_wo_a_bmm
+        if (
+            npu_bmm is not None
+            and tokens > 0
+            and grouped.dtype == weight.dtype == output_dtype == torch.bfloat16
+            and grouped.is_contiguous()
+            and weight.is_contiguous()
+        ):
+            # Groups are the BMM batch axis. The input permutations expose
+            # [G, T, K] and [G, K, R]; the output returns [T, G, R] for WoB.
+            return npu_bmm(
+                grouped,
+                weight,
+                perm_x1=(1, 0, 2),
+                perm_x2=(0, 2, 1),
+                perm_y=(1, 0, 2),
+            )
+        return torch.einsum("tgd,grd->tgr", grouped.float(), weight.float()).to(
+            output_dtype
         )
 
     @staticmethod
@@ -790,6 +831,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.hc_pre_from_prev_sublayer = bool(
             getattr(config, "hc_pre_from_prev_sublayer", False)
         )
+        self.use_npu_draft_mega_mhc = (
+            self.hc_pre_from_prev_sublayer
+            and envs.SGLANG_NPU_DSPARK_MEGA_MHC.get()
+            and _is_npu
+            and is_npu_arch35()
+        )
 
         if self.uses_own_vocab_modules:
             self.embed_tokens = VocabParallelEmbedding(
@@ -850,8 +897,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             main_x=main_x,
             wkv_linears=[stage.self_attn.wkv for stage in self.stages],
             # The FlashMLA writer reads an explicit KV row stride, so views are fine.
+            # The fused commit kernel stacks the stages, so NPU views are fine too.
             allow_strided_output=(
-                get_platform().is_blackwell
+                (get_platform().is_blackwell or _is_npu)
                 and not is_unified_kv_triton()
                 and not pool.uniform_fp8
             ),
@@ -870,6 +918,24 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         # ring loc (state_slot * ring + pos % ring, -1 for uncommitted) so the
         # store just needs to target the bf16 ring instead of the fp8 flashmla
         # buffer. Same swa_loc/positions contract either way.
+        if not is_unified_kv_triton():
+            fused = getattr(
+                pool, "set_swa_key_buffer_radix_fused_norm_rope_stacked", None
+            )
+            if fused is not None:
+                stages = list(self.stages)
+                if fused(
+                    layer_ids=[stage.self_attn.layer_id for stage in stages],
+                    swa_loc=swa_loc,
+                    kvs=list(kvs),
+                    kv_weights=[
+                        stage.self_attn.kv_norm.weight.data for stage in stages
+                    ],
+                    eps_list=[stage.self_attn.eps for stage in stages],
+                    freqs_cis_list=[stage.self_attn.freqs_cis for stage in stages],
+                    positions=positions,
+                ):
+                    return
         store_kv = (
             pool.set_unified_key_buffer_radix_fused_norm_rope
             if is_unified_kv_triton()
@@ -919,6 +985,27 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         finally:
             residual_batch.clear(forward_batch)
 
+    @cached_property
+    def _draft_mhc_boundaries(
+        self,
+    ) -> tuple[tuple[mhc.HcNextBoundary, Optional[mhc.HcNextBoundary]], ...]:
+        """Describe the FFN and next attention consumers for each Draft stage."""
+        next_attention = tuple(
+            mhc.make_boundary(
+                stage.input_layernorm, accepts_mxfp8=False, hc=stage.attn_hc
+            )
+            for stage in self.stages[1:]
+        ) + (None,)
+        return tuple(
+            (
+                mhc.make_boundary(
+                    stage.post_attention_layernorm, accepts_mxfp8=False, hc=stage.ffn_hc
+                ),
+                attention,
+            )
+            for stage, attention in zip(self.stages, next_attention)
+        )
+
     def _forward_impl(self, input_ids, positions, forward_batch, input_embeds):
         if input_embeds is None:
             input_embeds = self.forward_embed(input_ids)
@@ -930,11 +1017,25 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             residual_batch.start(forward_batch)
         # Draft stages do not have recorder layer indices.
         with get_global_expert_distribution_recorder().disable_this_region():
-            for stage in self.stages:
-                if _is_cuda:
-                    x = stage(positions, x, forward_batch)
-                else:
-                    x, pre = stage(positions, x, forward_batch, pre)
+            if self.use_npu_draft_mega_mhc:
+                state = mhc.HcState(x)
+                for stage, (ffn_boundary, next_attention) in zip(
+                    self.stages, self._draft_mhc_boundaries
+                ):
+                    state = stage.forward_with_mhc_state(
+                        positions,
+                        state,
+                        forward_batch,
+                        next_attention,
+                        ffn_boundary=ffn_boundary,
+                    )
+                x, pre = state.residual, state.pre
+            else:
+                for stage in self.stages:
+                    if _is_cuda:
+                        x = stage(positions, x, forward_batch)
+                    else:
+                        x, pre = stage(positions, x, forward_batch, pre)
         if _is_cuda:
             x = residual_batch.read_output(
                 x, forward_batch, hc_boundary.FinalRead(), None
@@ -1107,6 +1208,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
+        # The boundaries hold the norm and HcSubLayer built from the loaded weights.
+        self.__dict__.pop("_draft_mhc_boundaries", None)
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set

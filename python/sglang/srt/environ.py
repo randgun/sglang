@@ -1324,6 +1324,8 @@ class Envs:
     # DeepGEMM experimental.v41f_wv_o_proj kernel when the geometry, FP8
     # weights and 32-core budget all match. Set to 0 to keep the two-step path.
     SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
+    # Draft-only BF16 transpose BMM. WoA keeps the original checkpoint load path.
+    SGLANG_NPU_DSPARK_BF16_WO_A = EnvBool(False)
     # Fuse the V4.1-Flash decode QKV-LoRA chain (x->qkv_a, q_a norm, kv
     # norm+RoPE+cache write, q_b + q RMSNorm+RoPE) into the DeepGEMM
     # experimental.v41f_qkv_lora kernel. Requires the 528-byte ue8m0 window
@@ -2237,6 +2239,7 @@ class Envs:
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+    SGLANG_NPU_DSPARK_MEGA_MHC = EnvBool(False)
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
@@ -2291,6 +2294,24 @@ class Envs:
     # FlashMLA prefill/decode kernels. Pure-prefill deployments set this to
     # keep the pre-cutover operator and skip the request-window contract.
     SGLANG_NPU_DSV41_MQSMLA = EnvBool(False)
+    # DeepSeek-V4.1 NPU: build the request-window layout with the fused Triton
+    # kernel instead of the per-row PyTorch fallback chain. The fallback issues
+    # dozens of host ops (where/repeat_interleave/scatter/arange/cumsum) per
+    # decode/verify step; the fused kernel collapses them into two launches.
+    # Falls back to the PyTorch path once if the kernel cannot run on this NPU.
+    SGLANG_NPU_DSV41_FUSED_WINDOW_LAYOUT = EnvBool(True)
+    # DeepSeek-V4.1 NPU FlashMLA: fill the per-row window indices/lengths and
+    # compressed top-k lengths with one Triton kernel each instead of the
+    # maximum/arange/full/lt/where/copy chain rebuilt every decode/verify step.
+    SGLANG_NPU_DSV41_FUSED_ATTN_META = EnvBool(True)
+    # DeepSeek-V4.1 DSpark commit: fuse the three draft stages' RMSNorm + RoPE +
+    # dead-row sink into one Triton kernel before the per-layer V4 FP8 store.
+    # The eager path launches norm/rope/sink for each stage every verify step.
+    SGLANG_NPU_DSV41_FUSED_COMMIT_KV = EnvBool(True)
+    # Also fold the V4 608B FP8 packing into the fused commit kernel, dropping
+    # the three per-stage kv_compress_epilog launches. Falls back to the
+    # validated epilog when the kernel cannot match the row layout.
+    SGLANG_NPU_DSV41_FUSED_COMMIT_KV_QUANT = EnvBool(True)
     SGLANG_NPU_DSPARK_SWA_528B = EnvBool(False)
     # DeepSeek-V4.1 bounded-replay tail: the tail runs no compressor (the source
     # layer's compressed KV / index K is written before the tail starts), so the

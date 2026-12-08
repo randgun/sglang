@@ -196,6 +196,42 @@ def set_gpu_proc_affinity(gpu_id: int):
     pid = os.getpid()
     p = psutil.Process(pid)
 
+    # Topology-aware override (optional): P8_CPU_LAYOUT holds 8 semicolon-separated
+    # logical-CPU ranges, one per local NPU in NPU logical order, e.g. derived from
+    # `npu-smi info -t topo` (Ascend 950DT: NPU0-3 -> 288-383, NPU4-7 -> 96-191).
+    # The naive equal-division below ignores NUMA topology and can bind workers to
+    # cross-NUMA cores. When P8_CPU_LAYOUT is set and valid, bind this worker to its
+    # NPU's NUMA-local cores; otherwise fall back to the original behaviour unchanged.
+    _layout = os.environ.get("P8_CPU_LAYOUT", "").strip()
+    if _layout:
+        _groups = [g.strip() for g in _layout.split(";") if g.strip()]
+        if 0 <= gpu_id < len(_groups):
+            try:
+                _lo, _hi = _groups[gpu_id].split("-")
+                _bind = list(range(int(_lo), int(_hi) + 1))
+                _allowed = set(os.sched_getaffinity(0))
+                if _bind and set(_bind) <= _allowed:
+                    p.cpu_affinity(_bind)
+                    logger.info(
+                        f"Process {pid} gpu_id {gpu_id} bound via P8_CPU_LAYOUT "
+                        f"to CPUs: {p.cpu_affinity()}"
+                    )
+                    return
+                logger.warning(
+                    "P8_CPU_LAYOUT group %s for gpu_id %s outside allowed affinity; "
+                    "falling back to default equal-division", _groups[gpu_id], gpu_id,
+                )
+            except (ValueError, IndexError) as exc:
+                logger.warning(
+                    "Invalid P8_CPU_LAYOUT group for gpu_id %s (%s); "
+                    "falling back to default equal-division", gpu_id, exc,
+                )
+        else:
+            logger.warning(
+                "P8_CPU_LAYOUT has %s groups but gpu_id=%s; "
+                "falling back to default equal-division", len(_groups), gpu_id,
+            )
+
     parallel = get_parallel()
     nnodes_per_tp_group = max(parallel.nnodes // parallel.pp_size, 1)
     tp_size_per_node = parallel.tp_size // nnodes_per_tp_group
