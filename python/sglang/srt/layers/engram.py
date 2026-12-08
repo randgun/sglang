@@ -2039,19 +2039,13 @@ class EngramEmbedding(nn.Module):
 
 
 def _engram_gate_fused_supported(forward_batch, x: torch.Tensor) -> bool:
-    """Whether the tile-kernel gate covers this step's shape.
-
-    Decode and target verify on the decode server are the shapes it was
-    validated on. A prefill chunk runs the identical per-row math and the kernel
-    tiles rows, so extend is allowed up to
-    ``SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS``; larger chunks keep the unfused
-    reference path, and prefill disaggregation is untouched.
-    """
+    """Decode and Verify share a layout across workers. The row limit is for extend."""
     mode = forward_batch.forward_mode
-    if get_disagg().disaggregation_mode == "decode":
-        return mode.is_decode() or mode.is_target_verify()
+    role = get_disagg().disaggregation_mode
+    if mode.is_decode() or mode.is_target_verify():
+        return role in ("null", "decode")
     return (
-        get_disagg().disaggregation_mode == "null"
+        role == "null"
         and mode.is_extend_without_speculative()
         and x.shape[0] <= envs.SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS.get()
     )
