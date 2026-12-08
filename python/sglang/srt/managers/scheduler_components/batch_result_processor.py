@@ -87,6 +87,30 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Polling-sync accounting for SGLANG_OPT_NONBLOCKING_PREFILL_RESULT_SYNC: how
+# often a prefill result's D2H had already landed when the scheduler asked for
+# it. A high skip rate means the blocking wait bought nothing.
+_RESULT_SYNC_STATS = {"steps": 0, "ready": 0, "waited": 0}
+
+
+def _sync_result_copy_done(event) -> None:
+    if event.query():
+        _RESULT_SYNC_STATS["ready"] += 1
+    else:
+        event.synchronize()
+        _RESULT_SYNC_STATS["waited"] += 1
+    _RESULT_SYNC_STATS["steps"] += 1
+    steps = _RESULT_SYNC_STATS["steps"]
+    if steps % 128 == 0:
+        ready, waited = _RESULT_SYNC_STATS["ready"], _RESULT_SYNC_STATS["waited"]
+        logger.info(
+            "prefill result D2H sync: %d/%d already landed (%.1f%%), %d blocked",
+            ready,
+            steps,
+            100.0 * ready / steps,
+            waited,
+        )
+
 
 def _top_logprobs_to_lists(val, idx):
     # Top logprobs arrive as a per-row tensor list, or as one [rows, k] tensor
@@ -403,7 +427,10 @@ class SchedulerBatchResultProcessor:
 
         if self.is_generation:
             if result.copy_done is not None:
-                result.copy_done.synchronize()
+                if envs.SGLANG_OPT_NONBLOCKING_PREFILL_RESULT_SYNC.get():
+                    _sync_result_copy_done(result.copy_done)
+                else:
+                    result.copy_done.synchronize()
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )

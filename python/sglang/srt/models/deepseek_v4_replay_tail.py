@@ -1090,11 +1090,12 @@ def _enter_eager_tail_in_prefill_graph(
     if is_npu():
         prepared = backend.prefill_graph_prepared_tail
         backend.prefill_graph_prepared_tail = None
-    backend.tail_forward_metadata = (
+    tail_meta = (
         prepared
         if prepared is not None
         else backend._build_late_layer_tail_metadata(forward_batch)
     )
+    backend.tail_forward_metadata = tail_meta
     if (
         is_npu()
         and getattr(backend, "_dsv4_is_v41_model", False)
@@ -1103,7 +1104,7 @@ def _enter_eager_tail_in_prefill_graph(
         and get_parallel().attn_cp_size == get_parallel().pp_size == 1
     ):
         backend.prefill_graph_active_tail = getattr(
-            backend.tail_forward_metadata, "late_layer_tail", None
+            tail_meta, "late_layer_tail", None
         )
     try:
         saved = backend.enter_late_layer_tail(forward_batch)

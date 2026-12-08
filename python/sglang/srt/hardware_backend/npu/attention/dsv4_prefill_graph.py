@@ -584,40 +584,45 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         _copy_table(self.full_block_table, live.block_tables, "tail full block table")
         if not self.swa_shared_with_full:
             _copy_table(self.swa_page_table, live.swa_page_table, "tail SWA page table")
-        _copy_1d(self.cycle_state_block_table, live.dsv4_cycle_state_block_table)
+        if not self.eager_index_sources:
+            _copy_1d(self.cycle_state_block_table, live.dsv4_cycle_state_block_table)
         for ratio in self.ratios:
-            pos_src = getattr(live, f"positions_cmp_padding_c{ratio}")
-            loc_src = getattr(live, f"c{ratio}_loc")
-            positions, locations = self.positions[ratio], self.locs[ratio]
-            if self.exact_tail_lengths is None:
-                if pos_src.numel():
-                    positions.copy_(pos_src)
-                if loc_src.numel():
-                    locations.copy_(loc_src)
-            else:
-                pos_rows, loc_rows = pos_src.numel(), loc_src.numel()
-                if pos_rows > positions.numel() or loc_rows > locations.numel():
-                    raise RuntimeError("DSV4.1 tail compressor exceeded its captured capacity")
-                # Replay may compact fewer rows than capture. Clear the
-                # unused positions and mark their slots as non-writable.
-                if pos_rows:
-                    positions[:pos_rows].copy_(pos_src)
-                if loc_rows:
-                    locations[:loc_rows].copy_(loc_src)
-                if pos_rows < positions.numel():
-                    positions[pos_rows:].zero_()
-                if loc_rows < locations.numel():
-                    locations[loc_rows:].fill_(self.tail_slot_skip)
+            if not self.eager_index_sources:
+                pos_src = getattr(live, f"positions_cmp_padding_c{ratio}")
+                loc_src = getattr(live, f"c{ratio}_loc")
+                positions, locations = self.positions[ratio], self.locs[ratio]
+                if self.exact_tail_lengths is None:
+                    if pos_src.numel():
+                        positions.copy_(pos_src)
+                    if loc_src.numel():
+                        locations.copy_(loc_src)
+                else:
+                    pos_rows, loc_rows = pos_src.numel(), loc_src.numel()
+                    if pos_rows > positions.numel() or loc_rows > locations.numel():
+                        raise RuntimeError(
+                            "DSV4.1 tail compressor exceeded its captured capacity"
+                        )
+                    # Replay may compact fewer rows than capture. Clear the
+                    # unused positions and mark their slots as non-writable.
+                    if pos_rows:
+                        positions[:pos_rows].copy_(pos_src)
+                    if loc_rows:
+                        locations[:loc_rows].copy_(loc_src)
+                    if pos_rows < positions.numel():
+                        positions[pos_rows:].zero_()
+                    if loc_rows < locations.numel():
+                        locations[loc_rows:].fill_(self.tail_slot_skip)
             cmp_len_src = getattr(live, f"dsv41_cmp_topk_length_c{ratio}", None)
             if cmp_len_src is not None:
                 self.cmp_topk_length[ratio].copy_(cmp_len_src)
             else:
                 self.cmp_topk_length[ratio].zero_()
-            _copy_table(
-                self.index_page_tables[ratio],
-                getattr(live, f"c{ratio}_index_page_table"),
-                f"tail c{ratio} index page table",
-            )
+            if not self.eager_index_sources:
+                _copy_table(
+                    self.index_page_tables[ratio],
+                    getattr(live, f"c{ratio}_index_page_table"),
+                    f"tail c{ratio} index page table",
+                )
         self._copy_exact_tail_dispatch(live.kernel_metadata)
 
     def _copy_exact_tail_dispatch(self, source: Dict[str, torch.Tensor]) -> None:
@@ -761,7 +766,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         )
 
         if self.window_layout is not None:
-            self._refresh_request_window(backend, live)
+            self._refresh_request_window(backend, live, capture=capture)
             for ratio in self.ratios:
                 backend._dsv41_fill_cmp_lengths(
                     positions=self.positions_token,
@@ -770,26 +775,31 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                     ratio=ratio,
                 )
         else:
-            self._refresh_paged_swa(backend, live)
+            self._refresh_paged_swa(backend, live, capture=capture)
 
         _copy_table(self.full_block_table, live.block_tables, "full_block_table")
         if not self.swa_shared_with_full:
             _copy_table(self.swa_page_table, live.swa_page_table, "swa_page_table")
-        self._refresh_index_page_tables(backend, live=live)
+        if capture or not self.eager_index_sources:
+            self._refresh_index_page_tables(backend, live=live)
 
-        cycle_table = live.dsv4_cycle_state_block_table
-        _copy_1d(
-            self.cycle_state_block_table,
-            None if cycle_table is None else cycle_table[: self.max_reqs],
-        )
+            cycle_table = live.dsv4_cycle_state_block_table
+            _copy_1d(
+                self.cycle_state_block_table,
+                None if cycle_table is None else cycle_table[: self.max_reqs],
+            )
 
         self._refresh_dispatch_metadata(backend)
 
-    def _refresh_request_window(self, backend, live: ForwardMetadata) -> None:
+    def _refresh_request_window(
+        self, backend, live: ForwardMetadata, *, capture: bool = False
+    ) -> None:
         layout = self.window_layout
         assert layout is not None
         layout.refresh(live.request_window_layout)
         self.positions_token.copy_(layout.pos)
+        if not capture and self.eager_index_sources:
+            return
         # The eager plan keeps C2 pair order while skipping writes for folded rows.
         for ratio in self.ratios:
             positions = getattr(live, f"positions_cmp_padding_c{ratio}")
@@ -804,21 +814,24 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             self.locs[ratio][:rows].copy_(slots)
             self.locs[ratio][rows:].fill_(backend._DSV41_SLOT_SKIP)
 
-    def _refresh_paged_swa(self, backend, live: ForwardMetadata) -> None:
+    def _refresh_paged_swa(
+        self, backend, live: ForwardMetadata, *, capture: bool = False
+    ) -> None:
         self.swa_loc.copy_(
             backend.token_to_kv_pool.translate_loc_from_full_to_swa(
                 self.out_loc_scratch
             ).to(torch.int64)
         )
-        for ratio in self.ratios:
-            backend._dsv41_fill_ratio_rows(
-                ratio=ratio,
-                positions=self.positions_token,
-                out_loc=self.out_loc_scratch,
-                live_mask=self.live_mask,
-                pos_dst=self.positions[ratio],
-                loc_dst=self.locs[ratio],
-            )
+        if capture or not self.eager_index_sources:
+            for ratio in self.ratios:
+                backend._dsv41_fill_ratio_rows(
+                    ratio=ratio,
+                    positions=self.positions_token,
+                    out_loc=self.out_loc_scratch,
+                    live_mask=self.live_mask,
+                    pos_dst=self.positions[ratio],
+                    loc_dst=self.locs[ratio],
+                )
         # The floor is the bounded-replay lower bound on each window start.
         _copy_1d(self.win_floor, getattr(live, "dsv41_win_floor", None))
         if (

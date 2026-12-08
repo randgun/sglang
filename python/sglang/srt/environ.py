@@ -779,6 +779,13 @@ class Envs:
     # ===================================================================
     # Process a prefill step's result before scheduling the next step, for TTFT.
     SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBool(False)
+    # Skip the host wait on a prefill result's D2H when the copy has
+    # already landed. A 2k prefill step blocks ~20 ms in
+    # `copy_done.synchronize()` between batches; if the event is usually
+    # ready by then, polling first removes that wait without changing
+    # what the result carries. Off by default: it is a measurement knob
+    # until the skip rate is known on hardware.
+    SGLANG_OPT_NONBLOCKING_PREFILL_RESULT_SYNC = EnvBool(False)
     # Force delay_sample_func for all overlap decode (not just grammar mode),
     # allowing CPU result processing to overlap with subsequent forward computation
     # and reducing the impact of sampling overhead on the critical path.
