@@ -17,6 +17,12 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
+    Dsv4NpuRoPE,
+    clear_rope_cos_sin,
+    prime_rope_cos_sin,
+    rope_cos_sin,
+)
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
@@ -186,6 +192,7 @@ class DSparkAttention(MqaAttentionBase):
                 positions=positions,
             )
             return
+        rope_kwargs = {"forward_batch": forward_batch} if _is_npu else {}
         pool.set_swa_key_buffer_radix_fused_norm_rope(
             layer_id=self.layer_id,
             swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
@@ -194,6 +201,7 @@ class DSparkAttention(MqaAttentionBase):
             eps=self.eps,
             freqs_cis=self.freqs_cis,
             positions=positions,
+            **rope_kwargs,
         )
 
     def _compute_q(
@@ -232,8 +240,6 @@ class DSparkAttention(MqaAttentionBase):
             fused_q_norm_rope(q, q_out, self.eps, self.freqs_cis, positions)
             return q_out
         import torch_npu
-
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
         if self.q_head_norm:
             q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
@@ -353,15 +359,15 @@ class DSparkAttention(MqaAttentionBase):
                 o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
             )
         else:
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
-
-            cos4, sin4 = Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
+            cos4, sin4 = rope_cos_sin(
+                self.freqs_cis,
+                None,
+                forward_batch,
                 positions,
                 o.dtype,
-                view_4d=True,
                 inverse=True,
-                allow_build=True,
                 cache_dtype=torch.float32,
+                allow_build=True,
             )
             Dsv4NpuRoPE.apply_rotary_mul_inplace(
                 o,
@@ -979,6 +985,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     input_ids, positions, forward_batch, input_embeds
                 )
         finally:
+            if _is_npu:
+                clear_rope_cos_sin(forward_batch)
             if _is_cuda:
                 residual_batch.clear(forward_batch)
 
@@ -1018,6 +1026,22 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             input_embeds = self._expand_hc(input_embeds)
         x = input_embeds
         pre = None
+        if (
+            _is_npu
+            and self.stages[0].self_attn.is_dsv41
+            and x.dtype == torch.bfloat16
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            # Prepare on the main stream before any stage forks its KV stream.
+            # Reuse the existing FP32 tables instead of allocating BF16 tables
+            # for the full context just to read this step's positions.
+            prime_rope_cos_sin(
+                (stage.self_attn for stage in self.stages),
+                forward_batch,
+                positions,
+                cache_dtype=torch.float32,
+                allow_build=True,
+            )
         if _is_cuda:
             residual_batch.start(forward_batch)
         # Draft stages do not have recorder layer indices.

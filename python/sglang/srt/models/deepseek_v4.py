@@ -1505,6 +1505,30 @@ class MqaAttentionBase(nn.Module):
                 yield
 
 
+class _V41fQKVIndexCache:
+    """Int32 inputs shared by V4.1 QKV and FlashMLA within one forward."""
+
+    __slots__ = ("positions", "positions_i32", "slots", "slots_i32")
+
+    def __init__(self) -> None:
+        self.positions: Optional[torch.Tensor] = None
+        self.slots: Optional[torch.Tensor] = None
+        self.positions_i32: torch.Tensor
+        self.slots_i32: torch.Tensor
+
+    def prepare(
+        self, positions: torch.Tensor, slots: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # A metadata change can replace one input without replacing the other.
+        if self.positions is not positions:
+            self.positions_i32 = positions.to(torch.int32)
+            self.positions = positions
+        if self.slots is not slots:
+            self.slots_i32 = slots.to(torch.int32)
+            self.slots = slots
+        return self.positions_i32, self.slots_i32
+
+
 class MQALayer(MqaAttentionBase):
     is_dsv41: bool = False
 
@@ -2056,16 +2080,25 @@ class MQALayer(MqaAttentionBase):
         )
         pool = get_token_to_kv_pool()
         cache = pool.get_swa_buffer(self.layer_id).view(torch.uint8)
-        slots = attn_backend.get_swa_out_cache_loc(forward_batch).to(torch.int32)
+        slots = attn_backend.get_swa_out_cache_loc(forward_batch)
+        indices = getattr(forward_batch, "_v41f_qkv_index_cache", None)
+        if indices is None:
+            positions_i32, slots_i32 = positions.to(torch.int32), slots.to(torch.int32)
+        else:
+            positions_i32, slots_i32 = indices.prepare(positions, slots)
+        fused_flashmla = getattr(self.attn_mqa, "_v41f_fused_flashmla_call", False)
+        if fused_flashmla:
+            # FlashMLA uses the same row positions as the QKV projection.
+            self.attn_mqa._v41f_positions = positions_i32
         deep_gemm.experimental.v41f_qkv_lora(
             (x_fp8, x_sf),
             self._v41f_qkv_w,
             self._v41f_qb_w,
             self.q_norm.weight,
             self.kv_norm.weight,
-            positions.to(torch.int32),
+            positions_i32,
             self._v41f_cos_sin,
-            slots,
+            slots_i32,
             q,
             cache,
             self.q_norm.variance_epsilon,
@@ -2084,7 +2117,7 @@ class MQALayer(MqaAttentionBase):
         # because the indexer ropes and quantizes it itself.
         if self.q_head_norm:
             q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-        if not getattr(self.attn_mqa, "_v41f_fused_flashmla_call", False):
+        if not fused_flashmla:
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -5484,6 +5517,13 @@ class DeepseekV4Model(nn.Module):
             )
         from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
 
+        reuse_qkv_indices = _is_npu and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        if reuse_qkv_indices:
+            # A new forward captures conversions from live graph input buffers.
+            forward_batch._v41f_qkv_index_cache = _V41fQKVIndexCache()
         try:
             with mega_gate_forward_scope(forward_batch):
                 return self._forward_impl(
@@ -5500,6 +5540,8 @@ class DeepseekV4Model(nn.Module):
                     attn_backend.discard_verify_metadata_events()
             raise
         finally:
+            if reuse_qkv_indices:
+                del forward_batch._v41f_qkv_index_cache
             residual_batch.clear(forward_batch)
 
     @torch.no_grad()
