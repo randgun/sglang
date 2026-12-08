@@ -3411,6 +3411,10 @@ class LowRatioCompressAscendBackendMixin:
                 cached = torch.zeros(head_num, dtype=torch.float32, device=device)
                 setattr(self, "_dsv41_zero_sinks", cached)
             return cached
+        if isinstance(attn_sink, torch.nn.Parameter):
+            # CANNBot persists the concrete DLPack provider type in its ABI.
+            # TP=1 supplies the model Parameter directly; keep a Tensor view.
+            attn_sink = attn_sink.detach()
         if attn_sink.ndim == 1 and attn_sink.dtype == torch.float32:
             return attn_sink
         return attn_sink.reshape(-1).to(torch.float32)

@@ -1327,6 +1327,58 @@ class TestSinks(unittest.TestCase):
         self.assertEqual(out.shape, (64,))
         self.assertEqual(out.dtype, torch.float32)
 
+    def test_float32_tensor_keeps_the_fast_path(self):
+        backend = _low_ratio_backend()
+        sink = torch.arange(64, dtype=torch.float32)
+        self.assertIs(sink, backend._dsv41_attention_sinks(sink, sink.device, 64))
+
+    def test_parameter_uses_a_tensor_view_of_the_same_storage(self):
+        backend = _low_ratio_backend()
+        sink = torch.nn.Parameter(torch.arange(64, dtype=torch.float32))
+        out = backend._dsv41_attention_sinks(sink, sink.device, 64)
+        self.assertIs(type(out), torch.Tensor)
+        self.assertEqual(out.data_ptr(), sink.data_ptr())
+        self.assertFalse(out.requires_grad)
+        with torch.no_grad():
+            sink.add_(1)
+        torch.testing.assert_close(out, sink)
+
+    def test_mqsmla_keeps_tensor_provider_after_parameter_input(self):
+        backend = _low_ratio_backend()
+        backend.use_dsv41_flashmla = False
+        backend._activate_request_window = MagicMock()
+        backend._dsv41_query_row_count = lambda batch: None
+        backend.forward_metadata = SimpleNamespace(
+            kernel_metadata={"win_metadata": torch.zeros(48, dtype=torch.int32)},
+            dsv41_win_sparse_indices=torch.zeros((1, 1, 4), dtype=torch.int32),
+            dsv41_win_topk_length=torch.ones((1, 1), dtype=torch.int32),
+            swa_page_table=torch.zeros((1, 1), dtype=torch.int32),
+            actual_seq_lengths_q_pa=torch.tensor([0, 1], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(1, dtype=torch.int32),
+        )
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_swa_buffer=lambda layer: torch.zeros((1, 4, 1, 528), dtype=torch.uint8)
+        )
+        providers = []
+
+        def attention(query, *, sinks, out, **kwargs):
+            self.assertIs(type(sinks), torch.Tensor)
+            providers.append(type(sinks))
+            out.zero_()
+
+        q = torch.zeros((1, 64, 512), dtype=torch.bfloat16)
+        layer = SimpleNamespace(layer_id=0, scaling=0.1)
+        batch = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: False))
+        sink = torch.nn.Parameter(torch.arange(64, dtype=torch.float32))
+        ops = SimpleNamespace(mixed_quant_sparse_flash_mla_dsl=attention)
+        with patch.object(dsv4_backend, "_dsv41_mqsmla_ops", return_value=ops):
+            for value in (sink.detach(), sink, sink[:]):
+                result = backend.forward(
+                    q, q, q, layer, batch, attn_sink=value, save_kv_cache=False
+                )
+                self.assertEqual(result.shape, q.shape)
+        self.assertEqual(providers, [torch.Tensor] * 3)
+
 
 class TestForwardDispatch(unittest.TestCase):
     def _batch_for_dispatch(self):
