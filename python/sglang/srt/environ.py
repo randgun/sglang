@@ -2347,6 +2347,10 @@ class Envs:
     # Skip it and keep the page tables the tail attention and indexers read.
     # On by default: 950 prefill is neutral within noise and curl outputs match.
     SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS = EnvBool(True)
+    # Reuse full/tail page tables and fuse window metadata preparation.
+    SGLANG_OPT_DSV41_PRE_LAYER0 = EnvBool(True)
+    SGLANG_OPT_DSV41_PRE_LAYER0_SHARE_METADATA = EnvBool(True)
+    SGLANG_OPT_DSV41_FUSED_WINDOW_LENGTHS = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)

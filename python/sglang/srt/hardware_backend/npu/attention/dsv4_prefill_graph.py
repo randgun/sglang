@@ -703,21 +703,20 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
 
         if self.window_layout is not None:
             self._refresh_request_window(backend, live)
+            for ratio in self.ratios:
+                backend._dsv41_fill_cmp_lengths(
+                    positions=self.positions_token,
+                    live_mask=self.live_mask,
+                    dst=self.cmp_topk_length[ratio],
+                    ratio=ratio,
+                )
         else:
             self._refresh_paged_swa(backend, live)
-
-        for ratio in self.ratios:
-            backend._dsv41_fill_cmp_lengths(
-                positions=self.positions_token,
-                live_mask=self.live_mask,
-                dst=self.cmp_topk_length[ratio],
-                ratio=ratio,
-            )
 
         _copy_table(self.full_block_table, live.block_tables, "full_block_table")
         if not self.swa_shared_with_full:
             _copy_table(self.swa_page_table, live.swa_page_table, "swa_page_table")
-        self._refresh_index_page_tables(backend)
+        self._refresh_index_page_tables(backend, live=live)
 
         cycle_table = live.dsv4_cycle_state_block_table
         _copy_1d(
@@ -763,6 +762,27 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             )
         # The floor is the bounded-replay lower bound on each window start.
         _copy_1d(self.win_floor, getattr(live, "dsv41_win_floor", None))
+        if (
+            envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            and envs.SGLANG_OPT_DSV41_FUSED_WINDOW_LENGTHS.get()
+            and self.positions_token.device.type == "npu"
+            and all(r in (1, 2) for r in self.ratios)
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0_triton import (
+                fill_window_and_cmp_lengths_npu,
+            )
+
+            fill_window_and_cmp_lengths_npu(
+                positions=self.positions_token,
+                live_mask=self.live_mask,
+                floor=self.win_floor,
+                win_indices=self.win_sparse_indices,
+                win_lengths=self.win_topk_length,
+                cmp_lengths_by_ratio=self.cmp_topk_length,
+                index_topk=int(backend._dsv4_index_topk),
+                emit_unclamped=False,
+            )
+            return
         backend._dsv41_fill_window_buffers(
             positions=self.positions_token,
             live_mask=self.live_mask,
@@ -770,6 +790,13 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             lengths=self.win_topk_length,
             floor=self.win_floor,
         )
+        for ratio in self.ratios:
+            backend._dsv41_fill_cmp_lengths(
+                positions=self.positions_token,
+                live_mask=self.live_mask,
+                dst=self.cmp_topk_length[ratio],
+                ratio=ratio,
+            )
 
     def _refresh_dispatch_metadata(self, backend) -> None:
         """Rebuild the dispatch tables the captured bucket allocated.
@@ -802,7 +829,9 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             strict=True,
         )
 
-    def _refresh_index_page_tables(self, backend) -> None:
+    def _refresh_index_page_tables(
+        self, backend, live: Optional[ForwardMetadata] = None
+    ) -> None:
         from sglang.srt.layers.attention.dsv4.metadata import (
             expand_index_page_table,
         )
@@ -811,12 +840,20 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         )
 
         for ratio, dst in self.index_page_tables.items():
-            expanded = expand_index_page_table(
-                self.full_block_table,
-                full_page_size=int(backend.page_size),
-                compress_ratio=ratio,
-                index_page_size=DSV41_INDEX_PAGE_SIZE,
+            expanded = (
+                getattr(live, f"c{ratio}_index_page_table", None)
+                if live is not None
+                and envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+                and envs.SGLANG_OPT_DSV41_PRE_LAYER0_SHARE_METADATA.get()
+                else None
             )
+            if expanded is None:
+                expanded = expand_index_page_table(
+                    self.full_block_table,
+                    full_page_size=int(backend.page_size),
+                    compress_ratio=ratio,
+                    index_page_size=DSV41_INDEX_PAGE_SIZE,
+                )
             _copy_table(dst, expanded, f"c{ratio}_index_page_table")
 
     def _fill_idle(self, backend) -> None:

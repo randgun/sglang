@@ -662,8 +662,51 @@ class AscendAttnBackend(AttentionBackend):
             max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
         )
 
-    def init_forward_metadata(self, forward_batch: ForwardBatch):
-        """Init the metadata for a forward pass."""
+    def _gather_block_tables(
+        self, req_pool_indices: torch.Tensor, seq_lens_max: int
+    ) -> torch.Tensor:
+        """Page ids of each request's first ``seq_lens_max`` tokens, one per page.
+
+        Reading ``[req, :seq_lens_max]`` first materializes one full row per
+        request -- 1 MB at a 27k prefix -- and only then discards every
+        ``page_size``-th column. Selecting the strided columns of the
+        interleaved view instead keeps the gather at ``bs * pages`` elements.
+        That matters because the encoder-replay path builds this table twice
+        per step (full extend and late-layer tail) from the same batch.
+        """
+        req_to_token = self.req_to_token_pool.req_to_token
+        if not (
+            envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            and envs.SGLANG_OPT_DSV41_PRE_LAYER0_SHARE_METADATA.get()
+        ):
+            return (
+                req_to_token[req_pool_indices, :seq_lens_max][:, :: self.page_size]
+                // self.page_size
+            )
+        # index_select copies only the selected page columns; the [:, ::page] view
+        # itself allocates nothing. It is stricter than the advanced-index form
+        # it replaces: the index tensor must be int64 (and on the device), which
+        # `req_pool_indices` already is.
+        return (
+            req_to_token[:, :seq_lens_max : self.page_size].index_select(
+                0, req_pool_indices.to(torch.int64)
+            )
+            // self.page_size
+        )
+
+    def init_forward_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        prebuilt_block_tables: Optional[torch.Tensor] = None,
+    ):
+        """Init the metadata for a forward pass.
+
+        ``prebuilt_block_tables`` lets a caller that already built the page table
+        for the same batch request set reuse it instead of gathering it again;
+        it is filled from the batch's page pool, not from query rows, so the
+        full extend and its late-layer tail share one table.
+        """
         self.forward_metadata = self._create_forward_metadata()
         dense_mla_dcp_partial = self.dense_mla_dcp_target and (
             forward_batch.forward_mode.is_decode()
@@ -714,10 +757,11 @@ class AscendAttnBackend(AttentionBackend):
                 seq_lens_max, self.req_to_token_pool.req_to_token.shape[1]
             )
             self.forward_metadata.block_tables = (
-                self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, :seq_lens_max
-                ][:, :: self.page_size]
-                // self.page_size
+                prebuilt_block_tables
+                if prebuilt_block_tables is not None
+                else self._gather_block_tables(
+                    forward_batch.req_pool_indices, seq_lens_max
+                )
             )
             # Encoder replay keeps SWA in the request window, so the paged
             # full-to-SWA mapping does not exist.
