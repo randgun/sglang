@@ -17,7 +17,11 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import (
+    is_npu_arch22,
+    is_npu_arch35,
+    use_npu_arch35_mxfp8_wo_a,
+)
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -102,6 +106,42 @@ def apply_rotary_emb(
     return y
 
 
+def _dspark_fused_v41f_available(quant_config, config) -> bool:
+    """Whether the draft may keep FP8 wo_a and run the target's fused V4.1 ops.
+
+    Keeping FP8 wo_a is only safe when ``v41f_wv_o_proj`` will consume it, so
+    this mirrors the target's static gates (geometry, FP8 checkpoint, 32-core
+    DeepGEMM) before the loader skips the BF16 dequant.
+    """
+    if not (
+        envs.SGLANG_NPU_DSPARK_FUSED_V41F.get()
+        and _is_npu
+        and is_npu_arch35()
+        and use_npu_arch35_mxfp8_wo_a(quant_config, True)
+    ):
+        return False
+    if (
+        config.num_attention_heads,
+        config.head_dim,
+        config.o_lora_rank,
+        config.hidden_size,
+    ) != (64, 512, 1024, 5120):
+        return False
+    # ``v41f_wv_o_proj`` writes the wo_b GEMM directly and takes no bias.
+    if getattr(config, "attention_bias", False):
+        return False
+    try:
+        import deep_gemm
+    except Exception:
+        return False
+    exp = getattr(deep_gemm, "experimental", None)
+    return (
+        exp is not None
+        and hasattr(exp, "v41f_wv_o_proj")
+        and deep_gemm.get_num_sms() == 32
+    )
+
+
 def _resolve_npu_wo_a_bmm(is_dsv41: bool):
     if is_dsv41 and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get() and is_npu_arch35():
         import torch_npu
@@ -119,6 +159,10 @@ class DSparkAttention(MqaAttentionBase):
         prefix: str = "",
         alt_streams: Optional[List[torch.cuda.Stream]] = None,
     ) -> None:
+        # The target's fused V4.1 ops read the checkpoint FP8 wo_a and its
+        # ue8m0 scales, so the draft keeps them instead of dequantizing to BF16.
+        # When the fused WV+O kernel cannot run, the draft keeps the BF16 path.
+        self._fuse_v41f = _dspark_fused_v41f_available(quant_config, config)
         super().__init__(
             config,
             layer_id,
@@ -127,7 +171,7 @@ class DSparkAttention(MqaAttentionBase):
             compress_ratio=0,
             fuse_wqa_wkv=False,
             wo_a_fp8=False,
-            wo_a_keeps_quant_config=False,
+            wo_a_keeps_quant_config=True if self._fuse_v41f else False,
             wo_b_reduce_results=True,
             rope_original_seq_len=0,
         )
@@ -158,6 +202,24 @@ class DSparkAttention(MqaAttentionBase):
                 torch.ones(self.head_dim),
                 persistent=False,
             )
+        if self._fuse_v41f:
+            # ``MQALayer``'s fused V4.1 helpers are written against its own
+            # attribute names; alias the draft's equivalents so the same code
+            # paths run without duplicating the DeepGEMM weight prep. Use
+            # ``object.__setattr__`` so the alias is not registered as a second
+            # submodule (RadixAttention is already ``self.attn``).
+            object.__setattr__(self, "attn_mqa", self.attn)
+            self.compressor = None
+            self.indexer = None
+            self.q_rms_norm_ones = self._q_post_norm_weight
+            self.use_v41f_wv_o_proj = False
+            self._v41f_wv = None
+            self._v41f_o = None
+            self.use_v41f_qkv_lora = False
+            self._v41f_qkv_w = None
+            self._v41f_qb_w = None
+            self._v41f_cos_sin = None
+            self._v41f_index_q_dim = 0
 
     def kv_proj_only(self, x: torch.Tensor) -> torch.Tensor:
         kv, _ = self.wkv(x)
@@ -194,6 +256,27 @@ class DSparkAttention(MqaAttentionBase):
             eps=self.eps,
             freqs_cis=self.freqs_cis,
             positions=positions,
+        )
+
+    def _get_npu_rope_position_cache(
+        self,
+        forward_batch: ForwardBatch,
+        positions: torch.Tensor,
+        dtype: torch.dtype,
+        inverse: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Draft equivalent of ``MQALayer._get_npu_rope_position_cache``: the
+        # draft has no ``rotary_emb`` module, so it always rebuilds from the
+        # layer's own ``freqs_cis``.
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+
+        return Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
+            positions,
+            dtype,
+            view_4d=True,
+            inverse=inverse,
+            allow_build=True,
+            cache_dtype=torch.float32,
         )
 
     def _compute_q(
@@ -300,7 +383,31 @@ class DSparkAttention(MqaAttentionBase):
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
-        if enable_multi_stream:
+        # The fused V4.1 QKV-LoRA kernel emits q_b and writes the 528-byte
+        # window row itself, so it replaces the separate wq_a/wkv/wq_b chain,
+        # the q/kv norms and RoPE, and the per-layer KV store in one launch. It
+        # is a single ordered call, so the multi-stream fork is disabled.
+        fuse_qkv = (
+            self._fuse_v41f
+            and getattr(self, "use_v41f_qkv_lora", False)
+            and q_padded is None
+            and not is_unified_kv_triton()
+            and forward_batch.forward_mode.is_target_verify()
+            and hidden_states.shape[0] > 0
+        )
+        if fuse_qkv:
+            from sglang.srt.models.deepseek_v4 import MQALayer
+
+            q = MQALayer._forward_prepare_v41f_qkv_lora(
+                self, hidden_states, positions, forward_batch, attn_backend, q_out
+            )
+            # q is the bf16 sentinel the backend ignores; q_out (when set) is
+            # the roped FP8 query the attention kernel actually reads.
+            attn_k = q
+            if q_out is not None:
+                q = q_out
+            kv = None
+        elif enable_multi_stream:
             current_stream = torch.get_device_module().current_stream()
             stream_kv = self.alt_streams[0]
             stream_kv.wait_stream(current_stream)
@@ -332,10 +439,14 @@ class DSparkAttention(MqaAttentionBase):
             self.n_local_heads if self._is_npu_arch22 else None
         )
 
+        # When the prepare path already wrote the cache, the backend skips the
+        # store and q stands in as the k/v sentinel (same as the target layer).
+        if not fuse_qkv:
+            attn_k = kv
         o = attn_backend.forward(
             q=q,
-            k=kv,
-            v=kv,
+            k=attn_k,
+            v=attn_k,
             layer=self.attn,
             forward_batch=forward_batch,
             compress_ratio=0,
@@ -347,6 +458,20 @@ class DSparkAttention(MqaAttentionBase):
             o = o[:, : self.n_local_heads, :]
             if self._npu_wo_a_bmm is not None:
                 o = o.contiguous()
+
+        # ``v41f_wv_o_proj`` folds the inverse RoPE, the per-group MXFP8 quant
+        # and the wo_a/wo_b GEMM pair into one kernel, exactly as the target
+        # layer does. It cannot defer the wo_b all-reduce.
+        if (
+            self._fuse_v41f
+            and getattr(self, "use_v41f_wv_o_proj", False)
+            and not defer_all_reduce
+            and o.dtype == torch.bfloat16
+            and o.shape[0] > 0
+        ):
+            from sglang.srt.models.deepseek_v4 import MQALayer
+
+            return MQALayer._project_wv_o_fused(self, o, positions, forward_batch)
 
         if not _is_npu:
             fused_rope_inplace(
@@ -1121,7 +1246,13 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
-        weights = _dequant_fp8_wo_a_streaming(weights)
+        # The fused V4.1 WV+O projection reads the checkpoint FP8 wo_a and its
+        # ue8m0 scales directly, so keep them instead of dequantizing to BF16.
+        fused_wo_a = any(
+            getattr(stage.self_attn, "_fuse_v41f", False) for stage in self.stages
+        )
+        if not fused_wo_a:
+            weights = _dequant_fp8_wo_a_streaming(weights)
         n_routed_experts = deepseek_v4_draft_stage_config(self.config).n_routed_experts
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
@@ -1213,6 +1344,21 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
+            if getattr(stage.self_attn, "_fuse_v41f", False):
+                from sglang.srt.models.deepseek_v4 import MQALayer
+
+                # Reuse the target's weight prep and kernel wiring. Both setters
+                # leave ``use_*`` False when the geometry/weights do not match,
+                # and the forward then keeps the eager path.
+                MQALayer.setup_v41f_wv_o_proj(stage.self_attn)
+                MQALayer.setup_v41f_qkv_lora(stage.self_attn)
+                if not stage.self_attn.use_v41f_wv_o_proj:
+                    # The loader kept FP8 wo_a on the promise that the fused
+                    # WV+O kernel consumes it; the eager BF16 path cannot.
+                    raise RuntimeError(
+                        "SGLANG_NPU_DSPARK_FUSED_V41F kept FP8 wo_a but "
+                        "v41f_wv_o_proj setup did not enable the fused path"
+                    )
         # The boundaries hold the norm and HcSubLayer built from the loaded weights.
         self.__dict__.pop("_draft_mhc_boundaries", None)
 
