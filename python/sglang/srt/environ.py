@@ -1342,6 +1342,10 @@ class Envs:
     # DeepGEMM experimental.v41f_wv_o_proj kernel when the geometry, FP8
     # weights and 32-core budget all match. Set to 0 to keep the two-step path.
     SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
+    # Fuse post-attention inverse RoPE + per-32 MXFP8 quantization + MN-major
+    # int16 UE8M0 scale transpose into one TileLang Ascend vector kernel on
+    # Ascend 950 V4.1 MQSMLA paths (_project_wv_o_einsum / _project_wv_o_fused).
+    SGLANG_OPT_NPU_FUSED_INV_ROPE_MXFP8 = EnvBool(True)
     # Draft-only BF16 transpose BMM. WoA keeps the original checkpoint load path.
     SGLANG_NPU_DSPARK_BF16_WO_A = EnvBool(False)
     # Fuse the V4.1-Flash decode QKV-LoRA chain (x->qkv_a, q_a norm, kv
