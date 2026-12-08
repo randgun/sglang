@@ -19,15 +19,11 @@ MQSMLA and QLI/QSLI's contract so downstream attention paths need no changes.
 from __future__ import annotations
 
 import functools
-import logging
-import time
 from typing import Optional, Tuple
 
 import torch
 
 from .dsv41_flashmla_kv import align_mqa_weights
-
-logger = logging.getLogger(__name__)
 
 # Query rows scored per prefill chunk (multiple of 8 for candidate_block_max 32B alignment).
 _PREFILL_CHUNK_ROWS = 8192
@@ -52,233 +48,10 @@ def _dg():
 
 
 @functools.cache
-def _raw_topk():
+def _topk():
     from deep_select.interface import topk
 
     return topk
-
-
-_MIN_CANN_FREE_BYTES_FOR_DEEPSELECT = 384 << 20
-_MIN_CANN_FREE_BYTES_PRE_TOPK = 256 << 20
-_ESTIMATED_TOPK_INFLIGHT_BYTES = 32 << 20
-_MIN_RECLAIMABLE_TORCH_CACHE_BYTES = 24 << 20
-# Per-device [last_free_bytes, last_torch_reserved, topk_calls_since_query].
-_CANN_HEADROOM_STATE: dict[int, list[int]] = {}
-
-
-def _npu_device_index(device: torch.device) -> int:
-    if device.index is not None:
-        return int(device.index)
-    current_device = getattr(torch.npu, "current_device", None)
-    return int(current_device()) if current_device is not None else 0
-
-
-def reset_deepselect_headroom_tracker(device: Optional[torch.device] = None) -> None:
-    """Invalidate cached CANN free-memory estimates at a forward-step boundary."""
-    if device is None:
-        _CANN_HEADROOM_STATE.clear()
-        return
-    if device.type == "npu" and hasattr(torch, "npu"):
-        _CANN_HEADROOM_STATE.pop(_npu_device_index(device), None)
-
-
-def _release_idle_cann_cache(
-    device: torch.device,
-    reason: str,
-    free_bytes: int,
-    reserved: int,
-    target_bytes: int,
-) -> tuple[int, int]:
-    """Report allocator/driver changes with no extra explicit synchronization."""
-    allocated_before = torch.npu.memory_allocated(device)
-    start = time.perf_counter()
-    torch.npu.empty_cache()
-    elapsed_ms = (time.perf_counter() - start) * 1000
-    free_after, total = torch.npu.mem_get_info(device)
-    reserved_after = torch.npu.memory_reserved(device)
-    allocated_after = torch.npu.memory_allocated(device)
-    mib = 1 << 20
-    logger.warning(
-        "DeepSelect HBM reclaim device=%s reason=%s target=%.1f MiB "
-        "free=%.1f->%.1f MiB allocated=%.1f->%.1f MiB "
-        "reserved=%.1f->%.1f MiB outside_torch_reserved=%.1f MiB "
-        "empty_cache=%.2f ms",
-        device,
-        reason,
-        target_bytes / mib,
-        free_bytes / mib,
-        free_after / mib,
-        allocated_before / mib,
-        allocated_after / mib,
-        reserved / mib,
-        reserved_after / mib,
-        (total - free_after - reserved_after) / mib,
-        elapsed_ms,
-    )
-    return int(free_after), int(reserved_after)
-
-
-def ensure_step_cann_headroom(device: torch.device) -> None:
-    """Refresh the per-step CANN memory estimate without releasing torch caches."""
-    if (
-        device.type != "npu"
-        or not hasattr(torch, "npu")
-        or torch.npu.is_current_stream_capturing()
-    ):
-        return
-    mem_get_info = getattr(torch.npu, "mem_get_info", None)
-    if mem_get_info is None:
-        return
-    free_bytes, _ = mem_get_info(device)
-    reserved = torch.npu.memory_reserved(device)
-    _CANN_HEADROOM_STATE[_npu_device_index(device)] = [
-        int(free_bytes),
-        int(reserved),
-        0,
-    ]
-
-
-def _ensure_deepselect_driver_headroom(
-    device: torch.device,
-    min_free_bytes: int = _MIN_CANN_FREE_BYTES_FOR_DEEPSELECT,
-) -> int:
-    """Ensure CANN has unreserved physical HBM before DeepSelect's halMemCreate.
-
-    Because torch_npu's caching allocator retains freed segments inside its own
-    reserved pool while DeepSelect allocates internal scratch directly via CANN
-    halMemCreate, raw driver free memory can dip below 20 MiB even when torch_npu
-    holds hundreds of MiB of idle cached blocks.
-    """
-    if (
-        device.type != "npu"
-        or not hasattr(torch, "npu")
-        or torch.npu.is_current_stream_capturing()
-    ):
-        return 0
-    mem_get_info = getattr(torch.npu, "mem_get_info", None)
-    if mem_get_info is None:
-        return 0
-    free_bytes, _ = mem_get_info(device)
-    reserved = torch.npu.memory_reserved(device)
-    if free_bytes < min_free_bytes:
-        cached_idle = reserved - torch.npu.memory_allocated(device)
-        if cached_idle >= _MIN_RECLAIMABLE_TORCH_CACHE_BYTES:
-            free_bytes, reserved = _release_idle_cann_cache(
-                device,
-                "workspace_or_topk_headroom",
-                free_bytes,
-                reserved,
-                min_free_bytes,
-            )
-    _CANN_HEADROOM_STATE[_npu_device_index(device)] = [
-        int(free_bytes),
-        int(reserved),
-        0,
-    ]
-    return int(free_bytes)
-
-
-def _guard_before_topk_launch(first_tensor: Optional[torch.Tensor]) -> None:
-    """Fast pre-launch guard right before DeepSelect's C++ halMemCreate(20 MiB).
-
-    Uses an in-process atomic memory_reserved read + per-call budget deduction on
-    the fast path (zero driver syscalls when plenty of CANN HBM remains), and
-    falls back to a real mem_get_info query whenever p_sum / async streams or
-    queued TASK_QUEUE_ENABLE=2 DeepSelect launches could have consumed headroom.
-    """
-    if (
-        first_tensor is None
-        or first_tensor.device.type != "npu"
-        or not hasattr(torch, "npu")
-        or torch.npu.is_current_stream_capturing()
-    ):
-        return
-    device = first_tensor.device
-    dev_idx = _npu_device_index(device)
-    state = _CANN_HEADROOM_STATE.get(dev_idx)
-    if state is not None:
-        reserved = int(torch.npu.memory_reserved(device))
-        calls = state[2] + 1
-        state[2] = calls
-        reserved_growth = reserved - state[1] if reserved > state[1] else 0
-        estimated_free = (
-            state[0] - reserved_growth - calls * _ESTIMATED_TOPK_INFLIGHT_BYTES
-        )
-        if estimated_free >= _MIN_CANN_FREE_BYTES_PRE_TOPK:
-            return
-    _ensure_deepselect_driver_headroom(device, _MIN_CANN_FREE_BYTES_PRE_TOPK)
-
-
-def _run_topk(*args, **kwargs):
-    if args and torch.is_tensor(args[0]):
-        _guard_before_topk_launch(args[0])
-    fn = _raw_topk()
-    try:
-        return fn(*args, **kwargs)
-    except RuntimeError as exc:
-        msg = str(exc)
-        if (
-            (
-                "Insufficient_Device_Memory" in msg
-                or "halMemCreate" in msg
-                or "EL0019" in msg
-            )
-            and hasattr(torch, "npu")
-            and not torch.npu.is_current_stream_capturing()
-        ):
-            # DeepSelect allocates internal scratch directly via CANN halMemCreate,
-            # bypassing torch_npu's caching allocator. Release idle cached segments
-            # back to CANN and retry once.
-            logger.warning(
-                "DeepSelect CANN allocation failed; empty_cache and retry once"
-            )
-            torch.npu.empty_cache()
-            reset_deepselect_headroom_tracker()
-            return fn(*args, **kwargs)
-        raise
-
-
-def _check_prefill_headroom(
-    backend,
-    device: torch.device,
-    workspace_elements: int,
-    extra_bytes: int = 0,
-) -> None:
-    """Ensure sufficient raw CANN HBM before prefill_topk allocates out + p_sum."""
-    if (
-        device.type != "npu"
-        or not hasattr(torch, "npu")
-        or torch.npu.is_current_stream_capturing()
-    ):
-        return
-    needed_bytes = max(
-        _MIN_CANN_FREE_BYTES_FOR_DEEPSELECT,
-        int(workspace_elements) * 2 + int(extra_bytes) + (96 << 20),
-    )
-    reserved = int(torch.npu.memory_reserved(device))
-    state = _CANN_HEADROOM_STATE.get(_npu_device_index(device))
-    if state is not None:
-        reserved_growth = reserved - state[1] if reserved > state[1] else 0
-        estimated_free = (
-            state[0] - reserved_growth - state[2] * _ESTIMATED_TOPK_INFLIGHT_BYTES
-        )
-        if estimated_free >= needed_bytes:
-            backend._dsv41_deepselect_headroom = (
-                device,
-                reserved,
-                workspace_elements,
-            )
-            return
-    _ensure_deepselect_driver_headroom(device, needed_bytes)
-    backend._dsv41_deepselect_headroom = (
-        device,
-        int(torch.npu.memory_reserved(device)),
-        workspace_elements,
-    )
-
-
-def _topk():
-    return _run_topk
 
 
 @functools.cache
@@ -757,16 +530,6 @@ def prefill_topk(
     # fits Ascend 950 L2 cache across mqa_logits -> candidate_block_max -> topk while
     # shrinking DeepSelect's internal halMemCreate workspace by 4x at 128K context.
     chunk_rows = min(_PREFILL_CHUNK_ROWS, max(8, (1 << 27) // max(1, max_k * 2) // 8 * 8))
-    if total_k >= 8192:
-        p_sum_cols = (
-            max_k if block_ids is None else int(block_ids.shape[1]) * block_size
-        )
-        _check_prefill_headroom(
-            backend,
-            q_fp4.device,
-            min(rows, chunk_rows) * p_sum_cols,
-            extra_bytes=rows * topk * 4 if out is None else 0,
-        )
     if out is None:
         out = torch.empty((rows, topk), dtype=torch.int32, device=q_fp4.device)
     for start in range(0, rows, chunk_rows):
@@ -850,7 +613,6 @@ def prefill_topk(
             )
         del p_sum
 
-    del q_fp4, q_sf, weights, kv, k_fp4, k_sf
     if published is not None:
         published = (
             published[0],

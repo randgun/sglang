@@ -6943,27 +6943,6 @@ class DeepseekV4AscendAttnBackend(
     def _init_extend_and_tail_metadata(
         self, forward_batch: ForwardBatch, *, for_prefill_graph_refresh: bool = False
     ) -> None:
-        # Full extend and bounded tail share a single driver headroom check.
-        self._dsv41_deepselect_headroom = None
-        if self._dsv4_has_low_ratio:
-            pos_dev = getattr(
-                getattr(forward_batch, "positions", None), "device", None
-            )
-            if pos_dev is not None and pos_dev.type == "npu":
-                from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
-                    use_deepinfer_index_k,
-                )
-
-                if use_deepinfer_index_k(pos_dev):
-                    from sglang.srt.hardware_backend.npu.dsv4.dsv41_deepinfer_indexer import (
-                        ensure_step_cann_headroom,
-                        reset_deepselect_headroom_tracker,
-                    )
-
-                    if forward_batch.forward_mode.is_extend_without_speculative():
-                        ensure_step_cann_headroom(pos_dev)
-                    else:
-                        reset_deepselect_headroom_tracker(pos_dev)
         # Both views of one batch share a page table, so the tail's index-page
         # expansion can reuse the full extend's. Scope the memo to this build:
         # a graph replay refreshes `block_tables` in place, and a stale memo
@@ -7357,33 +7336,6 @@ class DeepseekV4AscendAttnBackend(
         )
         if self._dsv41_prefill_gather:
             self._dsv41_prefill_gather.clear()
-        head_fm = self.forward_metadata
-        if (
-            head_fm is not None
-            and getattr(head_fm, "dsv4_prefill_graph_state", None) is None
-            and not getattr(self, "tail_attention_uses_fixed_metadata", False)
-            and not torch.npu.is_current_stream_capturing()
-        ):
-            for _attr in (
-                "c1_topk_indices",
-                "c2_topk_indices",
-                "dsv41_candidate_blocks",
-                "dsv41_win_sparse_indices",
-                "_dsv41_win_only_prefill_memo",
-                "_eager_swa_out_cache_loc",
-                "_dsv41_deepinfer_prefill_plans",
-                "_dsv41_deepinfer_load_segs",
-                "_dsv41_unclamped_cmp_lens",
-                "_deferred_attn_dispatch_args",
-            ):
-                if hasattr(head_fm, _attr):
-                    delattr(head_fm, _attr)
-            for _fb_attr in (
-                "_dsv41_deepinfer_loaded_kv",
-                "_dsv41_deepinfer_sparse_meta",
-            ):
-                if hasattr(forward_batch, _fb_attr):
-                    delattr(forward_batch, _fb_attr)
         saved = (
             self.forward_metadata,
             forward_batch.positions,
@@ -7399,30 +7351,6 @@ class DeepseekV4AscendAttnBackend(
     def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
         if self._dsv41_prefill_gather:
             self._dsv41_prefill_gather.clear()
-        tail_fm = self.forward_metadata
-        if (
-            tail_fm is not None
-            and getattr(tail_fm, "dsv4_prefill_graph_state", None) is None
-            and not getattr(self, "tail_attention_uses_fixed_metadata", False)
-            and not torch.npu.is_current_stream_capturing()
-        ):
-            for _attr in (
-                "c1_topk_indices",
-                "c2_topk_indices",
-                "dsv41_candidate_blocks",
-                "_dsv41_win_only_prefill_memo",
-                "_eager_swa_out_cache_loc",
-                "_dsv41_deepinfer_prefill_plans",
-                "_dsv41_deepinfer_load_segs",
-            ):
-                if hasattr(tail_fm, _attr):
-                    delattr(tail_fm, _attr)
-            for _fb_attr in (
-                "_dsv41_deepinfer_loaded_kv",
-                "_dsv41_deepinfer_sparse_meta",
-            ):
-                if hasattr(forward_batch, _fb_attr):
-                    delattr(forward_batch, _fb_attr)
         (
             self.forward_metadata,
             forward_batch.positions,

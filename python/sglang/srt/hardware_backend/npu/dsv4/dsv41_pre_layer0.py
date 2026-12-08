@@ -83,9 +83,19 @@ def _key(name: str, device: torch.device) -> Tuple[str, int]:
     return name, -1 if index is None else int(index)
 
 
+def _stream_key(name: str, device: torch.device) -> Tuple[str, int]:
+    # PRE_LAYER0_TAIL_STAGE runs strictly after PRE_LAYER0_COMPRESS_STAGE and is
+    # not consumed until Layer 20+; sharing one side stream merges their
+    # torch_npu ExpandableSegment pools while keeping per-stage events separate.
+    stream_name = (
+        PRE_LAYER0_COMPRESS_STAGE if name == PRE_LAYER0_TAIL_STAGE else name
+    )
+    return _key(stream_name, device)
+
+
 def _aux_stream(name: str, device: torch.device) -> "torch.npu.Stream":
     """The persistent side stream of ``name`` on ``device`` (created on demand)."""
-    key = _key(name, device)
+    key = _stream_key(name, device)
     stream = _STREAMS.get(key)
     if stream is None:
         # Bind the stream to the device the key names: a stream created on the
@@ -170,7 +180,11 @@ def peek_wait_pending_stage(name: str, device: torch.device) -> bool:
     event = _PENDING.get(_key(name, device))
     if event is None:
         return False
-    torch.npu.current_stream().wait_event(event)
+    cur_stream = torch.npu.current_stream()
+    src_stream = _STREAMS.get(_stream_key(name, device))
+    if src_stream is not None and src_stream.npu_stream == cur_stream.npu_stream:
+        return True
+    cur_stream.wait_event(event)
     return True
 
 
