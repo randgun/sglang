@@ -550,7 +550,7 @@ def _mhc_pre_impl() -> str:
     normalized rows to reuse from the previous Mega-mHC boundary.
     """
     override = os.environ.get("SGLANG_MHC_IMPL")
-    if override:
+    if override and override != "auto":
         return override
     try:
         from sgl_kernel_npu.operators.utils.cann import detect_cann_version
@@ -558,10 +558,12 @@ def _mhc_pre_impl() -> str:
         version = detect_cann_version()
     except Exception:
         return "auto"
+    # The fused 9.3 path can change model logits. Probe it only when the
+    # operator explicitly requests automatic kernel selection.
+    if override == "auto":
+        return _cann93_premix_impl() if version.startswith("9.3.") else "auto"
     if version.startswith("9.2."):
         return "cann_recipes_infer_cann920"
-    if version.startswith("9.3."):
-        return _cann93_premix_impl()
     return "torch_native"
 
 
