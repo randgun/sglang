@@ -10,6 +10,7 @@ import triton.language as tl
 from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_func
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.utils import (
@@ -510,6 +511,121 @@ def build_ring_commit_inject_layout(
     committed = (col < commit_lens.to(torch.long).view(-1, 1)).reshape(-1)
     swa_loc = torch.where(committed, loc, torch.full_like(loc, -1)).to(torch.int32)
     return CommitInjectLayoutResult(swa_loc=swa_loc, positions=positions)
+
+
+@triton.jit
+def _ring_commit_inject_layout_kernel(
+    req_pool_ptr,
+    prefix_lens_ptr,
+    block_pos_offsets_ptr,
+    commit_lens_ptr,
+    swa_loc_ptr,
+    positions_ptr,
+    ring_stride,
+    stride,
+    n,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    r = offs // stride
+    c = offs % stride
+
+    prefix = tl.load(prefix_lens_ptr + r, mask=mask, other=0).to(tl.int64)
+    pos_off = tl.load(block_pos_offsets_ptr + c, mask=mask, other=0).to(tl.int64)
+    slot = tl.load(req_pool_ptr + r, mask=mask, other=0).to(tl.int64)
+    commit_len = tl.load(commit_lens_ptr + r, mask=mask, other=0).to(tl.int64)
+    committed = mask & (c.to(tl.int64) < commit_len)
+
+    pos = prefix + pos_off
+    loc = slot * ring_stride + pos % ring_stride
+    swa = tl.where(committed, loc, -1).to(tl.int32)
+    tl.store(swa_loc_ptr + offs, swa, mask=mask)
+    tl.store(positions_ptr + offs, pos, mask=mask)
+
+
+def build_ring_commit_inject_layout_triton(
+    *,
+    req_pool_indices: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    block_pos_offsets: torch.Tensor,
+    commit_lens: torch.Tensor,
+    stride: int,
+    ring_stride: int,
+) -> CommitInjectLayoutResult:
+    bs = req_pool_indices.shape[0]
+    n = bs * stride
+    device = req_pool_indices.device
+
+    swa_loc = torch.empty(n, dtype=torch.int32, device=device)
+    positions = torch.empty(n, dtype=torch.int64, device=device)
+    BLOCK = 256
+    _ring_commit_inject_layout_kernel[(triton.cdiv(n, BLOCK),)](
+        req_pool_indices,
+        prefix_lens,
+        block_pos_offsets,
+        commit_lens,
+        swa_loc,
+        positions,
+        int(ring_stride),
+        int(stride),
+        n,
+        BLOCK=BLOCK,
+    )
+    return CommitInjectLayoutResult(swa_loc=swa_loc, positions=positions)
+
+
+class BuildRingCommitInjectLayout:
+    """Ring counterpart of ``BuildCommitInjectLayout``: one fused launch for the
+    per-request SWA ring row, or the eager PyTorch chain as a fallback."""
+
+    @classmethod
+    def execute(cls, *args, **kwargs) -> CommitInjectLayoutResult:
+        if envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.get() and inputs_on_cuda(
+            *args, **kwargs
+        ):
+            return cls.triton(*args, **kwargs)
+        return cls.torch(*args, **kwargs)
+
+    @classmethod
+    def torch(
+        cls,
+        *,
+        req_pool_indices: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        block_pos_offsets: torch.Tensor,
+        commit_lens: torch.Tensor,
+        stride: int,
+        ring_stride: int,
+    ) -> CommitInjectLayoutResult:
+        return build_ring_commit_inject_layout(
+            req_pool_indices=req_pool_indices,
+            prefix_lens=prefix_lens,
+            block_pos_offsets=block_pos_offsets,
+            commit_lens=commit_lens,
+            stride=stride,
+            ring_stride=ring_stride,
+        )
+
+    @classmethod
+    def triton(
+        cls,
+        *,
+        req_pool_indices: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        block_pos_offsets: torch.Tensor,
+        commit_lens: torch.Tensor,
+        stride: int,
+        ring_stride: int,
+    ) -> CommitInjectLayoutResult:
+        return build_ring_commit_inject_layout_triton(
+            req_pool_indices=req_pool_indices,
+            prefix_lens=prefix_lens,
+            block_pos_offsets=block_pos_offsets,
+            commit_lens=commit_lens,
+            stride=stride,
+            ring_stride=ring_stride,
+        )
 
 
 class BuildCommitInjectLayout:

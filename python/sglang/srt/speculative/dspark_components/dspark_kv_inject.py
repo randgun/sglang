@@ -5,7 +5,7 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
-    build_ring_commit_inject_layout,
+    BuildRingCommitInjectLayout,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -390,7 +390,7 @@ class TargetHiddenKvInjector:
             if hidden_strided.numel() == 0:
                 return
             if pool.swa_req_ring_size is not None:
-                inject_layout = build_ring_commit_inject_layout(
+                inject_layout = BuildRingCommitInjectLayout.execute(
                     req_pool_indices=batch.req_pool_indices,
                     prefix_lens=prefix_lens,
                     block_pos_offsets=self._block_pos_offsets[:stride],

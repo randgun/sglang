@@ -2589,6 +2589,11 @@ class LowRatioCompressAscendBackendMixin:
             lengths = torch.empty((t, 1), dtype=torch.int32, device=positions.device)
             setattr(fm, "dsv41_win_sparse_indices", indices)
             setattr(fm, "dsv41_win_topk_length", lengths)
+        if getattr(fm, "dsv41_draft_glue_filled", False):
+            # The fused draft metadata launch already wrote this bucket's
+            # window buffers from the same positions; only rebuild the
+            # dispatch tables that consume them.
+            return indices, lengths
         floor = getattr(fm, "dsv41_win_floor", None)
         self._dsv41_fill_window_buffers(
             positions=positions,
@@ -2666,6 +2671,9 @@ class LowRatioCompressAscendBackendMixin:
         if buf is None or buf.shape[0] != t:
             buf = torch.empty((t, 1), dtype=torch.int32, device=positions.device)
             setattr(fm, f"dsv41_cmp_topk_length_c{ratio}", buf)
+        if getattr(fm, "dsv41_draft_glue_filled", False):
+            # Filled by the fused draft metadata launch.
+            return buf
         # Same dead-row rule as _dsv41_window_indices: a row with no live KV
         # has length 0, not (0 + 1)//ratio.
         self._dsv41_fill_cmp_lengths(
@@ -6092,11 +6100,152 @@ class DeepseekV4AscendAttnBackend(
         metadata.block_tables[:bs, max_seq_pages:].fill_(0)
         return metadata
 
+    def _draft_metadata_glue_enabled(self, ctx) -> bool:
+        """Whether this replay can use the fused draft metadata launch.
+
+        Scoped to the DSpark draft worker's static verify replay with a SWA
+        ring; ragged/CP replays keep the eager chain.  The 528B physical-slot
+        layout is covered too: the fused launch seeds the page table and the
+        sparse slots are resolved by a follow-up ``build_draft_swa_slots``
+        launch (the seed must land first).
+        """
+        if not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get():
+            return False
+        if getattr(self, "_draft_glue_failed", False):
+            return False
+        if not (self._is_dspark_draft_worker and ctx.graph_mode.is_target_verify()):
+            return False
+        if ctx.is_idle_replay or ctx.ragged_layout is not None:
+            return False
+        if self._draft_swa_ring_size is None:
+            return False
+        fm = ctx.fm
+        if getattr(fm, "request_window_layout", None) is not None:
+            return False
+        positions = ctx.forward_batch.positions
+        if positions is None or int(positions.numel()) != int(ctx.bs) * int(
+            ctx.tokens_per_bs
+        ):
+            return False
+        return (
+            getattr(fm, "ori_sparse_indices", None) is not None
+            and getattr(fm, "ori_topk_length", None) is not None
+            and getattr(fm, "dsv41_win_sparse_indices", None) is not None
+            and getattr(fm, "dsv41_live_mask_buf", None) is not None
+        )
+
+    def _refresh_draft_metadata_glue(self, ctx) -> bool:
+        """One fused launch for the whole draft replay metadata.
+
+        Replaces the per-replay aten chain of ``_refresh_graph_seq_metadata``,
+        ``_refresh_graph_verify_rows``, ``_refresh_graph_swa_metadata_direct``
+        and ``_refresh_graph_dspark_sparse_metadata`` (plus the window/cmp
+        length fills) for the draft worker; the library dispatch tables are
+        still rebuilt afterwards from the same buffers.  Returns False when the
+        kernel is unavailable so the caller can run the eager chain instead; a
+        failure during capture propagates rather than half-capturing a graph.
+        """
+        from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
+            build_draft_metadata,
+        )
+
+        fm = ctx.fm
+        bs = int(ctx.bs)
+        raw_bs = int(ctx.raw_bs)
+        w = int(ctx.tokens_per_bs)
+        t = bs * w
+        positions = ctx.forward_batch.positions.reshape(-1)
+        ratios = self._dsv41_low_ratios()
+        ring = int(self._draft_swa_ring_size)
+        floor = getattr(fm, "dsv41_win_floor", None)
+        if floor is not None and int(floor.numel()) != t:
+            floor = None
+        raw_out_loc = ctx.forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
+        out_loc_count = min(int(raw_out_loc.numel()), t)
+
+        ratio_rows = [
+            (
+                int(ratio),
+                getattr(fm, f"positions_cmp_padding_c{ratio}"),
+                getattr(fm, f"c{ratio}_loc"),
+                int(ratio) > 1,
+            )
+            for ratio in ratios
+        ]
+        try:
+            build_draft_metadata(
+                positions=positions,
+                seq_lens=ctx.live_seq_lens,
+                final_lens=ctx.final_seq_lens,
+                req_pool=ctx.forward_batch.req_pool_indices.reshape(-1),
+                valid_from=getattr(self.token_to_kv_pool, "swa_valid_from", None),
+                floor=floor,
+                cycle_state=getattr(fm, "dsv4_cycle_state_block_table", None),
+                start_pos=fm.start_pos,
+                seqused=fm.seqused,
+                actual_kv=fm.actual_seq_lengths_kv,
+                live_mask=fm.dsv41_live_mask_buf,
+                win_indices=fm.dsv41_win_sparse_indices,
+                win_lengths=fm.dsv41_win_topk_length,
+                cmp_lengths=[
+                    getattr(fm, f"dsv41_cmp_topk_length_c{ratio}") for ratio in ratios
+                ],
+                ratios=ratios,
+                sparse_indices=fm.ori_sparse_indices,
+                sparse_lengths=fm.ori_topk_length,
+                swa_loc=fm.swa_loc,
+                page_table=self.graph_metadata["swa_page_table"],
+                raw_rows=raw_bs * w,
+                raw_req=raw_bs,
+                window=int(self._dsv4_sliding_window_size),
+                draft_width=w,
+                index_topk=int(self._dsv4_index_topk),
+                ring=ring,
+                ring_pages=ring // int(self.page_size),
+                page_size=int(self.page_size),
+                raw_out_loc=raw_out_loc,
+                out_loc_count=out_loc_count,
+                ratio_rows=ratio_rows,
+                sparse_physical=self._draft_uses_528b,
+            )
+            if self._draft_uses_528b:
+                # The 528B layout stores physical slots; resolve them through
+                # the page table this launch just seeded.  A separate launch
+                # keeps the seed -> gather ordering the single kernel cannot.
+                self._build_draft_flashmla_slots(
+                    fm,
+                    ctx.live_seq_lens[:raw_bs],
+                    ctx.forward_batch.req_pool_indices[:raw_bs],
+                    w,
+                )
+        except Exception:
+            if _dsv41_is_capturing():
+                raise
+            self._draft_glue_failed = True
+            logger.warning(
+                "DSV4.1 fused draft metadata glue is unavailable on this NPU; "
+                "falling back to the PyTorch chain for the rest of the process.",
+                exc_info=True,
+            )
+            return False
+        fm.dsv41_draft_glue_filled = True
+
+        if self._dsv4_has_low_ratio:
+            self._refresh_graph_dsv41_index_page_tables(fm)
+        self._refresh_graph_explicit_state_block_tables(ctx)
+        self._refresh_graph_kernel_metadata(ctx)
+        self.forward_metadata = fm
+        return True
+
     def _refresh_dsv4_graph_replay(self, ctx) -> None:
         """Replay refresh pipeline in dependency order: shared request bank
         and sequence lengths, generation page tables, mode-specific rows, then
         the shared tail. Dispatch only — the bodies live in the owning class
         or mixin."""
+        ctx.fm.dsv41_draft_glue_filled = False
+        if self._draft_metadata_glue_enabled(ctx):
+            if self._refresh_draft_metadata_glue(ctx):
+                return
         # Shared: request bank + sequence lengths/masks (both generations).
         self._refresh_cycle_state_block_table(ctx)
         self._refresh_graph_seq_metadata(ctx)

@@ -2329,6 +2329,18 @@ class Envs:
     # compressed top-k lengths with one Triton kernel each instead of the
     # maximum/arange/full/lt/where/copy chain rebuilt every decode/verify step.
     SGLANG_NPU_DSV41_FUSED_ATTN_META = EnvBool(True)
+    # DeepSeek-V4.1 DSpark draft metadata glue: build the whole draft replay
+    # metadata (window indices/lengths, compressed top-k lengths, draft sparse
+    # positions, ring slots, page-table seed and shared seq scalars) with one
+    # fused, graph-capturable Triton launch instead of the per-replay aten chain.
+    # Off by default: the Triton launch must be validated inside aclgraph
+    # capture on the target NPU before it replaces the recordable PyTorch chain.
+    SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED = EnvBool(False)
+    # DeepSeek-V4.1 DSpark commit inject (SWA ring): build the per-request ring
+    # rows and positions with one Triton launch instead of the
+    # arange/broadcast/where/mul/mod/add chain rebuilt every verify step.
+    # Off by default until validated on the target NPU.
+    SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT = EnvBool(False)
     # DeepSeek-V4.1 DSpark commit: fuse the three draft stages' RMSNorm + RoPE +
     # dead-row sink into one Triton kernel before the per-layer V4 FP8 store.
     # The eager path launches norm/rope/sink for each stage every verify step.
