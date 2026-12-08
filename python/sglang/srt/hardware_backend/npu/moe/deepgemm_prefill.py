@@ -64,10 +64,8 @@ def defer_prefill_workspace_fence():
     token = _workspace_fence.set(fence)
     try:
         yield
-    except BaseException:
-        # Do not enter a collective during rank-local error cleanup.
-        raise
-    else:
+        # Only a completed forward can safely drain a collective. A local
+        # exception jumps directly to resetting the context below.
         fence.wait()
     finally:
         _workspace_fence.reset(token)
@@ -280,11 +278,11 @@ def run_deepgemm_mega_moe(
         prescaled = rows > 0 and (
             state.topk_weights.data_ptr() == sym_buffer.topk_weights.data_ptr()
         )
-        shared_args = dict(
-            shared_l1_weights=shared.gate_up,
-            shared_l2_weights=shared.down,
-            shared_routed_post_scale=1.0 if prescaled else shared.routed_post_scale,
-        )
+        shared_args = {
+            "shared_l1_weights": shared.gate_up,
+            "shared_l2_weights": shared.down,
+            "shared_routed_post_scale": 1.0 if prescaled else shared.routed_post_scale,
+        }
 
     def run_tile(tile_input, tile_ids, tile_weights, tile_output) -> None:
         _stage_tile(tile_input, tile_ids, tile_weights, sym_buffer)
@@ -301,7 +299,8 @@ def run_deepgemm_mega_moe(
     fence = _workspace_fence.get()
     if fence is not None and fence.group is not None:
         raise RuntimeError("MegaMoE workspace is still awaiting peer completion")
-    if state.tile_count == 1 and state.tile_barrier_group is None:
+    peer_group = state.tile_barrier_group
+    if state.tile_count == 1 and peer_group is None:
         run_tile(x, state.topk_ids, state.topk_weights, output)
         return output if rows else output[:0]
 
@@ -310,7 +309,11 @@ def run_deepgemm_mega_moe(
     idle_buffers = None
     for tile_index in range(state.tile_count):
         start = tile_index * tile_rows
-        if start < rows:
+        if tile_index == 0 and rows <= tile_rows:
+            # The first tile covers the entire local input, even when another
+            # rank requires more tiles. Keep x's identity for MXFP8 handoff.
+            run_tile(x, state.topk_ids, state.topk_weights, output)
+        elif start < rows:
             tile = slice(start, start + tile_rows)
             run_tile(
                 x[tile],
@@ -337,8 +340,8 @@ def run_deepgemm_mega_moe(
         # Intermediate tiles reuse the workspace immediately. The last tile
         # can defer its fence because the next layer starts with attention.
         if fence is not None and tile_index + 1 == state.tile_count:
-            fence.record(stream, state.tile_barrier_group)
+            fence.record(stream, peer_group)
         else:
             stream.synchronize()
-            dist.barrier(group=state.tile_barrier_group)
+            dist.barrier(group=peer_group)
     return output if rows else output[:0]

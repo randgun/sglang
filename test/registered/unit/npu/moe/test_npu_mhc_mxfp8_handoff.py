@@ -277,6 +277,58 @@ class TestStageTileSkipsStagedRows(_HandoffOn):
         self.assertTrue(sym_buffer.topk_idx[:_ROWS].eq(1).any(dim=1).all())
         self.assertTrue(sym_buffer.topk_weights[:_ROWS].eq(0.5).all())
 
+    def test_short_rank_keeps_its_handoff_when_a_peer_needs_another_tile(self):
+        x = torch.zeros(_ROWS, _HIDDEN, dtype=torch.bfloat16)
+        sym_buffer = _symmetric_buffer(rows=_ROWS)
+        staged = mxfp8_handoff.mega_moe_destination(_moe(sym_buffer), _ROWS)
+        self.assertIsNotNone(staged)
+        mxfp8_handoff.stage(x, staged)
+        _fill_fp8(staged.x_fp8, 9)
+        layer = SimpleNamespace(
+            w13_weight=None,
+            w13_weight_scale_inv=None,
+            w2_weight=None,
+            w2_weight_scale_inv=None,
+        )
+        config = SimpleNamespace(layer=layer, hidden_size=_HIDDEN, swiglu_limit=None)
+        group = object()
+        state = SimpleNamespace(
+            tile_count=2,
+            tile_barrier_group=group,
+            buffer_capacity=_ROWS,
+            topk_ids=torch.tensor([[1, 2]] * _ROWS, dtype=torch.int32),
+            topk_weights=torch.full((_ROWS, 2), 0.5),
+            low_latency=False,
+        )
+        calls = []
+
+        def launch(out, _up, _down, buffer, **kwargs):
+            calls.append((len(out), buffer.x.view(torch.uint8)[0, 0].item()))
+
+        stream = SimpleNamespace(synchronize=lambda: None)
+        npu = SimpleNamespace(current_stream=lambda _device: stream)
+        vendor = SimpleNamespace(fp8_fp4_mega_moe=launch)
+        with (
+            patch.object(deepgemm_prefill, "get_deepgemm_ascend", return_value=vendor),
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(deepgemm_prefill.dist, "barrier") as barrier,
+            patch.object(
+                torch.ops.npu,
+                "npu_dynamic_mx_quant",
+                create=True,
+                side_effect=AssertionError("the first tile lost the MXFP8 handoff"),
+            ),
+        ):
+            result = deepgemm_prefill.run_deepgemm_mega_moe(
+                x, config, state, sym_buffer
+            )
+
+        self.assertEqual(result.shape, x.shape)
+        self.assertEqual(calls, [(_ROWS, 9), (1, 0)])
+        self.assertEqual(
+            [call.kwargs["group"] for call in barrier.call_args_list], [group, group]
+        )
+
     def test_unstaged_rows_still_quantize_into_the_buffer(self):
         # Every miss -- no producer, another buffer's handoff -- must keep the
         # ordinary path; a silent skip would feed MegaMoE stale bytes.
