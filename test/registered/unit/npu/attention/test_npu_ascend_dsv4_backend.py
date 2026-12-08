@@ -8,11 +8,10 @@ import unittest
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import torch
-
 # Loaded before the torch_npu mock below: importing transformers runs
 # accelerate's find_spec("torch_npu"), which fails on a mock without __spec__.
 import sglang.srt.hf_transformers  # noqa: F401
+import torch
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=4, suite="extra-a-test-npu")
@@ -49,7 +48,7 @@ for mod in (
         continue
     try:
         __import__(mod)
-    except Exception:
+    except Exception:  # noqa: BLE001
         sys.modules[mod] = MagicMock()
 
 # Stub deepseek_v2._is_hip to avoid importing the heavy model.
@@ -200,53 +199,53 @@ class TestVerifyCompressPositions(unittest.TestCase):
     def test_device_path_matches_reference_across_boundaries_and_padding(self):
         cases = (
             # Existing C4 and C128 boundary examples.
-            dict(
-                positions=[7, 8, 9, 10, 11, 12],
-                live_seq_lens=[7, 10],
-                n_draft=3,
-                ratio=4,
-                dst_size=4,
-            ),
-            dict(
-                positions=[126, 127, 128],
-                live_seq_lens=[126],
-                n_draft=3,
-                ratio=128,
-                dst_size=2,
-            ),
+            {
+                "positions": [7, 8, 9, 10, 11, 12],
+                "live_seq_lens": [7, 10],
+                "n_draft": 3,
+                "ratio": 4,
+                "dst_size": 4,
+            },
+            {
+                "positions": [126, 127, 128],
+                "live_seq_lens": [126],
+                "n_draft": 3,
+                "ratio": 128,
+                "dst_size": 2,
+            },
             # A zero-length graph-padding row may appear before a live row.
-            dict(
-                positions=[0, 0, 0, 10, 11, 12],
-                live_seq_lens=[0, 10],
-                n_draft=3,
-                ratio=4,
-                dst_size=4,
-            ),
+            {
+                "positions": [0, 0, 0, 10, 11, 12],
+                "live_seq_lens": [0, 10],
+                "n_draft": 3,
+                "ratio": 4,
+                "dst_size": 4,
+            },
             # More than one boundary per request and destination truncation.
-            dict(
-                positions=list(range(2, 11)) + list(range(7, 16)),
-                live_seq_lens=[2, 7],
-                n_draft=9,
-                ratio=4,
-                dst_size=3,
-            ),
+            {
+                "positions": list(range(2, 11)) + list(range(7, 16)),
+                "live_seq_lens": [2, 7],
+                "n_draft": 9,
+                "ratio": 4,
+                "dst_size": 3,
+            },
             # Preserve values from a non-linear tree position array rather than
             # reconstructing them arithmetically from sequence lengths.
-            dict(
-                positions=[50, 90, 51, 52, 70, 71, 120, 72],
-                live_seq_lens=[3, 126],
-                n_draft=4,
-                ratio=4,
-                dst_size=4,
-            ),
+            {
+                "positions": [50, 90, 51, 52, 70, 71, 120, 72],
+                "live_seq_lens": [3, 126],
+                "n_draft": 4,
+                "ratio": 4,
+                "dst_size": 4,
+            },
             # Long-context C128 boundaries around 128K.
-            dict(
-                positions=[131070, 131071, 131072, 131073],
-                live_seq_lens=[131070],
-                n_draft=4,
-                ratio=128,
-                dst_size=2,
-            ),
+            {
+                "positions": [131070, 131071, 131072, 131073],
+                "live_seq_lens": [131070],
+                "n_draft": 4,
+                "ratio": 128,
+                "dst_size": 2,
+            },
         )
         for case in cases:
             with self.subTest(case=case):
@@ -771,11 +770,16 @@ class TestSparseAttentionMetadata(unittest.TestCase):
                     _dsv4_sliding_window_size=128,
                     _kernel_metadata_from_parts=build,
                 )
-                with patch.object(
-                    torch, "npu", SimpleNamespace(synchronize=synchronize), create=True
+                with (
+                    patch.object(
+                        torch,
+                        "npu",
+                        SimpleNamespace(synchronize=synchronize),
+                        create=True,
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "prewarm failed"),
                 ):
-                    with self.assertRaisesRegex(RuntimeError, "prewarm failed"):
-                        prewarm_dsv4_aicpu(backend, "cpu")
+                    prewarm_dsv4_aicpu(backend, "cpu")
                 self.assertIs(backend.forward_metadata, previous_metadata)
 
     def test_device_metadata_receives_sequence_lengths(self):
@@ -845,6 +849,7 @@ class TestSparseAttentionMetadata(unittest.TestCase):
             backend._dsv4_head_dim = 512
             backend._dsv4_has_c4 = False
             backend._dsv4_has_c128 = False
+            backend._dsv4_is_v41_model = False
             backend.token_to_kv_pool = SimpleNamespace(swa_valid_from=None)
 
             forward_batch = SimpleNamespace(
@@ -1114,14 +1119,6 @@ class TestMirrorlessReplayWidthHint(unittest.TestCase):
     _PAGE = 128
     _WIDTH = 64  # captured block-table width, in pages
 
-    @staticmethod
-    def _verify_mode():
-        mode = MagicMock()
-        mode.is_target_verify.return_value = True
-        mode.is_draft_extend_v2.return_value = False
-        mode.is_idle.return_value = False
-        return mode
-
     def _replay_backend(self):
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
         backend.page_size = self._PAGE
@@ -1130,42 +1127,56 @@ class TestMirrorlessReplayWidthHint(unittest.TestCase):
         backend._dsv4_graph_tokens_per_req = 8
         backend._is_dspark_algorithm = False
         backend._is_dspark_draft_worker = False
+        backend._dsv4_is_v41_model = False
         backend.graph_metadata = {
             "block_tables": torch.zeros((2, self._WIDTH), dtype=torch.int32)
         }
         return backend
 
-    def _replay_batch(self, hint):
-        seq_lens = torch.tensor([300, 660], dtype=torch.int32)
-        return SimpleNamespace(
-            forward_mode=self._verify_mode(),
-            batch_size=2,
-            num_padding=0,
-            spec_info=None,
-            seq_lens=seq_lens,
-            seq_lens_cpu=None,  # mirrorless
-            req_pool_indices=torch.tensor([0, 1]),
-            out_cache_loc=torch.zeros(16, dtype=torch.int64),
-            max_seq_len_host=hint,
-        )
-
-    def test_replay_ctx_caps_compress_width_at_hint(self):
+    def _compress_width_override(self, hint):
+        # Since the mirrorless-replay refactor the compress width is planned
+        # in _refresh_v4_compress_page_tables; capture the width override it
+        # passes to the compress-locs builder.
         backend = self._replay_backend()
-        ctx = backend._build_dsv4_graph_replay_ctx(self._replay_batch(hint=300))
+        backend.token_to_kv_pool = SimpleNamespace()
+        backend.req_to_token = None
+        backend.req_to_token_pool = None
+        captured = {}
+
+        def capture(**kw):
+            captured["override"] = kw["seq_lens_max_override"]
+            return {}
+
+        backend._compute_compress_locs = capture
+        ctx = SimpleNamespace(
+            v4=object(),
+            graph_mode=SimpleNamespace(is_target_verify=lambda: True),
+            is_idle_replay=False,
+            final_seq_lens=None,
+            live_seq_lens=None,
+            mirrorless=True,
+            bs=2,
+            device="cpu",
+            fm=SimpleNamespace(),
+            forward_batch=SimpleNamespace(
+                req_pool_indices=torch.tensor([0, 1]),
+                out_cache_loc=torch.zeros(4, dtype=torch.int64),
+                max_seq_len_host=hint,
+            ),
+        )
+        backend._refresh_v4_compress_page_tables(ctx)
+        return captured["override"]
+
+    def test_mirrorless_refresh_caps_compress_width_at_hint(self):
         # hint 300 -> ceil(300/128)+1 = 4 pages of slack -> 512 tokens, well
         # under the captured 64-page width.
-        self.assertTrue(ctx.mirrorless)
-        self.assertEqual(ctx.compress_seq_lens_max, 4 * self._PAGE)
+        self.assertEqual(self._compress_width_override(300), 4 * self._PAGE)
 
-    def test_replay_ctx_caps_compress_width_at_captured_width(self):
-        backend = self._replay_backend()
-        ctx = backend._build_dsv4_graph_replay_ctx(self._replay_batch(hint=None))
-        self.assertEqual(ctx.compress_seq_lens_max, self._WIDTH * self._PAGE)
+    def test_mirrorless_refresh_without_hint_takes_the_captured_width(self):
+        self.assertEqual(self._compress_width_override(None), self._WIDTH * self._PAGE)
 
-    def test_replay_ctx_hint_above_captured_width_never_overshoots(self):
-        backend = self._replay_backend()
-        ctx = backend._build_dsv4_graph_replay_ctx(self._replay_batch(hint=10**9))
-        self.assertEqual(ctx.compress_seq_lens_max, self._WIDTH * self._PAGE)
+    def test_mirrorless_refresh_hint_above_captured_width_never_overshoots(self):
+        self.assertEqual(self._compress_width_override(10**9), self._WIDTH * self._PAGE)
 
     def _swa_refresh_copied_width(self, hint):
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
@@ -1185,6 +1196,9 @@ class TestMirrorlessReplayWidthHint(unittest.TestCase):
             fm=fm,
             mirrorless=True,
             bs=2,
+            # No CPU mirror width on a mirrorless replay: the scheduler's
+            # max_seq_len_host hint below bounds the copy width.
+            final_max_len=None,
             forward_batch=SimpleNamespace(
                 max_seq_len_host=hint,
                 out_cache_loc=torch.zeros(4, dtype=torch.int64),

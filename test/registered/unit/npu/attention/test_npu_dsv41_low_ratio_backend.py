@@ -13,7 +13,6 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
-
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -62,7 +61,7 @@ for mod in (
         continue
     try:
         __import__(mod)
-    except Exception:
+    except Exception:  # noqa: BLE001
         sys.modules[mod] = MagicMock()
 
 # Stub deepseek_v2._is_hip to avoid importing the heavy model.
@@ -953,7 +952,7 @@ class TestWindowIndices(unittest.TestCase):
                 page_size=4,
                 sliding_window=8,
                 device=torch.device("cpu"),
-                graph_metadata=lambda: {},
+                graph_metadata=dict,
                 graph_tokens_per_req=3,
             )
             for mode, width in (
@@ -1666,7 +1665,7 @@ class TestCompressedRowIdentity(unittest.TestCase):
             for full_page, phys in enumerate(table[0].tolist()):
                 for row_in_page in range(page_size):
                     positions.append(full_page * page_size + row_in_page)
-                    out_loc.append((phys * page_size + row_in_page))
+                    out_loc.append(phys * page_size + row_in_page)
             backend._build_dsv41_ratio_metadata(
                 _batch(
                     positions=positions,
@@ -1807,9 +1806,11 @@ class TestLowRatioCompressGuards(unittest.TestCase):
             layer_id=2,
             compressor=SimpleNamespace(use_fused_gate=True),
         )
-        with patch.object(dsv4_backend, "is_npu_arch35", return_value=True):
-            with self.assertRaises(AssertionError):
-                backend._low_ratio_compress(layer, torch.zeros(1, 8), None, None)
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=True),
+            self.assertRaises(AssertionError),
+        ):
+            backend._low_ratio_compress(layer, torch.zeros(1, 8), None, None)
 
 
 class TestEagerGraphMetadataParity(unittest.TestCase):
@@ -1940,6 +1941,8 @@ class TestVerifyGraphGuards(unittest.TestCase):
         )
         ctx = SimpleNamespace(
             fm=backend.forward_metadata,
+            # V4.1 backends own no V4 compress side.
+            v4=None,
             bs=1,
             has_compress=False,
             is_idle_replay=is_idle,
@@ -2002,9 +2005,11 @@ class TestVerifyGraphGuards(unittest.TestCase):
         # Match the env-var name, not "DSpark": both raises mention DSpark, so
         # only this pins the mode check as the one that fired.
         for mode in (RaggedVerifyMode.CAP_ACCEPT, RaggedVerifyMode.COMPACT):
-            with self.subTest(mode=mode):
-                with self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE"):
-                    self._gate(mode=mode, is_dspark=True)
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE"),
+            ):
+                self._gate(mode=mode, is_dspark=True)
 
     def test_no_spec_decoding_is_not_gated(self):
         # The constraints are about speculative decoding; a decode-only V4.1 run
@@ -2060,8 +2065,40 @@ class TestV41PoolWritePath(unittest.TestCase):
             )
         return recorder
 
+    def test_packed_kv_dispatches_by_layout(self):
+        """The packed writer routes each V4.1 side to its native writer."""
+        calls = []
+        pool = SimpleNamespace(
+            qk_nope_head_dim=448,
+            qk_rope_head_dim=64,
+            _write_dsv41_e8m0_kv=lambda **kw: calls.append(("e8m0", kw)),
+            _write_dsv41_fp4_kv=lambda **kw: calls.append(("fp4", kw)),
+        )
+        cache = torch.zeros(1, 1, 512, dtype=torch.bfloat16)
+        loc = torch.tensor([[0]], dtype=torch.int64)
+        DSV4NPUTokenToKVPool._write_dsv41_packed_kv(
+            pool,
+            buf=torch.zeros(1, 1, 528, dtype=torch.uint8),
+            loc=loc,
+            cache=cache,
+            layout=NPUDSV4KVLayout.V41_SWA_FP8,
+        )
+        DSV4NPUTokenToKVPool._write_dsv41_packed_kv(
+            pool,
+            buf=torch.zeros(1, 1, 288, dtype=torch.uint8),
+            loc=loc,
+            cache=cache,
+            layout=NPUDSV4KVLayout.V41_CMP_FP4,
+        )
+        self.assertEqual([kind for kind, _ in calls], ["e8m0", "fp4"])
+        # The dispatcher casts and flattens the cache rows once for both.
+        kw = calls[0][1]
+        self.assertEqual(tuple(kw["cache_2d"].shape), (1, 512))
+        self.assertEqual(kw["cache_2d"].dtype, torch.bfloat16)
+        self.assertEqual(kw["slot_mapping"].tolist(), [0])
+
     def test_window_row_compacts_the_epilog_output_into_528b_rows(self):
-        buf = torch.full((2, 4, 1, 528, ), 9, dtype=torch.uint8)
+        buf = torch.full((2, 4, 1, 528), 9, dtype=torch.uint8)
         recorder = self._write(
             buf=buf,
             loc=torch.tensor([[0, 1], [2, 3]], dtype=torch.int64),
@@ -2086,10 +2123,12 @@ class TestV41PoolWritePath(unittest.TestCase):
                 "x_scale": 1.0,
             },
         )
-        # Compacted rows: 512 payload bytes + the scale words' exponent bytes.
+        # Compacted rows: 512 payload bytes + the scale words' exponent bytes;
+        # only the slot-mapped rows are touched, the rest keep their content.
         flat = buf.view(-1, 528)
-        self.assertTrue((flat[:, :512] == 7).all())
-        self.assertTrue((flat[:, 512:] == (0x3F80 >> 7)).all())
+        self.assertTrue((flat[:4, :512] == 7).all())
+        self.assertTrue((flat[:4, 512:] == (0x3F80 >> 7)).all())
+        self.assertTrue((flat[4:, :512] == 9).all())
 
     def test_compressed_row_goes_to_the_flashmla_store(self):
         store = MagicMock()
@@ -2224,7 +2263,7 @@ class TestV41PoolWriteDispatch(unittest.TestCase):
                 pool._window_kv_layout = lambda: NPUDSV4KVLayout.V41_BF16
                 if storage == "workspace":
                     pool.request_window = SimpleNamespace(
-                        buffer=lambda layer_id: rows,
+                        buffer=lambda layer_id, _rows=rows: _rows,
                     )
                 cache = torch.tensor([[3] * 4, [9] * 4], dtype=torch.bfloat16)
                 rope = dsv4_backend.Dsv4NpuRoPE
@@ -2489,11 +2528,14 @@ class TestQliKvLens(unittest.TestCase):
         ):
             self.assertEqual(backend._dsv41_qli_kv_lens(batch).tolist(), [7])
 
-    def test_verify_prefers_the_final_cpu_mirror(self):
+    def test_verify_ignores_the_stale_cpu_mirror(self):
         backend = _low_ratio_backend()
         backend.forward_metadata = SimpleNamespace(
-            seq_lens_cpu_int=torch.tensor([9], dtype=torch.int32),
-            actual_seq_lengths_kv=torch.tensor([3], dtype=torch.int32),
+            # The metadata chain must not depend on the host mirror (it is
+            # stale under graph replay): the graph-refreshed device buffer
+            # written by the seq refresh is the only final-length source.
+            seq_lens_cpu_int=torch.tensor([3], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([9], dtype=torch.int32),
         )
         batch = SimpleNamespace(
             seq_lens=torch.tensor([6], dtype=torch.int32),
@@ -2526,6 +2568,9 @@ class TestQliKvLens(unittest.TestCase):
 
         backend.forward_metadata = SimpleNamespace(
             actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
+            # Final lengths the seq refresh wrote into the captured device
+            # buffer; the CPU mirror must not be read.
+            actual_seq_lengths_kv=torch.tensor([9, 8], dtype=torch.int32),
             seq_lens_cpu_int=torch.tensor([9, 8], dtype=torch.int32),
             kernel_metadata={},
         )

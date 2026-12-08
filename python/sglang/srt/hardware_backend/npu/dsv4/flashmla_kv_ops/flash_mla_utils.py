@@ -41,7 +41,18 @@ def convert_kv_index_ref(
     context_lens: torch.Tensor,
     block_tables: torch.Tensor,
 ) -> torch.Tensor:
-    """PyTorch reference for :func:`convert_kv_index`."""
+    """PyTorch reference for :func:`convert_kv_index`.
+
+    Caution: ``topk_idxs`` must not contain ``-1`` padding when this runs on
+    NPU. The floor-div turns ``-1`` into ``-1 // block_size == -1`` and the
+    ``gather`` then indexes ``block_tables`` out of bounds: on CPU this raises
+    cleanly ("index -1 is out of bounds"), but on NPU it surfaces as an
+    asynchronous aivec-341 VEC UB OOB device fault, often reported at a later,
+    unrelated op's H2D copy. Callers must clamp first (``topk_idxs.clamp_min(0)``);
+    the ``valid`` mask rewrites the padded lanes back to ``-1`` below, so
+    clamping is semantics-preserving. The tilelang kernel
+    (:func:`convert_kv_index`) is safe by itself -- it masks on ``context_lens``.
+    """
     b, s, k = topk_idxs.shape
     logical_block = torch.div(topk_idxs, block_size, rounding_mode="floor")
     physical_block = block_tables.gather(1, logical_block.reshape(b, s * k).long()).reshape_as(topk_idxs)

@@ -517,9 +517,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     def _window_kv_layout(self):
         """Row format of the non-compressed (full/swa/window) pools.
 
-        A draft worker stays on the V4 row format: its forward runs the V4
-        sparse-attention op even when the target is V4.1. ``_build_dsv4_kv_pool``
-        pins that through ``npu_window_generation``.
+        A draft worker's rows follow the attention body that reads them: the
+        A3 DSpark draft runs the V4 sparse-attention op, so
+        ``_build_dsv4_kv_pool`` pins its generation to ``v4``; the arch35
+        DSpark draft runs the FlashMLA decode API and is pinned ``v41``
+        (528B V41_SWA_FP8 rows) by the configurator instead.
         """
         if self._is_v41_model():
             if not is_npu_arch35():

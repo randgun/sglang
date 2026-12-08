@@ -299,3 +299,77 @@ def dsv41_flashmla_mega_decode(
         out_fp8.view(torch.int8).masked_fill_(dead[:, None, None], 0)
         out_sf.masked_fill_(dead[:, None, None], 0)
     return out_fp8, out_sf
+
+
+def dsv41_flashmla_mega_prefill(
+    q: torch.Tensor,
+    *,
+    kv: torch.Tensor,
+    kv_index: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    sinks: Optional[torch.Tensor],
+    softmax_scale: float,
+    dead_rows: Optional[torch.Tensor] = None,
+    head_dim_v: int = 512,
+    n_wv_group: int = 8,
+    enable_q_norm: bool = False,
+    rms_norm_eps: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Q-norm + Q-RoPE + sparse prefill attention + O-RoPE + O FP8 cast.
+
+    Returns the per-32 quantized attention output ``(out_fp8, out_sf)`` in the
+    Ascend DeepGEMM layout, ready for ``v41f_wv_o_proj`` and ``fp8_einsum``.
+    ``q`` is the raw (un-roped) q_b output; on Ascend FlashMLA does not require
+    the CUDA ``permute_q_b_proj`` layout.
+
+    Args mirror :func:`dsv41_flashmla_sparse_prefill` for the attention side
+    and :func:`dsv41_flashmla_mega_decode` for the norm/rope/cast side:
+    ``kv`` is the gathered BF16 buffer, ``kv_index`` is [t, W+K] with -1 holes
+    (padded to a multiple of 64 here -- the fused kernel's B_TOPK, vs the bare
+    sparse kernel's 128 -- and viewed to the kernel's [t, 1, topk]).
+    ``dead_rows`` zeroes rows that attend to nothing: the kernel zeroes their
+    fp8 payload but leaves the scale factors stale (unlike its decode entry
+    point), and a garbage ue8m0 byte turns the zero payload into NaN in the
+    projection.
+
+    The kernel's out_sf comes back as int16 [t, n_wv_group, 64] (two ue8m0
+    bytes per int16, MN-major) in the layout fp8_einsum consumes; both
+    consumers take it as-is.
+    """
+    from flash_mla import fused_norm_rope_attn_rope_cast as _mega
+
+    padding = (-kv_index.shape[1]) % 64
+    if padding:
+        kv_index = torch.nn.functional.pad(kv_index, (0, padding), value=-1)
+    out_fp8, out_sf, _max_logits, _lse = _mega.prefill(
+        enable_q_norm=enable_q_norm,
+        rms_norm_eps=rms_norm_eps,
+        token_positions=positions.reshape(-1).to(torch.int32),
+        is_rope_neox_style=False,
+        rope_dim=64,
+        cos_sin_cache=cos_sin_cache,
+        n_wv_group=n_wv_group,
+        num_per_channels=32,
+        use_tma_aligned_col_major_sf=True,
+        round_sf=True,
+        use_packed_ue8m0=True,
+        q=q,
+        kv=kv,
+        indices=kv_index.unsqueeze(1).contiguous(),
+        sm_scale=softmax_scale,
+        d_v=head_dim_v,
+        attn_sink=sinks,
+        topk_length=None,  # -1 hole semantics; holes are scattered, not prefix-valid
+    )
+    if dead_rows is not None:
+        dead = dead_rows.reshape(-1)
+        # Device-only mask: no host sync (an all-False fill is a cheap no-op
+        # kernel), so this stays safe under prefill-graph capture. The kernel
+        # zeroes the fp8 payload of empty rows but leaves their scale factors
+        # stale; a garbage ue8m0 byte turns the zero payload into NaN in the
+        # projection. Zero both (int8 view of fp8: bit pattern 0 is +0.0
+        # either way).
+        out_fp8.view(torch.int8).masked_fill_(dead[:, None, None], 0)
+        out_sf.masked_fill_(dead[:, None, None], 0)
+    return out_fp8, out_sf
