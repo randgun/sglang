@@ -4033,12 +4033,15 @@ class MQALayer(MqaAttentionBase):
             fused_inv_rope_mxfp8_quant,
         )
 
-        if can_use_inv_rope_mxfp8_quant(
-            o,
-            positions,
-            self.freqs_cis,
-            n_groups=self.n_local_groups,
-            qk_nope_dim=self.qk_nope_head_dim,
+        if (
+            forward_batch.forward_mode.is_extend_without_speculative()
+            and can_use_inv_rope_mxfp8_quant(
+                o,
+                positions,
+                self.freqs_cis,
+                n_groups=self.n_local_groups,
+                qk_nope_dim=self.qk_nope_head_dim,
+            )
         ):
             if not getattr(type(self), "_npu_fused_inv_rope_mxfp8_logged", False):
                 type(self)._npu_fused_inv_rope_mxfp8_logged = True
