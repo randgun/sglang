@@ -21,6 +21,7 @@ def capture_verify_replay(config, batch_size, overlap):
     window = config["sliding_window"]
     rows = batch_size * width
     backend = object.__new__(DeepseekV4AscendAttnBackend)
+    backend.token_to_kv_pool = SimpleNamespace(has_mqa_index_cache=lambda ratio: False)
     backend._dsv4_compress_ratios = config["compress_ratios"]
     backend._dsv4_unique_compress_ratios = sorted(set(config["compress_ratios"]))
     backend._dsv41_index_source_layers = config["index_source_layer_ids"]

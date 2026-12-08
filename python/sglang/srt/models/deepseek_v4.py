@@ -5493,7 +5493,7 @@ class DeepseekV4Model(nn.Module):
             if _is_npu and forward_batch.forward_mode.is_target_verify():
                 attn_backend = get_attn_backend()
                 if getattr(
-                    attn_backend.forward_metadata,
+                    getattr(attn_backend, "forward_metadata", None),
                     "dsv41_verify_metadata_multi_stream",
                     False,
                 ):

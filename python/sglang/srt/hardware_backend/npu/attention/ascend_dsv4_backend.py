@@ -2131,10 +2131,10 @@ class LowRatioCompressAscendBackendMixin:
                 f"DeepSeek-V4.1 QLI for layer {layer.layer_id} has no {key}; the "
                 "kernel-metadata builder must run before the source layers."
             )
+        self.join_verify_index_metadata()
         seqused_k, cmp_residual_k = self._dsv41_index_input_lengths(
             forward_batch, ratio, with_residual=True
         )
-        self.join_verify_index_metadata()
         result = _ds41_ops().quant_lightning_indexer_dsl(
             q=q_packed,
             k=k,
@@ -2237,10 +2237,10 @@ class LowRatioCompressAscendBackendMixin:
             )
         topk = self._dsv4_index_topk
         pool = self.token_to_kv_pool
+        self.join_verify_index_metadata()
         seqused_k, _ = self._dsv41_index_input_lengths(
             forward_batch, ratio, with_residual=False
         )
-        self.join_verify_index_metadata()
         indices, _ = _ds41_ops().quant_sparse_lightning_indexer_dsl(
             q=q_packed,
             k=pool.get_index_k(layer.layer_id),
@@ -5049,7 +5049,7 @@ class DeepseekV4AscendAttnBackend(
                 fm.dsv41_verify_metadata_events = (None, index_ready)
 
     def join_verify_index_metadata(self) -> None:
-        """Wait for the index page and dispatch tables, or close an unused fork."""
+        """Join index preparation once, before consumption or at forward exit."""
         fm = self.forward_metadata
         events = getattr(fm, "dsv41_verify_metadata_events", None)
         if events is not None:
