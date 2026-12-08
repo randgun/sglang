@@ -17,6 +17,7 @@ import mmap
 import os
 import re
 import time
+from bisect import bisect_left, bisect_right
 from typing import Optional, Protocol
 
 import msgspec
@@ -1259,6 +1260,41 @@ def shard_range(
     )
 
 
+def _engram_split_column_routes(
+    column_bounds: tuple[int, ...], tp_size: int
+) -> tuple[list[int], list[list[int]]]:
+    """Map each owner's request slots to the columns they cover.
+
+    Each shard intersects a contiguous range of columns. Pad the owner-major
+    send schedule to the same number of slots per peer for both AllToAll calls.
+    The inverse map tells the requester which replies to read for each column.
+    """
+    num_columns = len(column_bounds) - 1
+    num_embeddings = column_bounds[-1]
+    columns_by_rank = []
+    for rank in range(tp_size):
+        lo, hi = shard_range(num_embeddings, column_bounds, rank, tp_size)
+        start = bisect_right(column_bounds, lo) - 1
+        stop = bisect_left(column_bounds, hi) if lo < hi else start
+        columns_by_rank.append(range(start, stop))
+
+    slots_per_rank = max(map(len, columns_by_rank))
+    sentinel_slot = tp_size * slots_per_rank
+    send_columns = []
+    reply_slots = [[] for _ in range(num_columns)]
+    for rank, columns in enumerate(columns_by_rank):
+        for slot, column in enumerate(columns):
+            send_columns.append(column)
+            reply_slots[column].append(rank * slots_per_rank + slot)
+        # These slots keep the HCCL split sizes equal. Their replies are ignored.
+        send_columns.extend([0] * (slots_per_rank - len(columns)))
+
+    max_owners = max(map(len, reply_slots))
+    for slots in reply_slots:
+        slots.extend([sentinel_slot] * (max_owners - len(slots)))
+    return send_columns, reply_slots
+
+
 def _table_dtype(mxfp4: bool) -> torch.dtype:
     # torch has no 4-bit dtype: MXFP4 rows are raw bytes.
     return torch.uint8 if mxfp4 else torch.float8_e4m3fn
@@ -1310,9 +1346,9 @@ class EngramTableBackend(Protocol):
         """indices [..., n_hash_cols] -> bf16 [..., n_hash_cols, head_dim]."""
 
 
-def _engram_column_exchange_phase(
+def _engram_column_exchange_phases(
     config: EngramConfig, columns_per_rank: Optional[int]
-) -> Optional[str]:
+) -> tuple[str, ...]:
     # ALL_REDUCE is the configured lookup; eligible batches can route IDs to
     # column owners instead. Other batches still need the configured fallback.
     prefill = envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.get()
@@ -1322,37 +1358,40 @@ def _engram_column_exchange_phase(
         or config.placement != EngramPlacement.GPU
         or config.replication != EngramReplication.NONE
         or config.lookup != EngramLookup.ALL_REDUCE
-        or not columns_per_rank
         or envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
     ):
-        return None
+        return ()
 
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
     if not is_npu_arch35():
-        return None
+        return ()
 
     parallel, disagg, execution = get_parallel(), get_disagg(), get_exec()
     if not (
-        parallel.nnodes == 1
-        and parallel.tp_size == parallel.attn_dp_size == 8
+        parallel.tp_size == parallel.attn_dp_size
+        and parallel.tp_size > 1
         and parallel.attn_cp_size == 1
         and not disagg.enable_pd_role_switch
         and not execution.overlap.enable_single_batch_overlap
         and not execution.overlap.enable_two_batch_overlap
     ):
-        return None
-    if decode and disagg.disaggregation_mode == "decode":
-        return "decode"
+        return ()
+    phases = []
     if (
         prefill
+        and columns_per_rank is not None
+        and parallel.nnodes == 1
+        and parallel.tp_size == 8
         # Unified eager prefill uses the same TP-wide per-batch guards.
         and disagg.disaggregation_mode in ("prefill", "null")
         and get_spec().speculative_algorithm is None
         and execution.graph.cuda_graph_config.prefill.backend == Backend.DISABLED
     ):
-        return "prefill"
-    return None
+        phases.append("prefill")
+    if decode and disagg.disaggregation_mode in ("decode", "null"):
+        phases.append("decode")
+    return tuple(phases)
 
 
 class EngramEmbedding(nn.Module):
@@ -1387,8 +1426,8 @@ class EngramEmbedding(nn.Module):
         self.tp_size = get_parallel().tp_size
         self.host_table: Optional[_HostTable] = None
         self._offload_backend: Optional[EngramTableBackend] = None
-        self._column_exchange_phase: Optional[str] = None
-        self._log_first_column_exchange = False
+        self._column_exchange_phases: tuple[str, ...] = ()
+        self._unlogged_column_exchange_phases: set[str] = set()
         # Engram.forward reads it before every lookup; the offload route never
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
@@ -1432,14 +1471,25 @@ class EngramEmbedding(nn.Module):
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
-        self._column_exchange_phase = _engram_column_exchange_phase(
+        self._column_exchange_phases = _engram_column_exchange_phases(
             config, self._cols_per_rank
         )
-        self._log_first_column_exchange = (
-            self._column_exchange_phase is not None
-            and tp_rank == 0
-            and (layout is None or layer_id == layout.layer_ids[0])
-        )
+        if "decode" in self._column_exchange_phases and self._cols_per_rank is None:
+            send_columns, reply_slots = _engram_split_column_routes(
+                column_bounds, self.tp_size
+            )
+            self.register_buffer(
+                "_column_send_indices",
+                torch.tensor(send_columns, dtype=torch.long),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_column_reply_slots",
+                torch.tensor(reply_slots, dtype=torch.int32),
+                persistent=False,
+            )
+        if tp_rank == 0 and (layout is None or layer_id == layout.layer_ids[0]):
+            self._unlogged_column_exchange_phases.update(self._column_exchange_phases)
         if config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
@@ -1792,20 +1842,23 @@ class EngramEmbedding(nn.Module):
     ) -> torch.Tensor:
         """Look up the DP ranks' indices in the TP-sharded table."""
         assert forward_batch is not None, "the DP engram lookup needs the batch"
-        if self._column_exchange_phase is not None and (
+        if self._column_exchange_phases and (
             rows := self._dp_column_exchange_rows(forward_batch)
         ):
             out = self._dp_column_exchange_lookup(indices, rows)
-            if self._log_first_column_exchange:
-                logger.info(
-                    "Engram %s column exchange selected for %s (%d rows/rank)",
-                    self._column_exchange_phase.capitalize(),
-                    "a graph bucket"
-                    if forward_batch.global_num_tokens_padded_cpu is None
-                    else "an eager batch",
-                    rows,
-                )
-                self._log_first_column_exchange = False
+            if self._unlogged_column_exchange_phases:
+                phase = "prefill" if forward_batch.is_extend_in_batch else "decode"
+                if phase in self._unlogged_column_exchange_phases:
+                    logger.info(
+                        "Engram %s column exchange selected for %s (%d rows/rank, %s columns)",
+                        phase.capitalize(),
+                        "a graph bucket"
+                        if forward_batch.global_num_tokens_padded_cpu is None
+                        else "an eager batch",
+                        rows,
+                        "split" if self._cols_per_rank is None else "whole",
+                    )
+                    self._unlogged_column_exchange_phases.remove(phase)
             return out.view(*indices.shape, self.dim)
 
         exchanges = (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL)
@@ -1833,16 +1886,16 @@ class EngramEmbedding(nn.Module):
 
         live_rows = forward_batch.original_global_num_tokens_cpu
         padded_rows = forward_batch.global_num_tokens_padded_cpu
-        if self._column_exchange_phase == "prefill":
+        if forward_batch.is_extend_in_batch:
             if (
-                not forward_batch.is_extend_in_batch
+                "prefill" not in self._column_exchange_phases
                 or forward_batch.dp_padding_mode is not DpPaddingMode.SUM_LEN
             ):
                 return 0
+        elif "decode" not in self._column_exchange_phases:
+            return 0
         elif live_rows is None and padded_rows is None:
             return self._decode_graph_column_exchange_rows(forward_batch)
-        elif forward_batch.is_extend_in_batch:
-            return 0
 
         # Eager idle ranks can have pad rows with all-zero IDs. Use the baseline
         # on every rank unless the actual row counts are equal with no padding.
@@ -1877,6 +1930,8 @@ class EngramEmbedding(nn.Module):
         """Route IDs to column owners and return BF16 rows in token order."""
         group = get_parallel().tp_group
         columns = self._cols_per_rank
+        if columns is None:
+            return self._dp_split_column_exchange_lookup(group, indices)
         # Each peer receives its columns for all tokens from this requester.
         # For one token the transpose is already contiguous.
         ids_by_owner = (
@@ -1915,6 +1970,40 @@ class EngramEmbedding(nn.Module):
             .transpose(0, 1)
             .reshape(rows, self.tp_size * width_per_owner)
         )
+
+    def _dp_split_column_exchange_lookup(
+        self, group, indices: torch.Tensor
+    ) -> torch.Tensor:
+        """Look up rows of columns that overlap more than one TP table shard."""
+        column_ids = indices.flatten(1).transpose(0, 1)
+        send_ids = column_ids.index_select(0, self._column_send_indices)
+        recv_ids = torch.empty_like(send_ids)
+        group.all_to_all_single(recv_ids.view(-1), send_ids.view(-1))
+        del send_ids
+
+        # Each peer returns the rows it owns in the same slot order.
+        replies = self._owned_rows(recv_ids).contiguous()
+        del recv_ids
+        received = torch.empty_like(replies)
+        group.all_to_all_single(received.view(-1), replies.view(-1))
+        del replies
+        return self._restore_split_column_replies(received)
+
+    def _restore_split_column_replies(self, replies: torch.Tensor) -> torch.Tensor:
+        """Assemble [slot, token, dim] replies in token and hash-column order."""
+        slots = self._column_reply_slots
+        if replies.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.modules.engram_column_exchange import (
+                assemble_engram_replies,
+            )
+
+            return assemble_engram_replies(replies, slots)
+
+        # The host reference uses a zero row for the sentinel slot.
+        _, rows, dim = replies.shape
+        padded = torch.cat((replies, replies.new_zeros((1, rows, dim))))
+        by_column = padded.index_select(0, slots.flatten()).unflatten(0, slots.shape)
+        return by_column.sum(dim=1).add_(0.0).transpose(0, 1).reshape(rows, -1)
 
     def _dp_reduce_scatter_lookup(
         self, ids: torch.Tensor, sizes: list[int]
@@ -2213,23 +2302,19 @@ class Engram(nn.Module):
             storage=storage,
         )
         if self.layer_hash_index == 0 and get_parallel().tp_rank == 0:
-            role = get_disagg().disaggregation_mode
-            prefill = envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.get()
-            decode = envs.SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.get()
-            if prefill or decode:
-                requested = (
-                    "decode"
-                    if decode and (role == "decode" or not prefill)
-                    else "prefill"
-                )
-                logger.info(
-                    "Engram %s column exchange: %s (disaggregation_mode=%s)",
-                    requested.capitalize(),
-                    "enabled for eligible batches"
-                    if self.embed._column_exchange_phase == requested
-                    else "inactive for this worker configuration",
-                    role,
-                )
+            for phase, switch in (
+                ("prefill", envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE),
+                ("decode", envs.SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE),
+            ):
+                if switch.get():
+                    logger.info(
+                        "Engram %s column exchange: %s (disaggregation_mode=%s)",
+                        phase.capitalize(),
+                        "enabled for eligible batches"
+                        if phase in self.embed._column_exchange_phases
+                        else "inactive for this worker configuration",
+                        get_disagg().disaggregation_mode,
+                    )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = ReplicatedLinear(
             n_hash_cols * layout.head_dim,

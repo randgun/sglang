@@ -79,6 +79,10 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         if raw is not None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
+    if isinstance(raw, dict) and raw.get("placement") == "npu":
+        if cfg.device != "npu":
+            raise ValueError("--engram-config: placement 'npu' requires --device npu.")
+        raw = {**raw, "placement": EngramPlacement.GPU}
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
     if config.pool is not None and not is_npu():
         raise ValueError("--engram-config: pool requires an NPU server")
