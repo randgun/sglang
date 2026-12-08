@@ -5,8 +5,11 @@ Unit tests for sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.
 import math
 import sys
 import unittest
+from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
+from unittest.mock import call as mock_call
+from unittest.mock import patch
 
 import torch
 
@@ -77,6 +80,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     NPUCompressStatePool,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 
 _BACKEND_NPU_OPS = (
     "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.npu_attention_ops"
@@ -85,6 +89,63 @@ _BACKEND_NPU_OPS = (
 _BACKEND_INDEXER_OPS = (
     "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.npu_indexer_ops"
 )
+
+
+class TestVerifyMetadataStream(unittest.TestCase):
+    def test_defer_verify_metadata_until_layer0(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        fm = backend.forward_metadata = SimpleNamespace(
+            dsv41_verify_metadata_in_graph=True,
+            dsv41_verify_metadata_multi_stream=True,
+        )
+        npu = MagicMock()
+        npu.stream.return_value = nullcontext()
+        current = npu.current_stream.return_value
+        side = npu.Stream.return_value
+        attention_ready = object()
+        index_ready = object()
+        side.record_event.side_effect = [attention_ready, index_ready]
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(
+                backend, "_build_in_graph_verify_attention_metadata"
+            ) as build_attn,
+            patch.object(
+                backend, "_build_in_graph_verify_index_metadata"
+            ) as build_index,
+        ):
+            backend.init_forward_metadata_in_graph(batch)
+            build_attn.assert_not_called()
+            build_index.assert_not_called()
+            side.attach_mock(build_attn, "build_attention")
+            side.attach_mock(build_index, "build_index")
+            backend.fork_layer0_verify_metadata(batch)
+            self.assertEqual(
+                side.mock_calls,
+                [
+                    mock_call.wait_stream(current),
+                    mock_call.build_attention(batch),
+                    mock_call.record_event(),
+                    mock_call.build_index(batch),
+                    mock_call.record_event(),
+                ],
+            )
+            current.wait_event.assert_not_called()
+            backend._join_metadata_stream()
+            backend._join_metadata_stream()
+            current.wait_event.assert_called_once_with(attention_ready)
+            current.wait_event.reset_mock()
+            backend.join_verify_index_metadata()
+            backend.join_verify_index_metadata()
+            current.wait_event.assert_called_once_with(index_ready)
+
+            fm.dsv41_verify_metadata_multi_stream = False
+            build_attn.reset_mock()
+            build_index.reset_mock()
+            backend.init_forward_metadata_in_graph(batch)
+            build_attn.assert_called_once_with(batch)
+            build_index.assert_called_once_with(batch)
 
 
 class TestVerifyCompressPositions(unittest.TestCase):

@@ -671,6 +671,10 @@ class CompressorAscendBackendMixin:
     ) -> None:
         if forward_batch.forward_mode.is_idle():
             return
+        # The compressor reads the per-forward compress metadata
+        # (start_pos/seqused/positions_cmp_padding/c*_loc); join it here so
+        # callers that skip the indexer still see the side-stream build.
+        self._join_metadata_stream()
         compressor(x, forward_batch)
 
     # The NPU fused compressor writes c4/indexer payloads identically.
@@ -683,6 +687,8 @@ class CompressorAscendBackendMixin:
         forward_batch: ForwardBatch,
     ) -> None:
 
+        # Direct entry (some callers bypass forward_core_compressor).
+        self._join_metadata_stream()
         ratio = compressor.ratio
         coff = 1 + int(compressor.overlap)
         device = x.device
@@ -1561,6 +1567,8 @@ class C4IndexerAscendBackendMixin:
     ) -> None:
         if forward_batch.forward_mode.is_idle():
             return
+        # First consumer of the per-forward metadata (compressor + indexer).
+        self._join_metadata_stream()
         # skip_compressor=True is the CP full-metadata protocol: the compressor
         # already ran via forward_indexer_compressor.
         self._ensure_npu_c4_indexer(c4_indexer, x.device)
@@ -1631,6 +1639,8 @@ class LowRatioCompressAscendBackendMixin:
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
             return
+        # First consumer of the per-forward metadata (compressor + indexer).
+        self._join_metadata_stream()
         if forward_batch.encoder_swa_replay:
             run_compressor = False
         if layer.layer_id == self.tail_source_kv_layer_id:
@@ -2134,6 +2144,10 @@ class LowRatioCompressAscendBackendMixin:
                 f"DeepSeek-V4.1 QLI for layer {layer.layer_id} has no {key}; the "
                 "kernel-metadata builder must run before the source layers."
             )
+        seqused_k = (kv_lens // ratio).to(torch.int32)
+        cmp_residual_k = None if ratio == 1 else (kv_lens % ratio).to(torch.int32)
+        block_table = page_table.to(torch.int32)
+        self.join_verify_index_metadata()
         result = _ds41_ops().quant_lightning_indexer_dsl(
             q=q_packed,
             k=k,
@@ -2143,9 +2157,9 @@ class LowRatioCompressAscendBackendMixin:
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             cu_seqlens_k=None,
             seqused_q=None,
-            seqused_k=(kv_lens // ratio).to(torch.int32),
-            cmp_residual_k=(None if ratio == 1 else (kv_lens % ratio).to(torch.int32)),
-            block_table=page_table.to(torch.int32),
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
+            block_table=block_table,
             output_idx_offset=None,
             metadata=metadata,
             topk=topk,
@@ -2236,6 +2250,9 @@ class LowRatioCompressAscendBackendMixin:
             )
         topk = self._dsv4_index_topk
         pool = self.token_to_kv_pool
+        seqused_k = (self._dsv41_qli_kv_lens(forward_batch) // ratio).to(torch.int32)
+        block_table = page_table.to(torch.int32)
+        self.join_verify_index_metadata()
         indices, _ = _ds41_ops().quant_sparse_lightning_indexer_dsl(
             q=q_packed,
             k=pool.get_index_k(layer.layer_id),
@@ -2247,11 +2264,11 @@ class LowRatioCompressAscendBackendMixin:
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             cu_seqlens_k=None,
             seqused_q=None,
-            seqused_k=(self._dsv41_qli_kv_lens(forward_batch) // ratio).to(torch.int32),
+            seqused_k=seqused_k,
             # Only mask_mode=3 with cmp_ratio != 1 needs it; consumers are
             # ratio-1 layers.
             cmp_residual_k=None,
-            block_table=page_table.to(torch.int32),
+            block_table=block_table,
             output_idx_offset=None,
             metadata=metadata,
             topk=topk,
@@ -3951,8 +3968,28 @@ class LowRatioCompressAscendBackendMixin:
         live_rows: torch.Tensor,
         width: int,
     ) -> None:
+        ratios = self._dsv41_low_ratios()
+        if getattr(fm, "dsv41_verify_metadata_in_graph", False) and set(ratios) == {1, 2}:
+            from sglang.srt.hardware_backend.npu.dsv4.verify_compress_rows import (
+                try_fill_verify_compress_rows,
+            )
+
+            if try_fill_verify_compress_rows(
+                positions,
+                out_loc,
+                live_rows,
+                fm.positions_cmp_padding_c1,
+                fm.c1_loc,
+                fm.positions_cmp_padding_c2,
+                fm.c2_loc,
+                width=width,
+                page_size=self.page_size,
+                skip_slot=self._DSV41_SLOT_SKIP,
+            ):
+                return
+
         row_live = live_rows.repeat_interleave(width)
-        for ratio in self._dsv41_low_ratios():
+        for ratio in ratios:
             self._dsv41_fill_ratio_rows(
                 ratio=ratio,
                 positions=positions,
@@ -4945,20 +4982,9 @@ class DeepseekV4AscendAttnBackend(
             controller.refresh_graph_in_graph(layout, forward_batch)
 
         if getattr(fm, "dsv41_verify_metadata_in_graph", False):
-            # The runner stages positions and full-cache slots at fixed addresses.
-            # Replay also refreshes seqused in place, with zero for padding and idle.
-            self._write_dsv41_verify_rows(
-                fm,
-                forward_batch.positions.reshape(-1).to(torch.int64),
-                forward_batch.out_cache_loc.reshape(-1).to(torch.int64),
-                fm.seqused,
-                self._dsv4_graph_tokens_per_req,
-            )
-            self._refresh_graph_dsv41_index_page_tables(fm)
-            self._dsv41_attention_kernel_metadata(forward_batch)
-            # QLI needs unclamped final lengths, including zero for idle rows.
-            kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
-            self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
+            if not fm.dsv41_verify_metadata_multi_stream:
+                self._build_in_graph_verify_attention_metadata(forward_batch)
+                self._build_in_graph_verify_index_metadata(forward_batch)
         elif window_in_graph:
             self._refresh_graph_kernel_metadata(
                 SimpleNamespace(
@@ -4970,6 +4996,52 @@ class DeepseekV4AscendAttnBackend(
             )
         if window_in_graph and torch.npu.is_current_stream_capturing():
             self._window_in_graph = True
+
+    def _build_in_graph_verify_attention_metadata(
+        self, forward_batch: ForwardBatch
+    ) -> None:
+        fm = self.forward_metadata
+        # Replay stages positions, slots and seqused at fixed addresses.
+        self._write_dsv41_verify_rows(
+            fm,
+            forward_batch.positions.reshape(-1).to(torch.int64),
+            forward_batch.out_cache_loc.reshape(-1).to(torch.int64),
+            fm.seqused,
+            self._dsv4_graph_tokens_per_req,
+        )
+        self._refresh_graph_dsv41_index_page_tables(fm)
+        self._dsv41_attention_kernel_metadata(forward_batch)
+
+    def _build_in_graph_verify_index_metadata(
+        self, forward_batch: ForwardBatch
+    ) -> None:
+        fm = self.forward_metadata
+        # QLI needs unclamped final lengths, including zero for idle rows.
+        kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
+        self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
+
+    def fork_layer0_verify_metadata(self, forward_batch: ForwardBatch) -> None:
+        # Window refresh stays ahead of QKV because its KV store reads write_loc.
+        # Prepare compression and attention metadata alongside the input mHC.
+        current = torch.npu.current_stream()
+        stream = getattr(self, "_npu_verify_metadata_stream", None)
+        if stream is None:
+            # Rehearsal initializes this handle before real graph capture.
+            stream = self._npu_verify_metadata_stream = torch.npu.Stream()
+        stream.wait_stream(current)
+        with torch.npu.stream(stream):
+            self._build_in_graph_verify_attention_metadata(forward_batch)
+            self._npu_metadata_ready_event = stream.record_event()
+            # QLI/QSLI uses the replay metadata already ready on this stream.
+            self._build_in_graph_verify_index_metadata(forward_batch)
+            self._npu_verify_index_metadata_ready_event = stream.record_event()
+
+    def join_verify_index_metadata(self) -> None:
+        """Wait for the dispatch tables just before the first indexer reads them."""
+        event = getattr(self, "_npu_verify_index_metadata_ready_event", None)
+        if event is not None:
+            torch.npu.current_stream().wait_event(event)
+            self._npu_verify_index_metadata_ready_event = None
 
     def _init_dsv4_graph_metadata(
         self,
@@ -5050,6 +5122,11 @@ class DeepseekV4AscendAttnBackend(
             and forward_mode.is_target_verify()
             and ragged_layout is None
             and is_npu_arch35()
+        )
+        metadata.dsv41_verify_metadata_multi_stream = (
+            metadata.dsv41_verify_metadata_in_graph
+            # Other PP stages have no local layer 0 to issue the fork.
+            and get_parallel().pp_size == 1
         )
         metadata.kernel_metadata = {}
         if (
@@ -6463,6 +6540,13 @@ class DeepseekV4AscendAttnBackend(
 
         return self.forward_metadata
 
+    def _join_metadata_stream(self) -> None:
+        """Join the side-stream metadata build before its first consumer."""
+        event = getattr(self, "_npu_metadata_ready_event", None)
+        if event is not None:
+            torch.npu.current_stream().wait_event(event)
+            self._npu_metadata_ready_event = None
+
     def init_forward_metadata_for_breakable_cuda_graph_capture(
         self, forward_batch: ForwardBatch
     ) -> ForwardMetadata:
@@ -6898,6 +6982,9 @@ class DeepseekV4AscendAttnBackend(
         # idle ranks only feed the MoE collectives; skip attn + store_cache and return zeros
         if forward_batch.forward_mode.is_idle():
             return torch.zeros_like(q)
+        # Catch-all join for paths whose indexer/compressor did not already
+        # consume the side-stream metadata (e.g. ratio-0 SWA-only layers).
+        self._join_metadata_stream()
         # The full extend and the decoder tail build separate window layouts;
         # bind the one this layer's metadata addresses before any SWA access.
         self._activate_request_window()

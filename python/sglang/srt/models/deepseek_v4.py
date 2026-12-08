@@ -5007,6 +5007,14 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay tail misses prompt-logprob rows"
             )
 
+    @staticmethod
+    def _fork_layer0_verify_metadata(forward_batch: ForwardBatch) -> None:
+        attn_backend = get_attn_backend()
+        if getattr(
+            attn_backend.forward_metadata, "dsv41_verify_metadata_multi_stream", False
+        ):
+            attn_backend.fork_layer0_verify_metadata(forward_batch)
+
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -5280,6 +5288,8 @@ class DeepseekV4Model(nn.Module):
                     aux = tail.rows(aux)
                 mhc_stream_mean(aux, out=dspark_aux_hidden_states.slot(aux[:, 0]))
                 del aux
+            if _is_npu and i == 0:
+                self._fork_layer0_verify_metadata(forward_batch)
             ctx = (
                 nullcontext()
                 if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
@@ -5643,6 +5653,8 @@ class DeepseekV4Model(nn.Module):
             for i in range(self.start_layer, self.end_layer):
                 layer = self.layers[i]
                 last_layer = layer
+                if _is_npu and i == 0:
+                    self._fork_layer0_verify_metadata(forward_batch)
                 ctx = (
                     nullcontext()
                     if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
@@ -5692,6 +5704,16 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = last_layer.hc_post(
                     hidden_states, prev_residual, prev_post, prev_comb
                 )
+
+        if _is_npu and forward_batch.forward_mode.is_target_verify():
+            attn_backend = get_attn_backend()
+            if getattr(
+                attn_backend.forward_metadata,
+                "dsv41_verify_metadata_multi_stream",
+                False,
+            ):
+                # Close the captured fork if this configuration has no indexer.
+                attn_backend.join_verify_index_metadata()
 
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.

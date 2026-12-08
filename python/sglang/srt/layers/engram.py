@@ -454,6 +454,41 @@ class EngramHasher(nn.Module):
             commit_rows = torch.where(lens > 0, req_slots, self.pad_row)
             commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
 
+        if (
+            kmode == MODE_VERIFY
+            and input_ids.device.type == "npu"
+            and hist_via_slots
+        ):
+            from importlib.util import find_spec
+
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if (
+                is_npu_arch35()
+                and find_spec("tilelang") is not None
+                and find_spec("tilelang.ascend") is not None
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.engram_verify_tilelang import (
+                    try_engram_verify_tilelang,
+                )
+
+                hashes = try_engram_verify_tilelang(
+                    input_ids,
+                    forward_batch.positions,
+                    history,
+                    req_slots,
+                    self.token_map,
+                    self.multipliers,
+                    self.primes,
+                    self.offsets,
+                    width=block,
+                    pad_id=self.pad_id,
+                    image_token_id=self.image_token_id,
+                    mm_pad_shift=MM_PAD_SHIFT_VALUE,
+                )
+                if hashes is not None:
+                    return hashes
+
         if _cuda_kernels(input_ids):
             if kmode == MODE_DECODE:
                 # out_cache_loc 0 marks the CUDA-graph padded rows that must not commit.
