@@ -29,6 +29,7 @@ from array import array
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 
 logger = logging.getLogger(__name__)
@@ -226,6 +227,28 @@ class RadixKey:
         lo = 0
         step = 1
         while lo < n:
+            # Request keys are int64 arrays. Once a long shared prefix is
+            # established, compare their backing storage without copying the
+            # growing slices or rescanning a divergent window. Cap temporary
+            # storage (one bool per token); short hits keep the cheap gallop.
+            if (
+                step == 4096
+                and n - lo >= step
+                and type(t0) is array
+                and t0.typecode == t1.typecode == "q"
+            ):
+                a = np.frombuffer(t0, dtype=np.longlong)[b0 : b0 + n]
+                b = np.frombuffer(t1, dtype=np.longlong)[b1 : b1 + n]
+                while lo < n:
+                    hi = min(lo + step, n)
+                    diff = a[lo:hi] != b[lo:hi]
+                    pos = int(diff.argmax())
+                    if diff[pos]:
+                        matched_tokens = lo + pos
+                        break
+                    lo = hi
+                    step = min(step * 2, 65536)
+                break
             hi = lo + step if lo + step < n else n
             if t0[b0 + lo : b0 + hi] != t1[b1 + lo : b1 + hi]:
                 while hi - lo > 1:

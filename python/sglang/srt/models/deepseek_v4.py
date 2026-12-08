@@ -62,6 +62,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
     rope_cos_sin,
 )
 from sglang.srt.hardware_backend.npu.utils import (
+    is_npu_arch35,
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
@@ -2802,6 +2803,8 @@ class MQALayer(MqaAttentionBase):
             or x.shape[0] == 0
             or x.dtype != torch.bfloat16
             or not x.is_contiguous()
+            or torch.nn.modules.module._global_forward_hooks
+            or torch.nn.modules.module._global_forward_pre_hooks
         ):
             return None
         from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
@@ -2809,10 +2812,19 @@ class MQALayer(MqaAttentionBase):
         )
 
         for linear in (self.wq_a, self.wkv):
+            # This path calls the two native matmuls directly. Keep module
+            # wrappers (e.g. LoRA) and registered forward hooks on their path.
+            if (
+                type(linear) is not ReplicatedLinear
+                or linear._forward_pre_hooks
+                or linear._forward_hooks
+            ):
+                return None
             method = linear.quant_method
             if (
-                not isinstance(method, Fp8LinearMethod)
+                type(method) is not Fp8LinearMethod
                 or not method.block_quant
+                or method.use_marlin
                 or method.use_npu_block_fp8
                 or method.use_mxfp8
                 or (method.block_fp8_as_mxfp8 and linear.block_fp8_mxfp8_ready)
@@ -2889,11 +2901,10 @@ class MQALayer(MqaAttentionBase):
                     and k_nope_out is None
                     and k_rope_out is None
                     and not use_cp
-                    and not is_in_breakable_cuda_graph()
-                    and not in_replay_tail_graph()
                 ):
-                    # The eager KV branch below consumes this same pair of
-                    # activation and scale tensors after Wq-a.
+                    # Quantization and both matmuls are on this stream before
+                    # the attention graph break. Capture the pair as graph
+                    # intermediates: each replay quantizes the live input.
                     native_mx_input = self._shared_native_prefill_mx_input(x)
                 if native_mx_input is None:
                     q_lora, _ = self.wq_a(x_linear)
@@ -3106,12 +3117,15 @@ class MQALayer(MqaAttentionBase):
             elif native_mx_input is not None:
                 kv = self._project_native_mx_activation(self.wkv, native_mx_input)
                 native_mx_input = None
-                reported = getattr(attn_backend, "_native_wqkv_reuse_rows", None)
-                if reported is None:
-                    reported = attn_backend._native_wqkv_reuse_rows = set()
-                if x.shape[0] not in reported:
-                    logger.info("Native WQ-A/WKV reused MXFP8 input for %d rows", x.shape[0])
-                    reported.add(x.shape[0])
+                if not get_is_capture_mode() and not in_replay_tail_graph():
+                    reported = getattr(attn_backend, "_native_wqkv_reuse_rows", None)
+                    if reported is None:
+                        reported = attn_backend._native_wqkv_reuse_rows = set()
+                    if x.shape[0] not in reported:
+                        logger.info(
+                            "Native WQ-A/WKV reused MXFP8 input for %d rows", x.shape[0]
+                        )
+                        reported.add(x.shape[0])
             else:
                 kv, _ = self.wkv(x)
             kv = self.kv_norm(kv)
@@ -5231,6 +5245,21 @@ class DeepseekV4Model(nn.Module):
                     residual_batch.clear(forward_batch)
                     attn_backend.exit_late_layer_tail(saved_full, forward_batch)
                     return residual, pre, tail
+                if (
+                    _is_npu
+                    and not cp_extend
+                    and not get_is_capture_mode()
+                    and not is_in_breakable_cuda_graph()
+                    and is_npu_arch35()
+                ):
+                    # The full-chunk memo is keyed by its positions tensor.
+                    # The inline tail has a different tensor, just like the
+                    # replay tail, so gather once before its layers fork streams.
+                    prime_rope_cos_sin(
+                        (self.layers[j].self_attn for j in range(i, self.end_layer)),
+                        forward_batch,
+                        positions,
+                    )
             if use_tail_graph and tail is None and i == self.late_layer_start:
                 residual, pre, aux = self.decoder_replay_tail.run_idle(
                     state=state,
