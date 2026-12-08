@@ -839,6 +839,4 @@ class FutureMap:
         ):
             _scatter_rows_inplace(
                 self.dsa_topk_indices_buf, indices, payload.dsa_topk_indices
-            ).to(
-                self.dsa_topk_indices_buf.dtype
             )

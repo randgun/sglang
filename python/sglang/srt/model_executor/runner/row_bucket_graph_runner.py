@@ -288,7 +288,6 @@ class RowBucketGraphRunner:
         for _transient_attr in (
             "_dsv41_deepinfer_loaded_kv",
             "_dsv41_deepinfer_sparse_meta",
-            "_dsv41_checked_cann_headroom",
             "_dsv4_npu_rope_memo",
             "_rope_cos_sin_cache",
             "_mega_gate_row_masks",

@@ -554,6 +554,7 @@ def prefill_topk(
             meta_key = (
                 ratio,
                 rows,
+                int(k_fp4.shape[0]),
                 int(pos.data_ptr()),
                 int(block_ids.data_ptr()),
                 id(backend.forward_metadata),
@@ -567,8 +568,17 @@ def prefill_topk(
             if schedule is None:
                 ks = request_starts[chunk]
                 ke_chunk = ke[chunk]
-                base = torch.div(ks, block_size, rounding_mode="floor")
-                absolute = block_ids[chunk] + base.unsqueeze(1)
+                zero_buf = _ZERO_I32_CACHE.get(q_fp4.device)
+                if zero_buf is not None and int(request_starts.data_ptr()) == int(
+                    zero_buf.data_ptr()
+                ):
+                    blk_chunk = block_ids[chunk]
+                    absolute = (
+                        blk_chunk if blk_chunk.is_contiguous() else blk_chunk.contiguous()
+                    )
+                else:
+                    base = torch.div(ks, block_size, rounding_mode="floor")
+                    absolute = block_ids[chunk] + base.unsqueeze(1)
                 schedule = dg.get_sparse_mqa_logits_metadata(
                     ks,
                     ke_chunk,

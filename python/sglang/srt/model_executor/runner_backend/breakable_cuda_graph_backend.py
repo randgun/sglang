@@ -219,7 +219,6 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 "_dsv41_deepinfer_loaded_kv",
                 "_dsv41_deepinfer_sparse_meta",
                 "_dsv41_deepinfer_decode_meta",
-                "_dsv41_checked_cann_headroom",
             ):
                 if hasattr(capture_inputs, _break_only_attr):
                     delattr(capture_inputs, _break_only_attr)

@@ -608,9 +608,11 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                     positions[pos_rows:].zero_()
                 if loc_rows < locations.numel():
                     locations[loc_rows:].fill_(self.tail_slot_skip)
-            self.cmp_topk_length[ratio].copy_(
-                getattr(live, f"dsv41_cmp_topk_length_c{ratio}")
-            )
+            cmp_len_src = getattr(live, f"dsv41_cmp_topk_length_c{ratio}", None)
+            if cmp_len_src is not None:
+                self.cmp_topk_length[ratio].copy_(cmp_len_src)
+            else:
+                self.cmp_topk_length[ratio].zero_()
             _copy_table(
                 self.index_page_tables[ratio],
                 getattr(live, f"c{ratio}_index_page_table"),

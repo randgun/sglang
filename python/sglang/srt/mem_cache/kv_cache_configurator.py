@@ -3420,7 +3420,28 @@ class KVCacheConfigurator:
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
-        rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        tail_graph_reservation_gb = 0.0
+        if (
+            _is_npu
+            and not self.is_draft_worker
+            and is_deepseek_v4(self.model_config.hf_config)
+            and envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU.get()
+            and get_exec().graph.cuda_graph_config.prefill.backend == Backend.DISABLED
+        ):
+            reserve_mb = max(0, int(envs.SGLANG_NPU_DECODER_TAIL_GRAPH_RESERVE_MB.get()))
+            if reserve_mb > 0:
+                tail_graph_reservation_gb = reserve_mb / 1024
+                logger.info(
+                    "Reserving %.2f GB of the KV budget for post-sizing NPU "
+                    "decoder tail ACLGraph capture.",
+                    tail_graph_reservation_gb,
+                )
+        rest_memory = (
+            available_gpu_memory
+            - slack_gb
+            - mm_reservation_gb
+            - tail_graph_reservation_gb
+        )
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)

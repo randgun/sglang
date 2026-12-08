@@ -1854,6 +1854,12 @@ class LowRatioCompressAscendBackendMixin:
             x = x[:query_tokens]
             positions = positions[:query_tokens]
         if x.shape[0] > 0:
+            if not torch.npu.is_current_stream_capturing():
+                loaded_kv = getattr(forward_batch, "_dsv41_deepinfer_loaded_kv", None)
+                if loaded_kv:
+                    ratio_int = int(layer.compress_ratio)
+                    for _lkey in [k for k in loaded_kv if k[0] == ratio_int]:
+                        del loaded_kv[_lkey]
             need_tail_latent = bool(
                 layer.indexer is not None and layer.indexer.owns_k
             )
@@ -2034,6 +2040,35 @@ class LowRatioCompressAscendBackendMixin:
         self.token_to_kv_pool.set_compress_buffer(layer.layer_id, slot, kv, None, False)
         return latent
 
+    def _get_dsv41_eager_topk_out(
+        self, fm, ratio: int, rows: int, device: torch.device
+    ) -> Optional[torch.Tensor]:
+        """Return a persistent per-(is_tail, ratio) TopK output view for eager prefill."""
+        if fm is None:
+            return None
+        explicit = getattr(fm, "_dsv41_eager_topk_output", None)
+        if explicit is not None:
+            return explicit
+        if (
+            rows <= 0
+            or getattr(fm, "dsv4_prefill_graph_state", None) is not None
+            or torch.npu.is_current_stream_capturing()
+        ):
+            return None
+        is_tail = getattr(fm, "dsv41_win_floor", None) is not None
+        wkey = (is_tail, int(ratio))
+        width = int(self._dsv4_index_topk)
+        buf = self._dsv41_eager_topk_workspace.get(wkey)
+        if (
+            buf is None
+            or buf.device != device
+            or buf.shape[0] < rows
+            or buf.shape[1] != width
+        ):
+            buf = torch.empty((rows, width), dtype=torch.int32, device=device)
+            self._dsv41_eager_topk_workspace[wkey] = buf
+        return buf[:rows]
+
     def _low_ratio_index_topk(
         self,
         layer,
@@ -2072,8 +2107,9 @@ class LowRatioCompressAscendBackendMixin:
                 and not mode.is_target_verify()
             )
             topk_fn = prefill_topk if is_prefill else decode_topk
+            q_rows = int((index_q_b if index_q_b is not None else q_lora).shape[0])
             output_args = (
-                {"out": getattr(fm, "_dsv41_eager_topk_output", None)}
+                {"out": self._get_dsv41_eager_topk_out(fm, ratio, q_rows, q_dev)}
                 if is_prefill
                 else {}
             )
@@ -3099,16 +3135,34 @@ class LowRatioCompressAscendBackendMixin:
         )
         return total_ext > 0
 
+    def _is_prefill_graph_full_prep(self, win_floor) -> bool:
+        """True while building full-extend metadata consumed directly by fixed prefill graphs."""
+        return bool(
+            self._in_prefill_graph_capture_prep
+            or (
+                win_floor is None
+                and self._prefill_graph_tail_bucket_rows is not None
+                and self.use_captured_forward_metadata_for_breakable_cuda_graph
+            )
+        )
+
     def _active_dsv41_attn_low_ratios(self, forward_batch: ForwardBatch) -> list[int]:
         fm = self.forward_metadata
+        win_floor = getattr(fm, "dsv41_win_floor", None)
         if (
             not envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
             or self.low_ratio_prefill_graph
+            or self._is_prefill_graph_full_prep(win_floor)
             or getattr(fm, "dsv41_cp_kv_lens", None) is not None
             or not pre_layer0_aux_streams_available(forward_batch.positions.device)
         ):
             return self._dsv41_low_ratios()
-        if getattr(fm, "dsv41_win_floor", None) is not None:
+        if win_floor is not None:
+            if (
+                envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU.get()
+                and envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION.get()
+            ):
+                return self._dsv41_low_ratios()
             if self._dsv41_tail_attn_low_ratios is not None:
                 return self._dsv41_tail_attn_low_ratios
             return self._dsv41_low_ratios()
@@ -3357,6 +3411,8 @@ class LowRatioCompressAscendBackendMixin:
                 cached = torch.zeros(head_num, dtype=torch.float32, device=device)
                 setattr(self, "_dsv41_zero_sinks", cached)
             return cached
+        if attn_sink.ndim == 1 and attn_sink.dtype == torch.float32:
+            return attn_sink
         return attn_sink.reshape(-1).to(torch.float32)
 
     def _forward_low_ratio_attention(
@@ -4983,6 +5039,8 @@ class DeepseekV4AscendAttnBackend(
             self._dsv41_full_attn_low_ratios = None
             self._dsv41_tail_attn_low_ratios = None
         self._dsv41_zero_cmp_len_buf: Optional[torch.Tensor] = None
+        self._dsv41_eager_topk_workspace: dict[tuple[bool, int], torch.Tensor] = {}
+        self._in_prefill_graph_capture_prep: bool = False
         # Tail metadata for the current extend; the model switches onto it at
         # late_layer_start and restores the full metadata in exit_late_layer_tail.
         self.tail_forward_metadata: Optional[ForwardMetadata] = None
@@ -6996,10 +7054,14 @@ class DeepseekV4AscendAttnBackend(
             return
         self._pre_layer0_full_first = True
         try:
-            stage = optional_aux_stage(
-                envs.SGLANG_OPT_DSV41_PRE_LAYER0_MULTISTREAM.get(),
-                PRE_LAYER0_TAIL_STAGE,
-                forward_batch.positions.device,
+            stage = (
+                None
+                if self._in_prefill_graph_capture_prep
+                else optional_aux_stage(
+                    envs.SGLANG_OPT_DSV41_PRE_LAYER0_MULTISTREAM.get(),
+                    PRE_LAYER0_TAIL_STAGE,
+                    forward_batch.positions.device,
+                )
             )
             if stage is None:
                 self.tail_forward_metadata = self._build_late_layer_tail_metadata(
@@ -7336,6 +7398,10 @@ class DeepseekV4AscendAttnBackend(
         )
         if self._dsv41_prefill_gather:
             self._dsv41_prefill_gather.clear()
+        if not torch.npu.is_current_stream_capturing():
+            sparse_meta = getattr(forward_batch, "_dsv41_deepinfer_sparse_meta", None)
+            if sparse_meta:
+                sparse_meta.clear()
         saved = (
             self.forward_metadata,
             forward_batch.positions,
@@ -7351,6 +7417,13 @@ class DeepseekV4AscendAttnBackend(
     def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
         if self._dsv41_prefill_gather:
             self._dsv41_prefill_gather.clear()
+        if not torch.npu.is_current_stream_capturing():
+            loaded_kv = getattr(forward_batch, "_dsv41_deepinfer_loaded_kv", None)
+            if loaded_kv:
+                loaded_kv.clear()
+            sparse_meta = getattr(forward_batch, "_dsv41_deepinfer_sparse_meta", None)
+            if sparse_meta:
+                sparse_meta.clear()
         (
             self.forward_metadata,
             forward_batch.positions,
@@ -7369,6 +7442,13 @@ class DeepseekV4AscendAttnBackend(
         # were written on the side stream this step.
         join_pending_stage(PRE_LAYER0_COMPRESS_STAGE, forward_batch.positions.device)
         join_pending_stage(PRE_LAYER0_TAIL_STAGE, forward_batch.positions.device)
+        if not torch.npu.is_current_stream_capturing():
+            loaded_kv = getattr(forward_batch, "_dsv41_deepinfer_loaded_kv", None)
+            if loaded_kv:
+                loaded_kv.clear()
+            sparse_meta = getattr(forward_batch, "_dsv41_deepinfer_sparse_meta", None)
+            if sparse_meta:
+                sparse_meta.clear()
         self.prefill_graph_late_layer_saved = (
             self.forward_metadata,
             forward_batch.positions,
@@ -7585,6 +7665,7 @@ class DeepseekV4AscendAttnBackend(
             and envs.SGLANG_OPT_DSV41_PRE_LAYER0_MULTISTREAM.get()
             and self._dsv4_has_low_ratio
             and not self.low_ratio_prefill_graph
+            and not self._is_prefill_graph_full_prep(win_floor)
             and win_floor is None
             and getattr(fm, "dsv41_cp_kv_lens", None) is None
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -7690,9 +7771,11 @@ class DeepseekV4AscendAttnBackend(
         # with the bucket-sized scatter buffer captured into the graph, so the
         # replay refresh writes the live tail rows into the same addresses.
         self._prefill_graph_tail_bucket_rows = int(forward_batch.positions.shape[0])
+        self._in_prefill_graph_capture_prep = True
         try:
             self.init_forward_metadata(forward_batch)
         finally:
+            self._in_prefill_graph_capture_prep = False
             self._prefill_graph_tail_bucket_rows = None
         # allocate() refreshes the eager metadata in place, so this object is
         # also the one the capture forward reads.

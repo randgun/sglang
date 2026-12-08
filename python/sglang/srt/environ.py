@@ -2189,6 +2189,10 @@ class Envs:
     SGLANG_NPU_DECODER_TAIL_GRAPH_CAPTURE_QUEUE_SWITCH = EnvBool(False)
     SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND = EnvBool(_default_npu)
     SGLANG_NPU_DECODER_TAIL_GRAPH_PRESERVE_MHC_STATE = EnvBool(False)
+    # HBM reserved out of the KV-pool sizing budget when NPU decoder tail graphs
+    # capture lazily after KV pool allocation (with prefill graph disabled), so
+    # the post-sizing ACLGraph pool does not starve 4K prefill + DeepSelect HBM.
+    SGLANG_NPU_DECODER_TAIL_GRAPH_RESERVE_MB = EnvInt(1536)
     # Optional per-rank parent chunk limit for eager Ascend tail capture.
     SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS = EnvInt(0)
     # Capture V4.1 tail KV store, QLI/QSLI indexers and MQSMLA attention inside

@@ -4058,34 +4058,35 @@ class MQALayer(MqaAttentionBase):
         self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
     ) -> bool:
         _is_decode = forward_batch.forward_mode.is_decode()
-        _seen = getattr(type(self), "_v41f_rt_diag_seen", None)
-        if _seen is None or len(_seen) < 4:
-            if _seen is None:
-                _seen = set()
-                type(self)._v41f_rt_diag_seen = _seen
-            _mode = forward_batch.forward_mode
-            if _mode not in _seen:
-                _seen.add(_mode)
-                _d = {
-                    "layer_id": self.layer_id,
-                    "obj_id": id(self),
-                    "mode": _mode.name.lower(),
-                    "use_v41f": self.use_v41f_wv_o_proj,
-                    "defer_all_reduce": defer_all_reduce,
-                    "inv_rope_none": inv_rope is None,
-                    "wo_a_quant_freqs_none": wo_a_quant_freqs is None,
-                    "is_tensor": isinstance(o, torch.Tensor),
-                    "T": o.shape[0] if isinstance(o, torch.Tensor) else None,
-                    "dtype": str(o.dtype) if isinstance(o, torch.Tensor) else None,
-                    "is_decode": _is_decode,
-                }
-                try:
-                    import deep_gemm
+        if self.layer_id == 0:
+            _seen = getattr(type(self), "_v41f_rt_diag_seen", None)
+            if _seen is None or len(_seen) < 4:
+                if _seen is None:
+                    _seen = set()
+                    type(self)._v41f_rt_diag_seen = _seen
+                _mode = forward_batch.forward_mode
+                if _mode not in _seen:
+                    _seen.add(_mode)
+                    _d = {
+                        "layer_id": self.layer_id,
+                        "obj_id": id(self),
+                        "mode": _mode.name.lower(),
+                        "use_v41f": self.use_v41f_wv_o_proj,
+                        "defer_all_reduce": defer_all_reduce,
+                        "inv_rope_none": inv_rope is None,
+                        "wo_a_quant_freqs_none": wo_a_quant_freqs is None,
+                        "is_tensor": isinstance(o, torch.Tensor),
+                        "T": o.shape[0] if isinstance(o, torch.Tensor) else None,
+                        "dtype": str(o.dtype) if isinstance(o, torch.Tensor) else None,
+                        "is_decode": _is_decode,
+                    }
+                    try:
+                        import deep_gemm
 
-                    _d["num_sms"] = deep_gemm.get_num_sms()
-                except Exception as _e:
-                    _d["deep_gemm_err"] = repr(_e)
-                logger.info("v41f runtime diag: %s", _d)
+                        _d["num_sms"] = deep_gemm.get_num_sms()
+                    except Exception as _e:
+                        _d["deep_gemm_err"] = repr(_e)
+                    logger.info("v41f runtime diag: %s", _d)
         if (
             not self.use_v41f_wv_o_proj
             or defer_all_reduce
@@ -6042,7 +6043,6 @@ class DeepseekV4Model(nn.Module):
             for _fb_scratch in (
                 "_dsv41_deepinfer_loaded_kv",
                 "_dsv41_deepinfer_sparse_meta",
-                "_dsv41_checked_cann_headroom",
                 "_dsv4_npu_rope_memo",
                 "_rope_cos_sin_cache",
             ):
