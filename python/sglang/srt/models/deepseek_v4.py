@@ -2016,6 +2016,39 @@ class MQALayer(MqaAttentionBase):
             fused_flashmla,
         )
 
+    def setup_deepgemm_wq_a_wkv(self) -> None:
+        """Run the Wq_a / Wkv MXFP8 projections on DeepGEMM's fp8_gemm_impl.
+
+        DeepInfer executes these projections with
+        ``deep_gemm.fp8_fp4_gemm_nt`` (``ReplicatedLinear(use_fp8_gemm=True)``).
+        Repack the loaded MXFP8 weight/scale pair and let
+        ``NPUMXFP8LinearMethod.apply`` dispatch to that kernel. Skipped when the
+        fused ``v41f_qkv_lora`` kernel already consumes x->qkv_a.
+        """
+        if not _is_npu or not self.is_dsv41:
+            return
+        if getattr(self, "use_v41f_qkv_lora", False):
+            return
+        if not envs.SGLANG_NPU_WQA_WKV_DEEPGEMM.get():
+            return
+        linears = [self.wqkv_a] if self.fuse_wqa_wkv else [self.wq_a, self.wkv]
+        for linear in linears:
+            method = getattr(linear, "quant_method", None)
+            # ModelSlim schemes wrap the MXFP8 kernel as ``method.kernel`` and
+            # delegate apply/apply_pre_quantized to it.
+            kernel = getattr(method, "kernel", method)
+            if getattr(kernel, "prepare_deepgemm_fp8_gemm", None) is None:
+                return
+            # post_load_weights runs before process_weights_after_loading, so the
+            # weight is still bf16 and weight_scale_inv does not exist yet. Flag
+            # the layer and let the MXFP8 kernel repack once it has quantized.
+            linear._want_deepgemm_fp8 = True
+        logger.info(
+            "deepgemm wq_a/wkv enabled: layer=%s fused_qkv=%s",
+            self.layer_id,
+            self.fuse_wqa_wkv,
+        )
+
     def _use_fused_flashmla_decode(self, forward_batch) -> bool:
         return bool(getattr(self.attn_mqa, "_v41f_fused_flashmla", False)) and bool(
             forward_batch.forward_mode.is_decode()
@@ -6377,6 +6410,7 @@ class DeepseekV4ForCausalLM(
                 module.setup_mega_attention()
                 module.setup_v41f_wv_o_proj()
                 module.setup_v41f_qkv_lora()
+                module.setup_deepgemm_wq_a_wkv()
 
         if is_nextn:
             return
