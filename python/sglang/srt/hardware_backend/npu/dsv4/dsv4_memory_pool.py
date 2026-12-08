@@ -1187,47 +1187,32 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     ) -> None:
         """Quantize bf16 rows into the 528-byte ue8m0 window row.
 
-        The released MXFP8 writer emits 16-bit scale words (544 B rows); the
-        fused ``v41f_qkv_lora`` kernel writes one ue8m0 byte per group instead.
-        Reuse the validated writer into a scratch 544-byte row, then compact the
-        16 scale words to their exponent bytes and scatter the 528-byte rows.
+        The vendored FlashMLA store kernel -- the same one that writes the
+        288-byte FP4 compressed rows above -- casts bf16 to E4M3 with one
+        UE8M0 byte per 32 values and scatters the 528-byte rows in a single
+        launch. It replaces the earlier two-step chain that wrote 16-bit
+        scale words into a 544-byte scratch via ``kv_compress_epilog_v2``
+        and compacted them in Python (epilog + shift + cat + index_copy_).
         """
-        rows = cache_2d.shape[0]
-        scratch = torch.empty(
-            (rows, 544), dtype=torch.float8_e4m3fn, device=cache_2d.device
+        from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.cache_common import (
+            V41_FORMAT,
         )
-        # ``slot_mapping`` addresses the whole pool, so it cannot index the
-        # rows-sized scratch. Pack rows densely with a local mapping, then
-        # scatter the compacted rows to their real slots.
-        slots = slot_mapping.reshape(-1).to(torch.int64)
-        valid = slots >= 0
-        local = torch.where(
-            valid,
-            torch.arange(rows, dtype=slots.dtype, device=slots.device),
-            torch.full_like(slots, -1),
+        from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.store_kv_cache import (
+            store_kv_cache,
         )
-        kv_compress_epilog_v2(
-            scratch,
-            cache_2d,
-            local,
-            quant_group_size=32,
-            quant_mode="mxfp8_bf16",
-            round_scale=True,
-            x_scale=1.0,
-        )
-        raw = scratch.view(torch.uint8)
-        words = raw[:, 512:544].contiguous().view(torch.uint16)
-        exponents = (words.to(torch.int32) >> 7).to(torch.uint8)
-        compact = torch.cat((raw[:, :512], exponents), dim=1)
+
+        # ``set_swa_buffer`` parks -1 rows on the workspace-tail sink with a
+        # zeroed payload before reaching this call, so ``slot_mapping`` is
+        # normally -1-free; the kernel's native -1 skip only covers callers
+        # that bypass that parking (those rows keep their old bytes instead
+        # of rewriting the sink row, matching the epilog path's contract).
         flat = buf.view(torch.uint8).view(-1, buf.shape[-1])
-        # Boolean-indexed scatter lowers to aclnnNonzeroV2, which faults on
-        # aicore in the prefill-sized batch. Park invalid rows on the last
-        # (sink) row and use index_copy_ so no nonzero is emitted.
-        sink = flat.shape[0] - 1
-        safe_slots = torch.where(
-            valid, slots, torch.full_like(slots, sink)
-        ).clamp_(0, sink)
-        flat.index_copy_(0, safe_slots, compact)
+        store_kv_cache(
+            cache_2d,
+            flat.view(1, flat.shape[0], 1, flat.shape[-1]),
+            slot_mapping.reshape(-1).to(torch.int32).contiguous(),
+            layout=V41_FORMAT,
+        )
 
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,
