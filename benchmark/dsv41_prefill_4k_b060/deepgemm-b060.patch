@@ -1,0 +1,364 @@
+diff --git a/deep_gemm/__init__.py b/deep_gemm/__init__.py
+index 841a287..0d34a50 100644
+--- a/deep_gemm/__init__.py
++++ b/deep_gemm/__init__.py
+@@ -1,167 +1,5 @@
+-__version__ = '0.1.6'
+-
+-import os
+-import torch
+-
+-# Set default environment variables captured when the package was built.
+-try:
+-    from .envs import persistent_envs
+-    for key, value in persistent_envs.items():
+-        if key not in os.environ:
+-            os.environ[key] = value
+-except ImportError:
+-    pass
+-
+-# Ascend toolkit path discovery
+-ASCEND_HOME = os.environ.get('ASCEND_HOME_PATH',
+-    os.environ.get('ASCEND_TOOLKIT_HOME', '/usr/local/Ascend/ascend-toolkit/latest'))
+-
+-
+-def get_library_root_path():
+-    """Get the root path of the deep_gemm package (where include/ lives)."""
+-    return os.path.dirname(os.path.realpath(__file__))
+-
+-
++__version__ = "0.1.6"
++from pathlib import Path
+ from . import _C
+-from ._C import (
+-    set_num_sms,
+-    get_num_sms,
+-    set_npu_arch,
+-    get_npu_arch,
+-    set_mk_alignment_for_contiguous_layout,
+-    get_mk_alignment_for_contiguous_layout,
+-    get_theoretical_mk_alignment_for_contiguous_layout,
+-    use_deterministic_algorithms,
+-    get_deterministic_algorithms,
+-)
+-
+-# Upstream cuBLASLt API aliases backed by ACLNN
+-from ._C import (
+-    cublaslt_gemm_nt, cublaslt_gemm_nn,
+-    cublaslt_gemm_tn, cublaslt_gemm_tt,
+-)
+-
+-# DeepGEMM Kernels
+-from ._C import (
+-    # FP8 FP4 GEMMs
+-    fp8_fp4_gemm_nt, fp8_fp4_gemm_nn,
+-    fp8_fp4_gemm_tn, fp8_fp4_gemm_tt,
+-    m_grouped_fp8_fp4_gemm_nt_contiguous,
+-    m_grouped_fp8_fp4_gemm_nn_contiguous,
+-    # FP8 GEMMs
+-    fp8_gemm_nt, fp8_gemm_nn,
+-    fp8_gemm_tn, fp8_gemm_tt,
+-    m_grouped_fp8_gemm_nt_contiguous,
+-    m_grouped_fp8_gemm_nn_contiguous,
+-    k_grouped_fp8_gemm_nt_contiguous,
+-    k_grouped_fp8_gemm_tn_contiguous,
+-    # ACLNN reference GEMMs
+-    aclnn_fp8_fp4_gemm_nt, aclnn_fp8_fp4_gemm_nn,
+-    aclnn_fp8_fp4_gemm_tn, aclnn_fp8_fp4_gemm_tt,
+-    aclnn_bf16_gemm_nt, aclnn_bf16_gemm_nn,
+-    aclnn_bf16_gemm_tn, aclnn_bf16_gemm_tt,
+-    # BF16 GEMMs
+-    batched_syrk, batched_symm,
+-    bf16_gemm_nt, bf16_gemm_nn,
+-    bf16_gemm_tn, bf16_gemm_tt,
+-    m_grouped_bf16_gemm_nt_contiguous,
+-    m_grouped_bf16_gemm_nn_contiguous,
+-    k_grouped_bf16_gemm_tn_contiguous,
+-    # Einsum kernels
+-    einsum,
+-    fp8_einsum,
+-    # Mega mHC
+-    mega_mhc,
+-    # Attention kernels
+-    fp8_fp4_mqa_logits,
+-    get_paged_mqa_logits_metadata,
+-    fp8_fp4_paged_mqa_logits,
+-    get_sparse_mqa_logits_metadata,
+-    fp8_fp4_sparse_mqa_logits,
+-    # Mega kernels
+-    bf16_mega_gate,
+-    # Layout kernels
+-    transform_sf_into_required_layout,
+-    transform_k_grouped_sf_into_required_layout,
+-)
+-
+-# Public sparse APIs live in deep_gemm: the non-paged functions are re-exported above.
+-# Paged wrappers below own configuration and FIRST/REUSE state; their underscored _C
+-# bindings are internal and bypass this state management.
+-# The tensor owns mapping, KV split plan, physical blocks and compact KV; prepare scratch is temporary.
+-def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, page_kv,
+-                                         sparse_kv_block_indices, qk_dtype, sparse_block_kv):
+-    """Prepare FIRST/REUSE state for MQA pages stored as [page DATA | page SF].
+-
+-    Use the public deep_gemm entry points for both prepare and logits so that
+-    configuration and FIRST/REUSE state are managed together.
+-
+-    For each query, let B = sparse_block_kv, C = context_lens[q] >= 0 and
+-    capacity = sparse_kv_block_indices.size(1). The first min(capacity, ceil(C / B))
+-    logical block IDs must be unique, strictly increasing and satisfy 0 <= i * B < C.
+-    The remaining entries are unused padding and may repeat.
+-
+-    Queries with the same request ID in indices must be consecutive. Their block-table
+-    rows must agree on referenced logical pages. Every referenced logical page must
+-    fit within its block-table row, and its physical page ID must index the KV cache
+-    passed to the logits call.
+-
+-    The caller must guarantee these data constraints; no device-value validation is
+-    performed. Violations can produce incorrect results or out-of-bounds accesses.
+-    """
+-    metadata = _C._get_paged_sparse_mqa_logits_metadata(
+-        context_lens, block_table, indices, page_kv, sparse_kv_block_indices, qk_dtype, sparse_block_kv)
+-    config = (sparse_kv_block_indices.shape[0], sparse_kv_block_indices.shape[1],
+-              sparse_block_kv, page_kv, get_num_sms(), qk_dtype)
+-    metadata._paged_sparse_mqa_state = (config, True)
+-    return metadata
+-
+-
+-def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
+-                                    num_max_sparse_blocks, sparse_block_kv):
+-    """Compute logits using the selected KV snapshot stored in metadata.
+-
+-    The first call caches KV; later calls reuse that snapshot with the current Q and
+-    weights. Regenerate metadata after changing KV contents, even if indices are unchanged.
+-    """
+-    state = getattr(metadata, '_paged_sparse_mqa_state', None)
+-    if state is None:
+-        raise TypeError('metadata must come from get_paged_sparse_mqa_logits_metadata')
+-    config, is_first = state
+-    expected = (q[0].shape[0], num_max_sparse_blocks, sparse_block_kv,
+-                kv_cache.shape[1], get_num_sms(), q[0].dtype)
+-    if config != expected:
+-        raise RuntimeError('metadata does not match the current paged sparse MQA configuration')
+-    dry_run = _C.get_dry_run()
+-    logits = _C._fp8_fp4_paged_sparse_mqa_logits(
+-        q, kv_cache, weights, metadata, is_first, num_max_sparse_blocks, sparse_block_kv)
+-    if is_first and not dry_run:
+-        metadata._paged_sparse_mqa_state = (config, False)
+-    return logits
+-
+-from .mega import (
+-    SymmBuffer,
+-    transform_weights_for_mega_moe,
+-    fp8_fp4_mega_moe,
+-)
+-
+-# Experimental kernels
+-from ._C import experimental
+-
+-# Epilogue classes
+-from ._C import epilogue
+-
+-# Locality domain helpers
+-from . import locality_domain
+-from .locality_domain import (
+-    get_num_locality_domains,
+-    is_localization_available,
+-    localize,
+-    is_localized,
+-    destroy_localizer,
+-)
+-
+-# TileLang kernel implementations
+-from .tilelang_ops import tf32_hc_prenorm_gemm
+-
+-_C.init(__version__, get_library_root_path())
++from .mega import SymmBuffer, transform_weights_for_mega_moe, fp8_fp4_mega_moe
++_C.init("0.1.6-fd5d22d-p8-ag-striped-front-linear-tail-v1", str(Path(__file__).resolve().parent))
+diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_gemm/mega_moe.hpp
+index f9f2847..f806d04 100644
+--- a/deep_gemm/include/deep_gemm/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
+@@ -111,6 +111,7 @@ struct CombineReduceState {
+     uint32_t token_idx, channel_idx = 0, stage_idx = 0;
+     uint32_t num_remaining_tokens;
+
++    uint32_t local_rank = 0;
+     bool shared_output_ready = false;
+     uint32_t blocking_rank_idx = 0;
+     uint64_t combine_ready_prefix[kWorkspace.config.num_ranks]{};
+@@ -177,7 +178,50 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+             if (channel_base == 0)
+                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
+         }
+-        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
++        static_assert(kConfig.num_topk == 6 && !kHasSharedExperts);
++        // The P8 BF16 ReduceScatter splits the local result into seven stripes.
++        // Each stripe starts on this rank then visits the other seven cyclically.
++        constexpr uint32_t stripe_elements = 2994176;
++        const auto w = kWorkspace.input.topk_weights.get_ptr(buffer, token_idx * 6);
++        const auto metadata = kWorkspace.token_dst_metadata.template get_ptr<uint32_t>(buffer, token_idx * 6);
++        uint32_t owners[6];
++        float weights[6];
++        #pragma unroll
++        for (uint32_t i = 0; i < 6; ++i) {
++            owners[i] = asc_load_dev(metadata + i) >> 24;
++            weights[i] = __builtin_bit_cast(float, asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(w) + i));
++        }
++        for (uint32_t offset = 0; offset < num_channels;) {
++            const uint32_t pos = token_idx * kConfig.hidden + channel_base + offset;
++            const uint32_t stripe = min(pos / stripe_elements, 6u);
++            const uint32_t length = stripe == 6 ? num_channels - offset :
++                min(num_channels - offset, (stripe + 1) * stripe_elements - pos);
++            uint32_t slots[6], keys[6];
++            #pragma unroll
++            for (uint32_t i = 0; i < 6; ++i) {
++                const uint32_t rel = (owners[i] + 8 - state.local_rank) % 8;
++                const uint32_t key = kConfig.num_max_tokens_per_rank == 128 ? owners[i] : (rel == 0 ? 0 : 1 + (rel + 6 - stripe) % 7);
++                uint32_t j = i;
++                while (j > 0 && keys[j-1] > key) {
++                    keys[j] = keys[j-1];
++                    slots[j] = slots[j-1];
++                    --j;
++                }
++                keys[j] = key;
++                slots[j] = i;
++            }
++            uint32_t packed = 0;
++            #pragma unroll
++            for (uint32_t i = 0; i < 6; ++i) {
++                const bool last = i == 5 || keys[i] != keys[i+1];
++                packed |= (slots[i] | (uint32_t(last) << 3)) << (4*i);
++            }
++            vf_combine_reduce<kRMSNorm>(ub_inputs + offset, ub_output + offset, num_inputs,
++                length, ub_square_sum.ptr(), channel_base + offset == 0, weights[slots[0]],
++                weights[slots[1]], weights[slots[2]], weights[slots[3]], weights[slots[4]],
++                weights[slots[5]], num_channels, packed);
++            offset += length;
++        }
+         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
+         if constexpr (kRMSNorm) {
+             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
+@@ -1026,7 +1070,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+             if (is_shared) {
+                 vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+             } else {
+-                vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
++                vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+             }
+             epi.m_idx_in_block += stage_valid_m;
+
+@@ -1259,7 +1303,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+
+     // Both AIVs own round-robin tokens and reduce as their producers finish
+     const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, kNumAIVs) : 0;
+-    CombineReduceState<kWorkspace> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens};
++    CombineReduceState<kWorkspace> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens, .local_rank = rank_idx};
+     if constexpr (kRMSNorm) {
+         notify<PIPE_V, PIPE_MTE2, kNumReduceStages>(kReduceInputsEmpty);
+         notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
+diff --git a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp b/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
+index 5c7efb6..562d610 100644
+--- a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
+@@ -103,6 +103,14 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
+                 asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
+         }
+
++        // SGLang casts the activation to BF16 before selecting MX scales.
++        #pragma unroll
++        for (uint32_t j = 0; j < kNumPairs; ++j) {
++            vector_bfloat16_t rounded;
++            asc_float2bfloat16_rn(rounded, value[j], pair_mask_b32, ASC_POSITION_EVEN);
++            asc_bfloat162float(value[j], rounded, asc_create_mask_b16(PAT_ALL), ASC_POSITION_EVEN);
++        }
++
+         // Reduce amax for both 32-channel groups in each SF pair
+         #pragma unroll
+         for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
+@@ -118,7 +126,7 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
+             // Round max(amax, 1e-4) / 448 up to a power of two
+             asc_select(bits[0], bits[0], bits[1], group_mask_b32);
+             asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);  // FP32 bits of 1e-4
+-            asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
++            // Select the BF16 maximum's exponent directly (floor(log2(amax)) - 8).
+             asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
+             asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
+                            reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
+@@ -129,6 +137,8 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
+
+             // Store FP8 and UE8M0 scales
+             vector_fp8_e4m3fn_t value_fp8;
++            asc_min_scalar(value[pair_idx], value[pair_idx], 448.0f, pair_mask_b32);
++            asc_max_scalar(value[pair_idx], value[pair_idx], -448.0f, pair_mask_b32);
+             asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+             asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                         reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
+@@ -160,7 +170,7 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
+ // Combine BF16 inputs in their fixed route order; input stride is num_channels
+ template <bool kRMSNorm, typename rmsnorm_type>
+ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
+-                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk) {
++                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk, float weight0, float weight1, float weight2, float weight3, float weight4, float weight5, uint32_t stride, uint32_t packed) {
+     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+@@ -180,16 +190,38 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__
+         vector_float sum0, sum1;
+         asc_duplicate_scalar(sum0, 0.0f);
+         asc_duplicate_scalar(sum1, 0.0f);
+-        auto input_ptr = inputs + channel_idx;
+-        for (uint32_t input_idx = 0; input_idx < num_inputs; ++ input_idx) {
++        vector_float peer0, peer1;
++        asc_duplicate_scalar(peer0, 0.0f);
++        asc_duplicate_scalar(peer1, 0.0f);
++        #pragma unroll
++        for (uint32_t input_idx = 0; input_idx < 6; ++ input_idx) {
+             vector_bfloat16_t value;
+             vector_float value0, value1;
+-            asc_loadalign_postupdate(value, input_ptr, num_channels);
++            const uint32_t code = (packed >> (4 * input_idx)) & 15u;
++            asc_loadalign(value, inputs + channel_idx + (code & 7u) * stride);
+
+             // Widen BF16 exactly with zero low bits
+             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+-            asc_add(sum0, sum0, value0, mask_b32);
+-            asc_add(sum1, sum1, value1, mask_b32);
++            const float w = input_idx == 0 ? weight0 : input_idx == 1 ? weight1 : input_idx == 2 ? weight2 : input_idx == 3 ? weight3 : input_idx == 4 ? weight4 : weight5;
++            asc_mul_scalar(value0, value0, w, mask_b32);
++            asc_mul_scalar(value1, value1, w, mask_b32);
++            asc_add(peer0, peer0, value0, mask_b32);
++            asc_add(peer1, peer1, value1, mask_b32);
++            if (code & 8u) {
++                vector_bfloat16_t b0, b1;
++                asc_float2bfloat16_rn(b0, peer0, mask_b32, ASC_POSITION_EVEN);
++                asc_float2bfloat16_rn(b1, peer1, mask_b32, ASC_POSITION_EVEN);
++                asc_bfloat162float(peer0, b0, mask_b16, ASC_POSITION_EVEN);
++                asc_bfloat162float(peer1, b1, mask_b16, ASC_POSITION_EVEN);
++                asc_add(sum0, sum0, peer0, mask_b32);
++                asc_add(sum1, sum1, peer1, mask_b32);
++                asc_float2bfloat16_rn(b0, sum0, mask_b32, ASC_POSITION_EVEN);
++                asc_float2bfloat16_rn(b1, sum1, mask_b32, ASC_POSITION_EVEN);
++                asc_bfloat162float(sum0, b0, mask_b16, ASC_POSITION_EVEN);
++                asc_bfloat162float(sum1, b1, mask_b16, ASC_POSITION_EVEN);
++                asc_duplicate_scalar(peer0, 0.0f);
++                asc_duplicate_scalar(peer1, 0.0f);
++            }
+         }
+
+         // Store output; RMS uses the rounded BF16 values
+diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
+index e437f67..e5c2ad1 100644
+--- a/deep_gemm/mega/inference.py
++++ b/deep_gemm/mega/inference.py
+@@ -179,6 +179,11 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
+     """
+     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
++    if (sym_buffer.num_ranks if hasattr(sym_buffer, "num_ranks") else sym_buffer.group.size()) != 8 or (
++            sym_buffer.num_experts, sym_buffer.num_topk, sym_buffer.hidden, sym_buffer.intermediate_hidden,
++            sym_buffer.num_shared_experts, sym_buffer.num_max_tokens_per_rank, y.size(0)
++        ) not in ((416, 6, 5120, 2304, 0, 4096, 4096), (416, 6, 5120, 2304, 0, 128, 128)):
++        raise ValueError("This experimental variant supports only the captured dense P8 geometry")
+     _C.fp8_fp4_mega_moe(
+         y,
+         l1_weights, l2_weights,
