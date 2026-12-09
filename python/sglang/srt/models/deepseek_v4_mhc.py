@@ -146,6 +146,7 @@ class HcSubLayer(NamedTuple):
     norm: RMSNorm
     tf32_parts: Optional[Any] = None
     bf16_parts: Optional[Any] = None
+    decode_pre_impl: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -675,7 +676,20 @@ def _npu_combine_premix(
     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 
     impl = _mhc_pre_impl()
-    if (
+    if hc.decode_pre_impl and not get_forward().is_extend_in_batch:
+        impl = hc.decode_pre_impl
+    # Standalone pre-mix is needed at model entry and after a residual change.
+    # Select by the tensor/forward contract rather than hard-coding layer IDs.
+    decode_sinkhorn = (
+        envs.SGLANG_NPU_DSV41_DECODE_FUSED_SINKHORN.get()
+        and impl == "torch_native"
+        and cfg.mult == 4
+        and x.dtype == torch.bfloat16
+        and not torch.is_grad_enabled()
+        and not get_forward().is_extend_in_batch
+        and not is_in_prefill_graph_scope()
+    )
+    if decode_sinkhorn or (
         envs.SGLANG_NPU_PREFILL_MHC_REUSE_FP32.get()
         and impl == "torch_native"
         and x.shape[0] >= 8_192
@@ -702,6 +716,7 @@ def _npu_combine_premix(
             cfg.eps,
             cfg.rms_eps,
             apply_pre,
+            fused_sinkhorn=decode_sinkhorn,
         )
     else:
         y, post_mix, comb, pre = mhc_pre_dpskv4(

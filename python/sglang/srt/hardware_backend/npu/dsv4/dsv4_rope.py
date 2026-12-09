@@ -188,7 +188,15 @@ class Dsv4NpuRoPE:
 _ROPE_MEMO_ATTR = "_dsv4_npu_rope_memo"
 
 
-def prime_rope_cos_sin(attn_modules, forward_batch, positions) -> None:
+def prime_rope_cos_sin(
+    attn_modules,
+    forward_batch,
+    positions,
+    *,
+    cache_dtype: torch.dtype = torch.bfloat16,
+    allow_build: bool = False,
+) -> None:
+    """Gather one BF16 cos/sin pair per frequency table for this forward."""
     memo: dict = {}
     for attn in attn_modules:
         freqs_cis = attn.freqs_cis
@@ -202,12 +210,16 @@ def prime_rope_cos_sin(attn_modules, forward_batch, positions) -> None:
             torch.bfloat16,
             view_4d=True,
             inverse=False,
-            allow_build=False,
-            cache_dtype=torch.bfloat16,
+            allow_build=allow_build,
+            cache_dtype=cache_dtype,
         )
         memo[fwd_key] = (positions, cos, sin)
         memo[(id(freqs_cis), torch.bfloat16, True)] = (positions, cos, -sin)
     setattr(forward_batch, _ROPE_MEMO_ATTR, memo)
+
+
+def clear_rope_cos_sin(forward_batch) -> None:
+    forward_batch.__dict__.pop(_ROPE_MEMO_ATTR, None)
 
 
 def rope_cos_sin(
@@ -218,7 +230,10 @@ def rope_cos_sin(
     dtype: torch.dtype,
     *,
     inverse: bool = False,
+    cache_dtype: Optional[torch.dtype] = None,
+    allow_build: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read the current forward's RoPE rows or gather them from the table."""
     memo = getattr(forward_batch, _ROPE_MEMO_ATTR, None)
     entry = memo.get((id(freqs_cis), dtype, inverse)) if memo is not None else None
     if entry is not None and entry[0] is positions:
@@ -226,12 +241,13 @@ def rope_cos_sin(
     # bf16 tables are ensured at layer init; gathering in the activation dtype
     # skips the fp32-gather + cast pair. Bit-identical values: rounding the
     # table once equals rounding each gathered element.
-    cache_dtype = dtype if dtype == torch.bfloat16 else torch.float32
+    if cache_dtype is None:
+        cache_dtype = dtype if dtype == torch.bfloat16 else torch.float32
     return Dsv4NpuRoPE.for_freqs(freqs_cis, rotary_emb).get_cos_sin(
         positions,
         dtype,
         view_4d=True,
         inverse=inverse,
-        allow_build=False,
+        allow_build=allow_build,
         cache_dtype=cache_dtype,
     )

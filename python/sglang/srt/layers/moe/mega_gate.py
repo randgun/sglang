@@ -191,7 +191,10 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
         if hit is not None and hit[0] is bound and hit[1] is image_input_ids:
             return hit[2], hit[3]
     valid = None
-    if bound is not None:
+    draft = getattr(forward_batch, "_draft_gate_rows", None)
+    if draft is not None and draft[0] is bound and draft[1].numel() == num_tokens:
+        valid = draft[1]
+    elif bound is not None:
         valid = (
             torch.arange(num_tokens, device=device, dtype=torch.int32)
             < bound.reshape(-1)[:1]

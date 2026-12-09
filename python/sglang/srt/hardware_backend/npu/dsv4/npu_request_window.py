@@ -92,11 +92,24 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
     group_pages: torch.Tensor
     group_pages_max: int
     has_history: bool = True
+    direct_ring: bool = False
 
     def copy_(self, other: "NPUWindowLayout") -> None:
+        if self.direct_ring:
+            # Geometry and empty staging fields stay fixed for this graph bucket.
+            # commit_tags aliases pos; write_loc and commit_dst differ in dtype.
+            for name in (
+                "req",
+                "pos",
+                "indices",
+                "lengths",
+                "write_loc",
+                "commit_dst",
+                "commit_mask",
+            ):
+                getattr(self, name).copy_(getattr(other, name))
+            return
         super().copy_(other)
-        # base/group_pages stay fixed per graph bucket; commit_tags aliases
-        # positions, which the base copy already refreshed.
         names = ["kv_lens", "commit_src", "commit_dst"]
         if self.commit_tags is not self.pos:
             names.append("commit_tags")
@@ -344,6 +357,47 @@ class NPURequestWindow(RequestWindow):
             self._graph_geometry[key] = geometry
         return geometry, slots
 
+    def _direct_ring_layout(self, geometry, req, pos, live, window):
+        """Address one Decode/Verify graph bucket without a history gather."""
+        lookback = torch.arange(window, device=pos.device)
+        # The first query may see at most W-1 preceding tokens. Follow the
+        # same floor as the staged path even if padded positions are repeated.
+        floor = (pos[geometry.first] - (window - 1)).clamp_min(0)
+        lengths = torch.where(live, (pos - floor + 1).clamp(0, window), 0)
+        ring_base = req * self.capacity
+        offset = pos.remainder(self.capacity)
+        dst = torch.where(live, ring_base + offset, self.sink_row)
+        # capacity >= window: the lookback can wrap at most once per query.
+        delta = offset[:, None] - lookback
+        read = ring_base[:, None] + torch.where(delta < 0, delta + self.capacity, delta)
+        indices = torch.where(lookback < lengths[:, None], read, -1).int()
+        # No payload is staged. Empty views also keep dummy initialization
+        # from populating history tags for a gather that will never run.
+        empty = pos[:0]
+        return NPUWindowLayout(
+            req=req,
+            pos=pos,
+            indices=indices,
+            lengths=lengths.int(),
+            write_loc=dst.int(),
+            commit_dst=dst,
+            commit_src=empty,
+            commit_tags=pos,
+            commit_mask=live,
+            history_req=empty,
+            history_pos=empty,
+            history_loc=empty,
+            history_src=empty,
+            history_valid=live[:0],
+            size=geometry.size,
+            kv_lens=geometry.counts.int(),
+            base=geometry.base,
+            group_pages=geometry.pages,
+            group_pages_max=geometry.max_pages,
+            has_history=False,
+            direct_ring=True,
+        )
+
     def build_layout(
         self,
         req,
@@ -356,6 +410,7 @@ class NPURequestWindow(RequestWindow):
         graph=False,
         cache_geometry=False,
         history_needed=True,
+        direct_ring=False,
     ) -> NPUWindowLayout:
         counts = torch.as_tensor(extend_lens_cpu, dtype=torch.int64, device="cpu")
         rows = positions.numel()
@@ -377,6 +432,13 @@ class NPURequestWindow(RequestWindow):
         owner = geometry.owner
         row_req = slots[owner]
         pos = positions.reshape(-1).to(torch.int64)
+        if direct_ring:
+            active = (
+                torch.ones_like(pos, dtype=torch.bool)
+                if live is None
+                else live.reshape(-1).bool()
+            )
+            return self._direct_ring_layout(geometry, row_req, pos, active, window)
         live_req = None
         if live is not None:
             live = live.reshape(-1).to(torch.bool)
@@ -551,9 +613,12 @@ class NPURequestWindow(RequestWindow):
 
     def _commit_rows(self, layer: int, layout: NPUWindowLayout, rows: slice) -> None:
         dst = layout.commit_dst[rows]
-        _row_view(self.state[layer]).index_copy_(
-            0, dst, _row_view(self.workspace).index_select(0, layout.commit_src[rows])
-        )
+        if not layout.direct_ring:
+            _row_view(self.state[layer]).index_copy_(
+                0,
+                dst,
+                _row_view(self.workspace).index_select(0, layout.commit_src[rows]),
+            )
         self.tags[layer].index_copy_(0, dst, layout.commit_tags[rows])
 
     def initialize_dummy_history(self) -> None:
@@ -566,7 +631,9 @@ class NPURequestWindow(RequestWindow):
         self.prepared = None
 
     def buffer(self, layer: int) -> torch.Tensor:
-        """Copy the layer's history rows into the workspace and return it."""
+        """Return the layer's ring or populate the staged workspace."""
+        if getattr(self.layout, "direct_ring", False):
+            return self.state[layer]
         if self.prepared != layer:
             layout = self.layout
             if layout is None:
@@ -620,6 +687,7 @@ class NPURequestWindowController:
         device: torch.device,
         graph_metadata,
         graph_tokens_per_req: int,
+        direct_ring: bool = False,
     ) -> None:
         self.window = window
         self.page_size = page_size
@@ -628,6 +696,10 @@ class NPURequestWindowController:
         # The backend rebinds graph_metadata when graph buffers are built.
         self.graph_metadata = graph_metadata
         self.graph_tokens_per_req = graph_tokens_per_req
+        # Every query may read the previous W-1 tokens. Verify writes its whole
+        # block before the first query reads history, even if it later rejects
+        # the suffix. Both ranges must fit in one ring without aliasing.
+        self._direct_ring_enabled = direct_ring and not window.segmented
         self._graph_page_tables: dict[tuple, torch.Tensor] = {}
 
     def _page_table(self, layout, width: int):
@@ -735,6 +807,13 @@ class NPURequestWindowController:
         rows = bs * num_draft
         raw_bs = bs - int(getattr(forward_batch, "num_padding", 0) or 0)
         live = token_live_rows(forward_batch, rows, raw_bs, self.page_size, self.device)
+        direct = (
+            self._direct_ring_enabled
+            and window.capacity >= self.sliding_window - 1 + num_draft
+        )
+        if direct and live is None:
+            # A fully padded capture must not write any persistent request row.
+            live = torch.zeros(rows, dtype=torch.bool, device=self.device)
         layout = window.build_layout(
             forward_batch.req_pool_indices[:bs],
             forward_batch.positions[:rows],
@@ -742,6 +821,7 @@ class NPURequestWindowController:
             window=self.sliding_window,
             live=live,
             graph=True,
+            direct_ring=direct,
         )
         window.activate(layout)
         metadata.request_window_layout = layout
@@ -790,6 +870,7 @@ class NPURequestWindowController:
                 window=self.sliding_window,
                 live=live,
                 graph=True,
+                direct_ring=layout.direct_ring,
             )
         )
 

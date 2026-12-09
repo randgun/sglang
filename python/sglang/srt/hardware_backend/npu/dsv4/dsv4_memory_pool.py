@@ -17,8 +17,9 @@ the cycle request-bank ABI instead. There is no paged state allocator or
 
 from __future__ import annotations
 
+import collections.abc
 import logging
-from typing import Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 import torch_npu
@@ -30,6 +31,7 @@ from sgl_kernel_npu.operators.mem_cache import (
 )
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
@@ -48,7 +50,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
 )
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
 
@@ -451,7 +456,10 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
     :meth:`set_index_k_scale` is not used.
     """
 
-    def __init__(self, *args, kernel_page_size: int, **kwargs):
+    def __init__(
+        self, *args, kernel_page_size: int, packed_pages: bool = False, **kwargs
+    ):
+        self.packed_pages = packed_pages
         super().__init__(*args, kernel_page_size=kernel_page_size, **kwargs)
 
     def _npu_index_row_dims(self) -> Tuple[int, int, torch.dtype, torch.dtype]:
@@ -462,9 +470,37 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         return layout.indexer_kv_info(self.index_head_dim)
 
     def contiguous_page_row_buffers(self) -> List[torch.Tensor]:
+        if self.packed_pages:
+            return self.packed_index_k
         if is_npu_arch35():
             return super().contiguous_page_row_buffers()
         return [buf.view(torch.uint8).flatten(1) for buf in self.index_k_buffer]
+
+    def _create_buffer(self):
+        if not self.packed_pages:
+            super()._create_buffer()
+            return
+        self.index_k_with_scale_buffer = None
+        page_size = self._kernel_page_size
+        pages = (self.size + page_size + 1) // page_size
+        key_width, scale_width, _, _ = self._npu_index_row_dims()
+        key_bytes = page_size * key_width
+        page_bytes = page_size * (key_width + scale_width)
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            self.packed_index_k = [
+                torch.zeros((pages, page_bytes), dtype=torch.uint8, device=self.device)
+                for _ in range(self.layer_num)
+            ]
+        # QLI consumes split views with a page stride. DeepGEMM consumes the
+        # whole record as one page of key bytes followed by scale bytes.
+        self.index_k_buffer = [
+            buf[:, :key_bytes].view(pages, page_size, 1, key_width)
+            for buf in self.packed_index_k
+        ]
+        self.index_scale_buffer = [
+            buf[:, key_bytes:].view(pages, page_size, 1, scale_width)
+            for buf in self.packed_index_k
+        ]
 
     def set_index_k_scale(self, layer_id, loc, index_k, index_k_scale):
         if is_npu_arch35():
@@ -761,6 +797,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         force_fp4: bool = False,
         global_page_size: Optional[int] = None,
         index_k_page8: bool = False,
+        compress_ratio: Optional[int] = None,
     ) -> NPUDeepSeekV4IndexerPool:
         assert not index_k_page8, (
             "index_k_page8 is a CUDA/AITER fp4 layout; the NPU pool expresses "
@@ -772,8 +809,29 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 "force_fp4 indexer pools on NPU are the DeepSeek-V4.1 low-ratio "
                 f"pools, but compression_ratios={list(self.compression_ratios)}"
             )
-            # Ratios 1 and 2 share the same packed-fp4 row shape, told apart
-            # only by ``size``, so the pool needs no ratio-derived state.
+            use_c1 = (
+                compress_ratio == 1 and envs.SGLANG_NPU_DSV41_C1_DEEPGEMM_INDEXER.get()
+            )
+            use_c2 = (
+                compress_ratio == 2 and envs.SGLANG_NPU_DSV41_C2_DEEPGEMM_INDEXER.get()
+            )
+            arch35 = is_npu_arch35()
+            packed_pages = (
+                (use_c1 or use_c2)
+                and arch35
+                and page_size in (64, 128)
+                and get_parallel().attn_cp_size == 1
+                and get_disagg().disaggregation_mode == "null"
+            )
+            if packed_pages:
+                if use_c1:
+                    from sglang.srt.hardware_backend.npu.dsv4.dsv41_c1_mqa import c1_mqa_ops
+
+                    packed_pages = c1_mqa_ops() is not None
+                else:
+                    from sglang.srt.hardware_backend.npu.dsv4.dsv41_c2_mqa import c2_mqa_ops
+
+                    packed_pages = c2_mqa_ops() is not None
             pool = DSV41NPUIndexerPool(
                 size,
                 page_size,
@@ -783,12 +841,13 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 device,
                 enable_memory_saver,
                 kernel_page_size=page_size,
-                use_fp4_indexer=is_npu_arch35(),
+                packed_pages=packed_pages,
+                use_fp4_indexer=arch35,
                 global_page_size=global_page_size,
             )
             # Same fp4 reference-rounding marker the base sets for `force_fp4`
             # pools; index_k_page8 is CUDA/AITER-only and stays False here.
-            pool.index_k_rne = is_npu_arch35()
+            pool.index_k_rne = arch35
             return pool
         # Indexer shares C4 addresses and therefore uses the same native page.
         return NPUDeepSeekV4IndexerPool(
@@ -846,10 +905,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"not tile a full page of {slots_per_full_page} slots"
             )
             index_pages_per_full_page = slots_per_full_page // indexer_pool.page_size
-            for buf in (
-                *indexer_pool.index_k_buffer,
-                *indexer_pool.index_scale_buffer,
-            ):
+            for buf in indexer_pool.contiguous_page_row_buffers():
                 if not buf.numel():
                     continue  # A3 BF16 index K has no scale payload to transfer.
                 data_ptrs.append(buf.data_ptr())
@@ -999,6 +1055,22 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         return self._indexer_pool(item.compress_ratio).get_index_k(
             item.compress_layer_id
         )
+
+    def has_mqa_index_cache(self, ratio: int) -> bool:
+        """Whether this ratio selected the packed DeepGEMM index layout."""
+        if ratio not in (1, 2):
+            return False
+        pool = self.index_pools.get(ratio)
+        return pool is not None and pool.packed_pages
+
+    def get_mqa_index_cache(self, layer_id: int) -> Optional[torch.Tensor]:
+        """Return the shared page of key and scale bytes for this layer."""
+        item = self.layer_mapping[layer_id]
+        if not self.has_mqa_index_cache(item.compress_ratio):
+            return None
+        self.wait_layer_transfer(layer_id)
+        index_pool = self._indexer_pool(item.compress_ratio)
+        return index_pool.packed_index_k[item.compress_layer_id]
 
     def get_index_scale(self, layer_id: int) -> torch.Tensor:
         """The layer's indexer-K scale buffer (one uint8 E8M0 per 32 values)."""
@@ -1309,11 +1381,33 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         eps: float,
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> None:
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
+            Dsv4NpuRoPE,
+            rope_cos_sin,
+        )
+
         kv_out = torch_npu.npu_rms_norm(kv, kv_weight, eps)[0]
+
         rope_dim = freqs_cis.shape[-1] * 2
-        _apply_swa_rope(
-            kv_out, rope_dim, *_gather_swa_rope(freqs_cis, positions, kv_out.dtype)
+
+        cos, sin = rope_cos_sin(
+            freqs_cis,
+            None,
+            forward_batch,
+            positions,
+            kv_out.dtype,
+            cache_dtype=torch.float32,
+            allow_build=True,
+        )
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            kv_out.reshape(kv_out.shape[0], -1, kv_out.shape[-1]),
+            None,
+            cos,
+            sin,
+            qk_nope_dim=kv_out.shape[-1] - rope_dim,
         )
 
         # Window and draft-ring stores resolve dead rows to their own sinks.
@@ -1328,7 +1422,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     def _store_528b_draft_commit(
         self,
         pool: DSV41NPUSingleKVPool,
-        stages: Iterable[tuple[int, torch.Tensor, torch.Tensor, float, torch.Tensor]],
+        stages: collections.abc.Iterable[tuple[int, torch.Tensor, torch.Tensor, float, torch.Tensor]],
         swa_loc: torch.Tensor,
         positions: torch.Tensor,
     ) -> None:

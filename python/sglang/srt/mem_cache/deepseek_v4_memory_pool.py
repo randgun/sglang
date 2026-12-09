@@ -1812,6 +1812,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 device,
                 enable_memory_saver,
                 force_fp4=True,
+                compress_ratio=ratio,
                 # only the candidate consumers (ratio 1) score a subset of blocks
                 index_k_page8=ratio == 1 and index_k_page8,
             )
@@ -1921,6 +1922,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         force_fp4: bool = False,
         global_page_size: Optional[int] = None,
         index_k_page8: bool = False,
+        compress_ratio: Optional[int] = None,
     ) -> DeepSeekV4IndexerPool:
         """Build the c4 lightning-indexer K pool (packed CUDA layout).
         Overridden by :class:`DSV4NPUTokenToKVPool` to swap in the
