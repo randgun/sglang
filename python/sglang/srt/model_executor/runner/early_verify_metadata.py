@@ -38,6 +38,12 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     same_tensor_view,
 )
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
+from sglang.srt.utils.device import (
+    create_device_event,
+    create_device_stream,
+    current_device_stream,
+    device_stream_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +66,9 @@ class _StagedVerifyInputs(msgspec.Struct, frozen=True):
 
 class EarlyVerifyMetadata:
     def __init__(self, *, device, log_every: int) -> None:
-        self._stream = torch.cuda.Stream(device=device)
-        self._done = torch.cuda.Event()
+        self._device = torch.device(device)
+        self._stream = create_device_stream(self._device)
+        self._done = create_device_event(self._device)
         self._staged: Optional[_StagedVerifyInputs] = None
         self._log_every = log_every
         self.staged_ct = 0
@@ -77,12 +84,12 @@ class EarlyVerifyMetadata:
         key,
         registry: CudaGraphBufferRegistry,
         sources: VerifyInputSources,
-        after: torch.cuda.Event,
+        after,
     ) -> None:
         self.discard()
         self._stream.wait_event(after)
         slot_sources = msgspec.structs.asdict(sources)
-        with torch.cuda.stream(self._stream):
+        with device_stream_context(self._stream):
             registry.copy_slots(slot_sources)
             glue.replay(key)
             self._done.record()
@@ -145,5 +152,5 @@ class EarlyVerifyMetadata:
     def discard(self) -> None:
         """Order the current stream after any staged side-stream work."""
         if self._staged is not None:
-            torch.cuda.current_stream().wait_event(self._done)
+            current_device_stream(self._device).wait_event(self._done)
             self._staged = None

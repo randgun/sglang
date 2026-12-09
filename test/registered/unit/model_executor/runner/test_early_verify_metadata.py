@@ -79,7 +79,10 @@ def _variants(span=16):
     )
 
 
-def _staging_runner(calls, *, captured=lambda key: key[0] != 4):
+_UNSET = object()
+
+
+def _staging_runner(calls, *, captured=lambda key: key[0] != 4, variants=_UNSET):
     runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
     runner._early_verify_metadata = SimpleNamespace(
         stage=lambda **kw: calls.append(("stage", kw["key"], kw["after"])),
@@ -90,7 +93,7 @@ def _staging_runner(calls, *, captured=lambda key: key[0] != 4):
     runner.capture_bs = [1, 2, 4]
     runner.captured_req_width = 3
     runner.buffer_registry = None
-    runner.attention_graph_variants = _variants()
+    runner.attention_graph_variants = _variants() if variants is _UNSET else variants
     runner._metadata_glue = SimpleNamespace(is_captured=captured)
     return runner
 
@@ -120,6 +123,33 @@ def test_runner_stages_only_captured_unpadded_early_variant_keys():
     assert runner._glue_key(2, mode, DSV41_CANDIDATE_UNFILTERED) == key
     assert runner._glue_key(2, mode, "candidate_all") != key
     assert calls == [("discard", None)] * 2 + [("stage", key, HEAD)] * 3
+
+
+def test_runner_stages_without_variant_machinery():
+    """The NPU A5 backend has no attention variants: the stage shares the
+    replay's glue key (variant None in every key, no early suffix) and skips
+    the variant gate, while the bs/shape guards still apply."""
+    calls = []
+    runner = _staging_runner(calls, variants=None)
+    mode = str(ForwardMode.TARGET_VERIFY)
+
+    def stage(bs):
+        return runner.stage_verify_metadata_early(
+            seq_lens=torch.zeros(bs),
+            req_pool_indices=torch.zeros(bs),
+            out_cache_loc=torch.zeros(bs * 3),
+            positions=torch.zeros(bs * 3),
+            max_seq_len=None,
+            after=HEAD,
+        )
+
+    assert not stage(3)  # padded to 4 at replay
+    assert not stage(4)  # glue graph not captured yet
+    assert stage(2)
+    key = runner._glue_key(2, mode, None)
+    # The replay builds the same key: no "early" suffix, variant None appended.
+    assert key == (2, mode, mode, None)
+    assert calls == [("discard", None)] * 2 + [("stage", key, HEAD)] * 1
 
 
 def test_runner_takes_only_an_unpadded_captured_replay():

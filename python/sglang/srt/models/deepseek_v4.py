@@ -778,6 +778,30 @@ def _freqs_cis_to_cos_sin(
     return cos, sin
 
 
+_V41F_COS_SIN_TABLES: dict[
+    Tuple[Tuple[Tuple[str, object], ...], str], torch.Tensor
+] = {}
+
+
+def _shared_cos_sin_table(rope_kwargs: dict, device: torch.device) -> torch.Tensor:
+    """Interleaved ``[max_pos, rope_dim]`` fp32 table shared across layers.
+
+    ``setup_v41f_qkv_lora`` runs per layer, and ``precompute_cos_sin_table``
+    has no cache of its own -- each layer paid a fresh full-length fp32 copy
+    (~256 MB x 40 layers ~= 10 GB). The table is a pure function of the rope
+    kwargs, so one entry per (kwargs, device) serves every layer with the same
+    RoPE configuration; layers with a distinct compress ratio get their own.
+    """
+    key = (tuple(sorted(rope_kwargs.items())), str(device))
+    table = _V41F_COS_SIN_TABLES.get(key)
+    if table is None:
+        from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
+
+        table = precompute_cos_sin_table(**rope_kwargs).to(device)
+        _V41F_COS_SIN_TABLES[key] = table
+    return table
+
+
 def _fp8_wo_a_einsum(
     o_fp8: torch.Tensor,
     o_s: torch.Tensor,
@@ -2001,14 +2025,10 @@ class MQALayer(MqaAttentionBase):
         except Exception as err:
             logger.warning("v41f_qkv_lora weight prep failed: %s", err)
             return
-        from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
-
         self._v41f_qkv_w = (qkv_w.detach().contiguous(), qkv_scale)
         self._v41f_qb_w = (qb_w.detach().contiguous(), qb_scale)
         self._v41f_index_q_dim = index_q_dim
-        self._v41f_cos_sin = precompute_cos_sin_table(**self.rope_kwargs).to(
-            qkv_w.device
-        )
+        self._v41f_cos_sin = _shared_cos_sin_table(self.rope_kwargs, qkv_w.device)
         self.use_v41f_qkv_lora = True
         # A5 FlashMLA decode can take the raw q_b and fuse Q-RoPE + attention +
         # O-RoPE + the output FP8 cast. It only pays off when the fused WV+O

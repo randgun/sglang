@@ -1335,6 +1335,13 @@ class Envs:
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Overlap A5 V4.1 DSpark verify metadata with the model prelude in the graph.
     SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM = EnvBool(False)
+    # Refresh A5 V4.1 DSpark verify metadata (request window + kernel dispatch
+    # tables) through the out-of-graph replay pipeline instead of inside the
+    # captured verify graph: the glue graph captures the refresh, and the early
+    # stage (SGLANG_OPT_DSV41_TARGET_METADATA_EARLY) runs it on a side stream
+    # beside the draft graph. The in-graph fork
+    # (SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM) is unused under this flag.
+    SGLANG_NPU_DSV41_VERIFY_METADATA_OUT_OF_GRAPH = EnvBool(False)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill
     # chunk up to this many tokens runs it too. Larger chunks keep the unfused
