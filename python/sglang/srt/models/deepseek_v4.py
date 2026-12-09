@@ -1600,6 +1600,26 @@ class MQALayer(MqaAttentionBase):
             self.alt_streams_indexer = None
 
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
+        self._prefill_kv_stream = None
+        self._prefill_qnorm_mx = (
+            _is_npu and self.is_dsv41 and envs.SGLANG_A5_PREFILL_QNORM_MX.get()
+        )
+        self._prefill_index_qw = (
+            _is_npu and self.is_dsv41 and envs.SGLANG_A5_PREFILL_INDEX_QW.get()
+        )
+        if (
+            _is_npu
+            and self.is_dsv41
+            and self.use_npu_arch35_mxfp8_wo_a
+            and self.n_local_heads == 64
+            and self.head_dim == 512
+            and envs.SGLANG_A5_PREFILL_QKV_OVERLAP.get()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.prefill_kv_stream import kv_stream
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if is_npu_arch35():
+                self._prefill_kv_stream = kv_stream(torch.npu.current_device())
 
         self.compressor = None
         self.indexer = None
@@ -2919,6 +2939,7 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[_NPUTailAttentionInputs]]:
         tail_attention = None
+        prefill_index_q = None
         x_linear = x_quant if x_quant is not None else x
         use_cp = is_cp_active(forward_batch)
         if (
@@ -3173,15 +3194,68 @@ class MQALayer(MqaAttentionBase):
             elif not (unified and fuse_verify and not fuse_verify_fp8):
                 kv = None
         elif _is_npu:
-            q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
+            early_kv = None
+            if (
+                self._prefill_kv_stream is not None
+                and x.shape[0] >= 1024
+                and x.dtype == torch.bfloat16
+                and not use_cp
+                and not in_replay_tail_graph()
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and getattr(attn_backend, "use_dsv41_flashmla", None) is False
+                and getattr(attn_backend.forward_metadata, "dsv41_win_floor", None)
+                is None
+                and not torch.nn.modules.module._global_forward_hooks
+                and not torch.nn.modules.module._global_forward_pre_hooks
+                and not any(
+                    mod._forward_hooks or mod._forward_pre_hooks
+                    for mod in (self.q_norm, self.kv_norm, self.wq_b)
+                )
+                and (
+                    qkv_a is not None
+                    or not (self.wkv._forward_hooks or self.wkv._forward_pre_hooks)
+                )
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.prefill_kv_stream import (
+                    prepare_kv,
+                )
+
+                early_kv = prepare_kv(
+                    self, x, qkv_a, native_mx_input, forward_batch, positions
+                )
+            qb_inputs = None
+            if (
+                (self._prefill_qnorm_mx or self._prefill_index_qw)
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and not use_cp
+                and forward_batch.spec_info is None
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.prefill_qb import prepare_qb
+
+                qb_inputs = prepare_qb(
+                    self,
+                    q_lora,
+                    fuse_norm=self._prefill_qnorm_mx,
+                    # A graph break consumes live rows from its own context.
+                    share_index=self._prefill_index_qw
+                    and self.compress_ratio in (1, 2)
+                    and not in_replay_tail_graph()
+                    and not _low_ratio_sources_break(attn_backend, forward_batch),
+                )
+            if qb_inputs is None:
+                q_lora = self.q_norm(q_lora)
+                q, _ = self.wq_b(q_lora)
+            else:
+                q_lora, q, prefill_index_q = qb_inputs
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
             if self.q_head_norm:
                 q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
-            if qkv_a is not None:
+            if early_kv is not None:
+                kv, cos4, sin4 = early_kv
+            elif qkv_a is not None:
                 kv = qkv_a[..., self.q_lora_rank :]
             elif shared_q is not None:
                 kv = _apply_pre_quantized(self.wkv, shared_q)
@@ -3196,18 +3270,22 @@ class MQALayer(MqaAttentionBase):
                     reported.add(x.shape[0])
             else:
                 kv, _ = self.wkv(x)
-            kv = self.kv_norm(kv)
-
-            cos4, sin4 = self._get_npu_rope_position_cache(
-                forward_batch, positions, q.dtype, inverse=False
-            )
+            if early_kv is None:
+                kv = self.kv_norm(kv)
+                cos4, sin4 = self._get_npu_rope_position_cache(
+                    forward_batch, positions, q.dtype, inverse=False
+                )
             Dsv4NpuRoPE.apply_rotary_mul_inplace(
                 q,
-                kv.unsqueeze(1),
+                None if early_kv is not None else kv.unsqueeze(1),
                 cos4,
                 sin4,
                 qk_nope_dim=self.qk_nope_head_dim,
             )
+            if early_kv is not None:
+                # Publish to the cache on the same stream and in the same order
+                # as baseline. No event or data escapes this graph segment.
+                torch.npu.current_stream(x.device).wait_stream(self._prefill_kv_stream)
             kv_for_cache = kv
             if use_cp:
                 kv_for_cache = cp_gather_full_sequence_states(
@@ -3313,6 +3391,15 @@ class MQALayer(MqaAttentionBase):
         ):
             if _low_ratio_sources_break(attn_backend, forward_batch):
                 bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
+            elif prefill_index_q is not None:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    index_q_b=prefill_index_q,
+                )
             else:
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
@@ -4088,20 +4175,44 @@ class MQALayer(MqaAttentionBase):
         cos4, sin4 = self._get_npu_rope_position_cache(
             forward_batch, positions, o.dtype, inverse=True
         )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            o,
-            None,
-            cos4,
-            sin4,
-            qk_nope_dim=self.qk_nope_head_dim,
-        )
-        o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
-            o, dst_type=torch.float8_e4m3fn
-        )
-        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
-        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
-        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        if (
+            envs.SGLANG_A5_PREFILL_WOA_PREP.get()
+            and self.is_dsv41
+            and 2048 <= o.shape[0] <= 32768
+            and o.shape[1:] == (64, 512)
+            and self.n_local_groups == 8
+            and self.qk_nope_head_dim == 448
+            and o.stride(-1) == 1
+            and (o.shape[0] - 1) * o.stride(0) + 63 * o.stride(1) + 511 < 2**31
+            and cos4.shape == sin4.shape == (o.shape[0], 1, 1, 64)
+            and cos4.dtype == sin4.dtype == torch.bfloat16
+            and cos4.is_contiguous()
+            and sin4.is_contiguous()
+            and not getattr(get_attn_backend(), "use_dsv41_flashmla", True)
+            and getattr(get_attn_backend().forward_metadata, "dsv41_win_floor", None)
+            is None
+            and not in_replay_tail_graph()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.out_proj_quant import (
+                inverse_rope_mxfp8_mn_major,
+            )
+
+            # MQSMLA returned BF16. Write the input pair in WoA's actual layout;
+            # the attention and both projection GEMMs stay unchanged.
+            x_fp8, x_sf = inverse_rope_mxfp8_mn_major(
+                o, cos4, sin4, self.n_local_groups
+            )
+        else:
+            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                o, None, cos4, sin4, qk_nope_dim=self.qk_nope_head_dim
+            )
+            o = o.view(o.shape[0], self.n_local_groups, -1)
+            x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+                o, dst_type=torch.float8_e4m3fn
+            )
+            # Pack two E8M0 bytes per int16, then convert to WoA's MN-major layout.
+            x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
+            x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
         t = x_fp8.shape[0]
         mid_dim = self.n_local_groups * self.o_lora_rank
         mid_fp8 = torch.empty(

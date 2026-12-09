@@ -675,7 +675,31 @@ def _npu_combine_premix(
     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 
     impl = _mhc_pre_impl()
+    fused = None
     if (
+        envs.SGLANG_A5_PREFILL_BOUNDARY_MHC.get()
+        and not os.environ.get("SGLANG_MHC_IMPL")
+        and impl in ("auto", "torch_native")
+        and x.shape[0] >= 16_384
+        and x.device.type == "npu"
+        and not cfg.cp_prefill
+        and get_forward().is_extend_in_batch
+        and not torch.is_grad_enabled()
+        and not is_batch_invariant_mode_enabled()
+        and not is_in_prefill_graph_scope()
+        and not torch.npu.is_current_stream_capturing()
+        and is_npu_arch35()
+    ):
+        from sglang.srt.hardware_backend.npu.prefill_mhc_fp32_reuse import (
+            try_recipes_premix,
+        )
+
+        # combine() already bypassed this function if MegaMHC handed off
+        # normalized rows. Never fuse across an Engram or a row selection.
+        fused = try_recipes_premix(hc, x, apply_pre)
+    if fused is not None:
+        y, post_mix, comb, pre = fused
+    elif (
         envs.SGLANG_NPU_PREFILL_MHC_REUSE_FP32.get()
         and impl == "torch_native"
         and x.shape[0] >= 8_192

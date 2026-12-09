@@ -93,7 +93,29 @@ def mega_gate_supported(moe) -> bool:
     )
 
 
-def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
+def _ascend_prefill_gate_tile(moe, rows, forward_batch):
+    if not (
+        _is_npu
+        and envs.SGLANG_A5_PREFILL_TILED_GATE.get()
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_extend_without_speculative()
+    ):
+        return 0
+    dispatcher = getattr(moe.experts, "dispatcher", None)
+    if getattr(dispatcher, "_deepgemm_tile_barrier_group", None) is None:
+        return 0
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    cap = min(
+        dispatcher._fused_buffer_capacity,
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get(),
+    )
+    return cap if 0 < cap < rows and is_npu_arch35() else 0
+
+
+def should_use_mega_gate(
+    moe, hidden_states: torch.Tensor, forward_batch, *, allow_ascend_tiles=False
+) -> bool:
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get() or forward_batch is None:
         return False
     # Prefill, decode and verify; draft extend keeps the regular router.
@@ -103,7 +125,14 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     return (
         (mode.is_decode() or mode.is_extend())
         and moe.mega_gate_supported
-        and 0 < hidden_states.shape[0] <= max_rows
+        and (
+            0 < hidden_states.shape[0] <= max_rows
+            or (
+                allow_ascend_tiles
+                and _ascend_prefill_gate_tile(moe, hidden_states.shape[0], forward_batch)
+                > 0
+            )
+        )
         and not get_forward().sp_active
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.is_contiguous()
@@ -259,13 +288,19 @@ def run_mega_gate(
 
     routed_scaling_factor = float(moe.routed_scaling_factor)
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk
-    in_buffer = buf is not None and not _captures_routed_experts(moe)
+    tile = _ascend_prefill_gate_tile(moe, num_tokens, forward_batch)
+    in_buffer = not tile and buf is not None and not _captures_routed_experts(moe)
     to_physical_map = logical_count = None
     if in_buffer and dispatch_info is not None:
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
         # under EPLB the gate must map logical ids in-kernel to stay on this path.
         to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
-    weights, ids = bf16_mega_gate(
+    gate = bf16_mega_gate
+    if tile:
+        from sglang.srt.hardware_backend.npu.moe.tiled_gate import tiled_gate
+
+        gate = functools.partial(tiled_gate, tile_rows=tile)
+    weights, ids = gate(
         hidden_states,
         moe.gate.weight,
         moe.config.num_experts_per_tok,

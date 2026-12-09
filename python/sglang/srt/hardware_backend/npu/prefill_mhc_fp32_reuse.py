@@ -20,10 +20,76 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Reuse the sgl-kernel-npu eager reference FP32 workspace."""
+"""Ascend eager prefill implementations of the materialized mHC boundary."""
+
+import logging
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
+
+
+@lru_cache(maxsize=1)
+def _recipes_premix_op():
+    """Bind the optional Recipes entry for the A5 CANN 9.3 candidate."""
+    try:
+        from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
+        release = detect_cann_version()
+    except (ImportError, OSError, RuntimeError, ValueError):
+        release = getattr(torch.version, "cann", None)
+    if not (release or "").startswith("9.3."):
+        return None
+    try:
+        from sgl_kernel_npu._third_party.sgl_cann_recipes_infer import npu_hc_pre_v2
+    except (ImportError, OSError):
+        logging.getLogger(__name__).warning(
+            "A5 prefill boundary mHC: Recipes npu_hc_pre_v2 unavailable; "
+            "keeping the existing implementation."
+        )
+        return None
+    logging.getLogger(__name__).info(
+        "A5 prefill boundary mHC: using Recipes npu_hc_pre_v2"
+    )
+    return npu_hc_pre_v2
+
+
+def try_recipes_premix(hc, x, previous_pre):
+    """Collapse with the previous pre, but compute all three new coefficients."""
+    cfg = hc.cfg
+    if (
+        x.shape[1:] != (4, 5120)
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or cfg.mult != 4
+        or cfg.sinkhorn_iters != 20
+        or previous_pre.shape != x.shape[:2]
+        or hc.fn.shape != (24, 4 * 5120)
+        or hc.scale.shape != (3,)
+        or hc.base.shape != (24,)
+        or any(
+            t.dtype != torch.float32 or t.device != x.device or not t.is_contiguous()
+            for t in (previous_pre, hc.fn, hc.base, hc.scale)
+        )
+    ):
+        return None
+    op = _recipes_premix_op()
+    if op is None:
+        return None
+    # Same public Recipes call convention as sgl-kernel-npu's ARCH35
+    # cann_recipes_infer_cann920 wrapper; call the packaged 9.3 implementation.
+    y, post, comb, pre = op(
+        x,
+        hc.fn,
+        hc.scale,
+        hc.base,
+        previous_pre,
+        hc_mult=cfg.mult,
+        hc_sinkhorn_iters=cfg.sinkhorn_iters,
+        hc_eps=cfg.eps,
+        norm_eps=cfg.rms_eps,
+    )
+    return y.to(x.dtype), post, comb, pre
 
 
 def mhc_pre_reuse_fp32(

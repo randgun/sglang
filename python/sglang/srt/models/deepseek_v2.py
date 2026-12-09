@@ -1648,7 +1648,9 @@ class DeepseekV2MoE(nn.Module):
                     should_use_mega_gate,
                 )
 
-                if should_use_mega_gate(self, hidden_states, forward_batch):
+                if should_use_mega_gate(
+                    self, hidden_states, forward_batch, allow_ascend_tiles=True
+                ):
                     gate_buf = ascend_ops_mega_moe_buffer(self)
                     if gate_buf is not None:
                         capacity = gate_buf.topk_idx.shape[0]
