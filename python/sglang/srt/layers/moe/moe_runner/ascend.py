@@ -505,18 +505,19 @@ def _pre_permute_alltoallv(
     num_local_experts = runner_config.num_local_experts
     quant_mode = dispatch_output.quant_mode
 
-    local_counts = recv_counts.reshape(-1)
-    local_ids = (
-        torch.arange(num_local_experts, dtype=torch.int32, device=received.device)
-        .repeat(recv_counts.shape[0], 1)
-        .reshape(-1)
-    )
-    local_ids = torch.repeat_interleave(local_ids, local_counts).view(-1, 1)
-
     if quant_mode not in (-1, INT8_QUANT_MODE) and received_scale is not None:
         received_scale = _reshape_received_scale(received_scale)
 
     if num_local_experts > 1 and received.shape[0] > 0:
+        # Wire order is source rank, then local expert within that source.
+        expert_ids = torch.arange(
+            num_local_experts, dtype=torch.int32, device=received.device
+        )
+        local_ids = torch.repeat_interleave(
+            expert_ids.repeat(recv_counts.shape[0]),
+            recv_counts.reshape(-1),
+            output_size=received.shape[0],
+        ).view(-1, 1)
         routed = npu_moe_init_routing(
             received,
             local_ids,

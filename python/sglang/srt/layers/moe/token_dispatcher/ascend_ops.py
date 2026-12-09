@@ -789,9 +789,9 @@ class AscendOpsDispatcher(BaseDispatcher):
     # Prefill: AllToAllV
 
     def _alltoall_counts(
-        self, topk_ids: torch.Tensor, group
+        self, local_counts: torch.Tensor, group
     ) -> tuple[list[int], list[int], torch.Tensor]:
-        if self.num_experts is None or self.num_local_experts is None:
+        if self.num_local_experts is None:
             raise ValueError("Ascend Ops alltoallv requires expert counts")
         ep_size = dist.get_world_size(group=group)
         if self.num_experts % ep_size != 0:
@@ -805,30 +805,27 @@ class AscendOpsDispatcher(BaseDispatcher):
                 f"num_experts / ep_size ({self.num_local_experts} != {local_experts})"
             )
 
-        local_counts = torch.histc(
-            topk_ids.reshape(-1).to(torch.float32),
-            bins=self.num_experts,
-            min=0,
-            max=self.num_experts,
-        ).to(torch.int64)
-        gathered_counts = torch.empty(
-            ep_size * self.num_experts,
-            dtype=local_counts.dtype,
-            device=local_counts.device,
-        )
         if ep_size == 1:
-            gathered_counts.copy_(local_counts)
-        else:
-            dist.all_gather_into_tensor(gathered_counts, local_counts, group=group)
+            # All rows stay on this rank. The host needs the same total for
+            # both splits; the runner still needs the individual expert counts.
+            rows = int(local_counts.sum().item())
+            return [rows], [rows], local_counts.view(1, self.num_experts)
+
+        gathered_counts = local_counts.new_empty(ep_size * self.num_experts)
+        dist.all_gather_into_tensor(gathered_counts, local_counts, group=group)
         gathered_counts = gathered_counts.view(ep_size, self.num_experts)
         rank = dist.get_rank(group=group)
         local_start = rank * local_experts
         local_end = local_start + local_experts
+        # Rows identify senders. This column slice selects the experts owned
+        # here; the runner needs that per-expert breakdown after the exchange.
         recv_counts = gathered_counts[:, local_start:local_end]
-        input_splits = (
-            local_counts.view(ep_size, local_experts).sum(dim=1).cpu().tolist()
+        # all_to_all_single needs host splits. Copy both vectors together.
+        rows_to_peer = local_counts.view(ep_size, local_experts).sum(dim=1)
+        rows_from_peer = recv_counts.sum(dim=1)
+        input_splits, output_splits = (
+            torch.stack((rows_to_peer, rows_from_peer)).cpu().tolist()
         )
-        output_splits = recv_counts.sum(dim=1).cpu().tolist()
         return input_splits, output_splits, recv_counts
 
     def _alltoall_single(
@@ -852,14 +849,16 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     def _dispatch_alltoallv(self, hidden_states, topk_weights, topk_ids, group):
         """Send each token to its expert-owning rank."""
+        if self.num_experts is None:
+            raise ValueError("Ascend Ops alltoallv requires expert counts")
         topk_ids = topk_ids.to(torch.int32)
-        input_splits, output_splits, recv_counts = self._alltoall_counts(
-            topk_ids, group
-        )
 
         quant_mode = self._quant_mode("routing", "low_latency")
         routed = npu_moe_init_routing(
             hidden_states, topk_ids, self.num_experts, quant_mode=quant_mode
+        )
+        input_splits, output_splits, recv_counts = self._alltoall_counts(
+            routed.expert_tokens, group
         )
 
         scale_for_comm = routed.scale
