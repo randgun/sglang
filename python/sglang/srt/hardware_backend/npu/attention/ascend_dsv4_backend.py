@@ -243,6 +243,16 @@ def _dsv41_flashmla_failfast() -> None:
 
 
 @functools.cache
+def _load_decode_index_qw():
+    try:
+        from sglang.srt.hardware_backend.npu.dsv4.decode_index_qw import index_qw_epilogue
+    except ImportError as exc:
+        logger.warning("Fused Decode Index QW could not load Ascend TileLang: %s", exc)
+        return None
+    return index_qw_epilogue
+
+
+@functools.cache
 def _dsv41_a3_ops():
     """Use the paired BF16 A3 operators bundled by sgl-kernel-npu."""
     from sgl_kernel_npu.operators.attention import (
@@ -2012,24 +2022,27 @@ class LowRatioCompressAscendBackendMixin:
         )
 
     def _dsv41_index_q(
-        self, layer, x, q_lora, pos, index_q_b=None, forward_batch=None
+        self,
+        layer,
+        x,
+        q_lora,
+        pos,
+        index_q_b=None,
+        forward_batch=None,
+        *,
+        native_weights=False,
     ):
-        """Packed MXFP4 Q, its E8M0 scales and the head weights, for both
-        indexers (QLI and QSLI share the same Q side).
-        """
+        """Prepare Index Q, scales and head weights for QLI and QSLI."""
 
         indexer = layer.indexer
-        if index_q_b is not None:
-            # The fused v41f kernel already projected the indexer Q (the
-            # trailing index_q_dim columns of its 36864-wide q_b output). It is
-            # a split view with the q_b row stride, so materialize it first.
-            q = index_q_b.contiguous()
-            t = q.shape[0]
-        else:
-            t = q_lora.shape[0]
+        if index_q_b is None:
             q, _ = indexer.wq_b(q_lora)
-        packed_dim = indexer.index_head_dim // 2
-        q = q.view(t, indexer.n_heads, indexer.index_head_dim)
+        else:
+            q = index_q_b
+        t = q.shape[0]
+        heads, head_dim = indexer.n_heads, indexer.index_head_dim
+        rope_dim = indexer.rope_head_dim
+        q = q.view(t, heads, head_dim)
         # DeepseekV41Indexer is built without its own freqs_cis/rotary_emb, so
         # the layer's own table (compress_rope_theta + YaRN) ropes its Q and
         # the index K. Reuse prime_rope_cos_sin's memo when active (tail graph).
@@ -2041,23 +2054,55 @@ class LowRatioCompressAscendBackendMixin:
             torch.bfloat16,
             inverse=False,
         )
+        is_a5 = is_npu_arch35()
+        if (
+            index_q_b is not None
+            and t > 0
+            and is_a5
+            and envs.SGLANG_NPU_DSV41_FUSED_DECODE_INDEX_Q.get()
+            and forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            # The SIMD kernel covers V4.1's 32 heads of 128 features (64 rotary).
+            # Only row stride varies. Heads must be packed within each row.
+            and (heads, head_dim, rope_dim) == (32, 128, 64)
+            and q.dtype == torch.bfloat16
+            and q.stride()[1:] == (128, 1)
+        ):
+            kernel = _load_decode_index_qw()
+            if kernel is not None:
+                return kernel(
+                    q,
+                    cos,
+                    sin,
+                    indexer.head_weights_raw(x),
+                    indexer.head_weight_scale,
+                    native_weights=native_weights,
+                )
+
+        # Native RoPE updates Q in place and needs contiguous rows. Keep the
+        # strided projection view until we know the fused kernel cannot use it.
+        if index_q_b is not None:
+            q = q.contiguous()
         Dsv4NpuRoPE.apply_rotary_mul_inplace(
             q,
             None,
             cos,
             sin,
-            qk_nope_dim=indexer.index_head_dim - indexer.rope_head_dim,
+            qk_nope_dim=head_dim - rope_dim,
         )
-        if not is_npu_arch35():
-            return q, None, indexer.head_weights(x).view(-1, indexer.n_heads).float()
+        if not is_a5:
+            return q, None, indexer.head_weights(x).view(-1, heads).float()
         q_packed, q_scale = torch_npu.npu_dynamic_mx_quant(
             q, dst_type=torch_npu.float4_e2m1fn_x2
         )
-        q_packed = q_packed.view(torch.uint8).view(t, indexer.n_heads, packed_dim)
+        q_packed = q_packed.view(torch.uint8).view(t, heads, head_dim // 2)
         # QLI wants the E8M0 scales observed as [..., 2, 2]; pure reshape.
         descale_q = q_scale.view(torch.uint8).view(t, indexer.n_heads, 2, 2)
-        w = indexer.head_weights(x).view(-1, indexer.n_heads).float()
-        return q_packed, descale_q, w
+        w = indexer.head_weights(x).view(-1, indexer.n_heads)
+        return q_packed, descale_q, w if native_weights else w.float()
 
     def _dsv41_index_full_topk(
         self,
