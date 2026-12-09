@@ -279,6 +279,10 @@ class NPURequestWindow(RequestWindow):
     def __init__(self, spec, *, state, tags, workspace):
         super().__init__(spec, state=state, tags=tags, workspace=workspace)
         self.graph_capture = False
+        # Tags are only read by the history invariant below. Resolve tracking
+        # before graph capture and keep it for this window's lifetime: enabling
+        # checks later cannot reconstruct tags for KV written without them.
+        self._track_history_tags = resolve_level() >= InvariantCheckLevel.WARN
         # The A3 BF16 operator requires each request's staged KV to be contiguous.
         self.segmented = spec.row_dtype == torch.bfloat16
         self._graph_geometry = {}
@@ -612,6 +616,9 @@ class NPURequestWindow(RequestWindow):
         self.prepared = None
 
     def _commit_rows(self, layer: int, layout: NPUWindowLayout, rows: slice) -> None:
+        if layout.direct_ring and not self._track_history_tags:
+            # The KV writer already stored directly into the persistent ring.
+            return
         dst = layout.commit_dst[rows]
         if not layout.direct_ring:
             _row_view(self.state[layer]).index_copy_(
@@ -619,7 +626,8 @@ class NPURequestWindow(RequestWindow):
                 dst,
                 _row_view(self.workspace).index_select(0, layout.commit_src[rows]),
             )
-        self.tags[layer].index_copy_(0, dst, layout.commit_tags[rows])
+        if self._track_history_tags:
+            self.tags[layer].index_copy_(0, dst, layout.commit_tags[rows])
 
     def initialize_dummy_history(self) -> None:
         layout = self.layout
@@ -648,7 +656,8 @@ class NPURequestWindow(RequestWindow):
                 return self.workspace
             src = layout.history_src.to(torch.int64)
             if (
-                not self.graph_capture
+                self._track_history_tags
+                and not self.graph_capture
                 and not isinstance(layout, NPUPrefillWindowLayout)
                 and resolve_level() >= InvariantCheckLevel.WARN
             ):

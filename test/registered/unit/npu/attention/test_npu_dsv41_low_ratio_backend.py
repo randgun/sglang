@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import InvariantCheckLevel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -833,6 +834,9 @@ class TestWindowIndices(unittest.TestCase):
             self.assertTrue(torch.equal(actual, expected))
 
     def test_request_window_prefill_layout_checks_counts_and_floors(self):
+        self.enterContext(
+            dsv4_backend.envs.SGLANG_INVARIANT_CHECK.override(InvariantCheckLevel.WARN)
+        )
         slots = torch.tensor([1, 2, 3])
         positions = torch.cat((torch.arange(3, 5), torch.arange(30, 50)))
         for dtype in (torch.bfloat16, torch.float8_e4m3fn):
@@ -3240,6 +3244,9 @@ class TestV41ExactTailGraph(CustomTestCase):
 class TestV41PrefillRequestWindow(CustomTestCase):
     def test_same_bucket_replays_each_requests_window_and_folded_writes(self):
         """Window-backed replay keeps stable inputs without a paged SWA allocator."""
+        self.enterContext(
+            dsv4_backend.envs.SGLANG_INVARIANT_CHECK.override(InvariantCheckLevel.WARN)
+        )
         bucket = 256
         backend = _v41_prefill_backend()
         spec = NPURequestWindowSpec.create(
