@@ -2565,7 +2565,7 @@ class LowRatioCompressAscendBackendMixin:
         lengths = getattr(fm, "dsv41_win_topk_length", None)
         layout = getattr(fm, "request_window_layout", None)
         if layout is not None:
-            # Layout indices address staged workspace rows, independently of
+            # Layout indices address the selected ring or workspace, independently of
             # the tokens' absolute positions in their request.
             assert indices is not None and lengths is not None, (
                 "request-window layout must bind its sparse indices and lengths"
@@ -4283,6 +4283,10 @@ class DeepseekV4AscendAttnBackend(
                 device=self.device,
                 graph_metadata=lambda: self.graph_metadata,
                 graph_tokens_per_req=self._dsv4_graph_tokens_per_req,
+                direct_ring=(
+                    self.use_dsv41_flashmla
+                    and envs.SGLANG_NPU_DSV41_DIRECT_SWA_RING.get()
+                ),
             )
             if self.request_window is not None
             else None
@@ -7261,7 +7265,7 @@ class DeepseekV4AscendAttnBackend(
             )
         layout = getattr(self.forward_metadata, "request_window_layout", None)
         if layout is not None:
-            # Persist the new rows in the request ring.
+            # Commit positions and persist payloads staged in the workspace.
             local = self.token_to_kv_pool._swa_local_layer_id(layer.layer_id)
             self.request_window.commit(local)
         return result
