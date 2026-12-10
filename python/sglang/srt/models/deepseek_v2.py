@@ -67,6 +67,7 @@ from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hardware_backend.npu.dsv4.aux_stream import get_dsv41_aux_stream
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
@@ -133,6 +134,7 @@ from sglang.srt.layers.moe.topk import (
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
     is_routed_scaling_factor_fused_in_topk,
+    routing_simulation_enabled,
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
@@ -729,6 +731,19 @@ class DeepseekV2MoE(nn.Module):
         self.is_deepseek_v4 = is_deepseek_v4
         n_hash_layers = getattr(config, "num_hash_layers", 0)
         self.is_hash = layer_id < n_hash_layers and not (is_deepseek_v4 and is_nextn)
+        # Lease once at model construction, outside graph capture. All layers
+        # join this stream before returning their routing results.
+        self.balanced_routing_stream = (
+            get_dsv41_aux_stream("balanced_routing")
+            if _is_npu
+            and is_deepseek_v4
+            and config.model_type == "deepseek_v41"
+            and not self.is_hash
+            and envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
+            and envs.SGLANG_OPT_NPU_BALANCED_ROUTING_DUAL_STREAM.get()
+            and routing_simulation_enabled()
+            else None
+        )
 
         if self.tp_size > config.n_routed_experts:
             raise ValueError(

@@ -1953,6 +1953,7 @@ class MQALayer(MqaAttentionBase):
         self._v41f_qb_w = None
         self._v41f_cos_sin = None
         self._v41f_index_q_dim = 0
+        self._dsa_kv_stream = None
         if not _is_npu or not self.is_dsv41:
             return
         self._use_split_dsa = (
@@ -2069,6 +2070,11 @@ class MQALayer(MqaAttentionBase):
             and self.n_local_groups == 8
         )
         if self._use_split_dsa:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_dsa_projection import (
+                initialize_dsa_projection_stream,
+            )
+
+            initialize_dsa_projection_stream(self)
             # DeepGEMM consumes the BF16 head projection directly. Folding the
             # power-of-two attention scale avoids a scalar multiply per replay.
             self._dsa_head_weight = (

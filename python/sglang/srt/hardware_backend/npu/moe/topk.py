@@ -26,31 +26,19 @@ def fused_topk_npu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional["ExpertLocationDispatchInfo"] = None,
     layer_id: Optional[int] = None,
+    simulation_stream=None,
 ) -> "TopKOutput":
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
     correction_bias = topk_config.correction_bias
+    simulated = False
 
     # sqrtsoftplus (DSV4 noaux_tc): top-k over (scores + bias); weights from
     # un-biased scores. norm_type=2 fuses softplus/sqrt/topk/gather/norm/cast.
     if topk_config.scoring_func == "sqrtsoftplus":
-        routed_scaling_factor = (
-            topk_config.routed_scaling_factor
-            if topk_config.apply_routed_scaling_factor_on_output
-            else 1.0
+        topk_weights, topk_ids, simulated = _sqrtsoftplus_topk_npu(
+            router_logits, topk_config, layer_id, simulation_stream
         )
-        topk_weights, topk_ids, _ = moe_gating_top_k(
-            x=router_logits.to(torch.float32),
-            k=topk_config.top_k,
-            bias=(
-                correction_bias.to(torch.float32)
-                if correction_bias is not None
-                else None
-            ),
-            norm_type=2,
-            routed_scaling_factor=float(routed_scaling_factor),
-        )
-        topk_weights = topk_weights.to(torch.float32)
 
     # Fast path: simple top-k without grouped routing and bias
     elif not use_grouped_topk and correction_bias is None:
@@ -121,7 +109,65 @@ def fused_topk_npu(
         num_token_non_padded=num_token_non_padded,
         expert_location_dispatch_info=expert_location_dispatch_info,
         layer_id=layer_id,
+        routing_simulated=simulated,
     )
+
+
+def _sqrtsoftplus_topk_npu(router_logits, config, layer_id, simulation_stream):
+    # Simulated routes do not depend on the real router's result. Keep separate
+    # output storage so the two kernels can run concurrently without racing.
+    side = (
+        simulation_stream
+        if routing_simulation_enabled()
+        and config.num_shared_topk_slots == 0
+        and router_logits.shape[0] > 0
+        else None
+    )
+    simulated_ids = simulated_weights = None
+    if side is not None:
+        simulated_ids = torch.empty(
+            (router_logits.shape[0], config.top_k),
+            dtype=torch.int32,
+            device=router_logits.device,
+        )
+        simulated_weights = torch.empty_like(simulated_ids, dtype=torch.float32)
+        current = torch.npu.current_stream(router_logits.device)
+        side.wait_stream(current)
+    try:
+        gate_weights, gate_ids, _ = moe_gating_top_k(
+            x=router_logits.to(torch.float32),
+            k=config.top_k,
+            bias=(
+                config.correction_bias.to(torch.float32)
+                if config.correction_bias is not None
+                else None
+            ),
+            norm_type=2,
+            routed_scaling_factor=float(
+                config.routed_scaling_factor
+                if config.apply_routed_scaling_factor_on_output
+                else 1.0
+            ),
+        )
+        gate_weights = gate_weights.to(torch.float32)
+        if side is not None:
+            with torch.npu.stream(side):
+                # NPU dispatch retains valid padded IDs; finalization masks
+                # weights and applies the logical-to-physical map on main.
+                apply_routing_simulation(
+                    simulated_ids,
+                    simulated_weights,
+                    router_logits.shape[1],
+                    num_routed_topk=config.top_k,
+                    top_k=config.top_k,
+                    layer_id=layer_id,
+                )
+    finally:
+        if side is not None:
+            current.wait_stream(side)
+    if side is not None:
+        return simulated_weights, simulated_ids, True
+    return gate_weights, gate_ids, False
 
 
 def _finalize_topk_npu(
@@ -133,9 +179,10 @@ def _finalize_topk_npu(
     num_token_non_padded,
     expert_location_dispatch_info,
     layer_id,
+    routing_simulated=False,
 ):
     num_shared = topk_config.num_shared_topk_slots
-    if routing_simulation_enabled():
+    if not routing_simulated and routing_simulation_enabled():
         # Benchmark-only override: rewrite the router's pick with a balanced
         # round-robin/uniform assignment before the logical->physical remap.
         # Keep valid ids on padded rows (NPU dispatch relies on them) and only
