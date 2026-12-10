@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import logging
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum, auto
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     NamedTuple,
     Optional,
@@ -71,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_server_args,
+    get_stream,
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import (
@@ -448,16 +451,23 @@ def _simulate_balanced_routing_kernel(
     logical_count_ptr,
     num_duplicates,
     ep_rank,
+    num_tokens,
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
     RANDOM: tl.constexpr,
+    BLOCK_M: tl.constexpr = 1,
     HAS_NON_PADDED: tl.constexpr = False,
     HAS_PHYSICAL_MAP: tl.constexpr = False,
 ):
-    """One program per token: overwrite its top-k row with a balanced expert
+    """One program per ``BLOCK_M`` consecutive tokens (one per token by
+    default): overwrite each token's top-k row with a balanced expert
     assignment and uniform ``1/k`` weights, in a single launch — so the
     benchmark override barely perturbs routing/MoE timing vs. the non-simulated
-    path (instead of the ~5-7 small elementwise ops it replaces).
+    path (instead of the ~5-7 small elementwise ops it replaces). ``BLOCK_M``
+    tokens per program is the core split: a decode-sized launch then takes one
+    block instead of one per token, and leaves the router's cores alone when it
+    runs beside the router on another stream. Rows at or past ``num_tokens``
+    are masked off.
 
     Shapes:
     - ``topk_ids_ptr``: ``[num_tokens, K]`` (row-major; strides passed in),
@@ -478,33 +488,75 @@ def _simulate_balanced_routing_kernel(
     slots with the replica pick of DeepGEMM's MegaGate (``(ep_rank + t * 23333)
     % logical_count``), otherwise the remap happens later in
     ``_post_process_topk_ids``."""
-    t = tl.program_id(0)
+    pid = tl.program_id(0)
     j = tl.arange(0, BLOCK_K)
-    mask = j < K
-    if RANDOM:
-        global_t = t * num_token_shards + token_shard_rank
-        base = (tl.rand(seed, global_t) * num_experts).to(tl.int32)
-        gid = (base + j * step) % num_experts
+    if BLOCK_M == 1:
+        t = pid
+        mask = j < K
+        if RANDOM:
+            global_t = t * num_token_shards + token_shard_rank
+            base = (tl.rand(seed, global_t) * num_experts).to(tl.int32)
+            gid = (base + j * step) % num_experts
+        else:
+            deal = t * K + j + deal_offset
+            gid = (deal % num_ranks) * experts_per_rank + (
+                deal // num_ranks
+            ) % experts_per_rank
+        w = tl.full((BLOCK_K,), inv_k, tl.float32)
+        if HAS_PHYSICAL_MAP:
+            count = tl.load(logical_count_ptr + gid, mask=mask, other=1)
+            dup = (ep_rank + t.to(tl.int64) * 23333) % count
+            gid = tl.load(
+                to_physical_map_ptr + gid.to(tl.int64) * num_duplicates + dup,
+                mask=mask,
+                other=0,
+            )
+        if HAS_NON_PADDED:
+            is_pad = t >= tl.load(num_non_padded_ptr)
+            gid = tl.where(is_pad, -1, gid)
+            w = tl.where(is_pad, 0.0, w)
+        tl.store(topk_ids_ptr + t * stride_im + j * stride_ik, gid, mask=mask)
+        tl.store(topk_weights_ptr + t * stride_wm + j * stride_wk, w, mask=mask)
     else:
-        deal = t * K + j + deal_offset
-        gid = (deal % num_ranks) * experts_per_rank + (
-            deal // num_ranks
-        ) % experts_per_rank
-    w = tl.full((BLOCK_K,), inv_k, tl.float32)
-    if HAS_PHYSICAL_MAP:
-        count = tl.load(logical_count_ptr + gid, mask=mask, other=1)
-        dup = (ep_rank + t.to(tl.int64) * 23333) % count
-        gid = tl.load(
-            to_physical_map_ptr + gid.to(tl.int64) * num_duplicates + dup,
+        m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_ok = m < num_tokens
+        mask = row_ok[:, None] & (j < K)[None, :]
+        if RANDOM:
+            # tl.rand is keyed by the token index alone, so every BLOCK_M gives
+            # the 1-token-per-program assignment.
+            base = (
+                tl.rand(seed, m * num_token_shards + token_shard_rank) * num_experts
+            ).to(tl.int32)
+            gid = (base[:, None] + j[None, :] * step) % num_experts
+        else:
+            deal = m[:, None] * K + j[None, :] + deal_offset
+            gid = (deal % num_ranks) * experts_per_rank + (
+                deal // num_ranks
+            ) % experts_per_rank
+        w = tl.full((BLOCK_M, BLOCK_K), inv_k, tl.float32)
+        if HAS_PHYSICAL_MAP:
+            rows = row_ok[:, None]
+            count = tl.load(logical_count_ptr + gid, mask=rows, other=1)
+            dup = (ep_rank + m.to(tl.int64)[:, None] * 23333) % count
+            gid = tl.load(
+                to_physical_map_ptr + gid.to(tl.int64) * num_duplicates + dup,
+                mask=rows,
+                other=0,
+            )
+        if HAS_NON_PADDED:
+            is_pad = m[:, None] >= tl.load(num_non_padded_ptr)
+            gid = tl.where(is_pad, -1, gid)
+            w = tl.where(is_pad, 0.0, w)
+        tl.store(
+            topk_ids_ptr + m[:, None] * stride_im + j[None, :] * stride_ik,
+            gid,
             mask=mask,
-            other=0,
         )
-    if HAS_NON_PADDED:
-        is_pad = t >= tl.load(num_non_padded_ptr)
-        gid = tl.where(is_pad, -1, gid)
-        w = tl.where(is_pad, 0.0, w)
-    tl.store(topk_ids_ptr + t * stride_im + j * stride_ik, gid, mask=mask)
-    tl.store(topk_weights_ptr + t * stride_wm + j * stride_wk, w, mask=mask)
+        tl.store(
+            topk_weights_ptr + m[:, None] * stride_wm + j[None, :] * stride_wk,
+            w,
+            mask=mask,
+        )
 
 
 # Per-launch seed for the uniform (RANDOM=True) path: varies across eager calls so
@@ -528,6 +580,7 @@ def _simulate_balanced_routing(
     to_physical_map: Optional[torch.Tensor] = None,
     logical_count: Optional[torch.Tensor] = None,
     ep_rank: int = 0,
+    tokens_per_block: int = 1,
 ) -> None:
     """Benchmark-only fused override (in place): replace ``topk_ids`` with a
     balanced expert assignment and ``topk_weights`` with ``1/k`` using a single
@@ -539,7 +592,9 @@ def _simulate_balanced_routing(
 
     ``token_shard_rank`` / ``num_token_shards`` identify this call's slice of
     the global token batch (scattered DP, and attention-TP slices under
-    sequence sharding); the defaults describe one gathered buffer.
+    sequence sharding); the defaults describe one gathered buffer. The launch
+    takes one block per ``tokens_per_block`` tokens (one per token by default);
+    the result is the same for every value.
 
     Round-robin deals each shard's slots ``t * k + j`` over the ``num_ranks``
     EP ranks in order, with shard ``r`` starting at rank ``r`` (spread evenly
@@ -565,6 +620,8 @@ def _simulate_balanced_routing(
         return
     assert 0 <= token_shard_rank < num_token_shards
     assert num_ranks >= 1 and num_experts % num_ranks == 0, (num_experts, num_ranks)
+    # tl.arange needs a power of two.
+    assert tokens_per_block >= 1 and tokens_per_block & (tokens_per_block - 1) == 0
     experts_per_rank = num_experts // num_ranks
     # Rank rotation keeps different shards' partial tail blocks off the same
     # ranks; the expert rotation (a multiple of num_ranks, so it leaves the
@@ -582,7 +639,7 @@ def _simulate_balanced_routing(
         _simulate_uniform_seed += 1
     elif seed is None:
         seed = 0
-    _simulate_balanced_routing_kernel[(num_tokens,)](
+    _simulate_balanced_routing_kernel[(triton.cdiv(num_tokens, tokens_per_block),)](
         topk_ids,
         topk_weights,
         num_experts,
@@ -603,9 +660,11 @@ def _simulate_balanced_routing(
         logical_count if logical_count is not None else topk_ids,
         to_physical_map.shape[1] if to_physical_map is not None else 1,
         ep_rank,
+        num_tokens,
         K=k,
         BLOCK_K=triton.next_power_of_2(k),
         RANDOM=random,
+        BLOCK_M=tokens_per_block,
         HAS_NON_PADDED=num_token_non_padded is not None,
         HAS_PHYSICAL_MAP=to_physical_map is not None,
     )
@@ -753,6 +812,9 @@ class TopK(BaseFusedOp):
             allow_routed_experts_capture=allow_routed_experts_capture
             and not self.is_draft,
         )
+        # The stream the dual-stream routing override runs on (None when off):
+        # leased here, outside graph capture, and shared by every layer.
+        self.balanced_routing_stream = lease_routing_simulation_stream()
 
     def routing_inputs(self):
         return resolve_routing_inputs(layer_id=self.layer_id, is_draft=self.is_draft)
@@ -983,6 +1045,7 @@ class TopK(BaseFusedOp):
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
             layer_id=self.layer_id,
+            simulation_stream=getattr(self, "balanced_routing_stream", None),
         )
 
     def empty_topk_output(
@@ -2366,24 +2429,129 @@ def routing_simulation_enabled() -> bool:
     )
 
 
-def apply_routing_simulation(
+def routing_simulation_dual_stream_enabled() -> bool:
+    """Whether the override runs beside the router on a leased stream."""
+    return (
+        _is_npu
+        and envs.SGLANG_SIMULATE_ROUTING_DUAL_STREAM.get()
+        and routing_simulation_enabled()
+    )
+
+
+def lease_routing_simulation_stream():
+    """The stream the override runs on, or None when it runs in place.
+
+    Lease it while building the model, before any graph capture; every layer
+    that asks gets the same named stream. Naming a stream leased elsewhere
+    (SGLANG_SIMULATE_ROUTING_STREAM) shares that one instead.
+    """
+    if not routing_simulation_dual_stream_enabled():
+        return None
+    return get_stream(envs.SGLANG_SIMULATE_ROUTING_STREAM.get())
+
+
+class ForkedRoutingSimulation(NamedTuple):
+    """A balanced-routing override launched on another stream.
+
+    ``topk_ids`` / ``topk_weights`` hold its result; ``wait`` orders the
+    caller's stream after the kernel, and nothing may read them before that.
+    """
+
+    topk_ids: torch.Tensor
+    topk_weights: torch.Tensor
+    stream: Any
+
+    def wait(self) -> None:
+        torch.get_device_module().current_stream().wait_stream(self.stream)
+
+
+def fork_routing_simulation(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     num_experts: int,
     *,
-    num_routed_topk: int,
-    top_k: int,
-    layer_id: Optional[int],
+    stream,
+    layer_id: Optional[int] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
     weight_scale: float = 1.0,
     to_physical_map: Optional[torch.Tensor] = None,
     logical_count: Optional[torch.Tensor] = None,
+) -> Optional[ForkedRoutingSimulation]:
+    """``apply_routing_simulation`` launched on ``stream`` instead of in place.
+
+    The override reads nothing the router produces — its ids and weights come
+    from the token index, the layer and the EPLB maps — so the caller's stream
+    is free to run the router meanwhile. Both write ``topk_ids`` /
+    ``topk_weights`` (the whole row: no shared-expert column, allocated on the
+    caller's stream), so the router has to write elsewhere and the caller has
+    to ``wait`` before anything reads them. Returns None, launching nothing,
+    for an empty override.
+
+    Tokens per block come from SGLANG_SIMULATE_ROUTING_TOKENS_PER_BLOCK: a
+    decode-sized launch is one block on one vector core instead of one per
+    token, so it takes no core the router's GEMM is using. A launch that still
+    needs more blocks than the configured vector-core cap runs under the cap,
+    scoped to this launch: the stream gets its own limit back right after.
+    """
+    num_tokens, k = topk_ids.shape
+    if num_tokens == 0 or k == 0:
+        return None
+    tokens_per_block = envs.SGLANG_SIMULATE_ROUTING_TOKENS_PER_BLOCK.get()
+    device_module = torch.get_device_module()
+    current_stream = device_module.current_stream()
+    stream.wait_stream(current_stream)
+    try:
+        with device_module.stream(stream):
+            cube_limit = envs.SGLANG_SIMULATE_ROUTING_CUBE_LIMIT.get()
+            vector_limit = envs.SGLANG_SIMULATE_ROUTING_VECTOR_LIMIT.get()
+            if (
+                _is_npu
+                and cube_limit > 0
+                and vector_limit > 0
+                and triton.cdiv(num_tokens, tokens_per_block) > vector_limit
+            ):
+                from sglang.srt.hardware_backend.npu.utils import stream_core_limit
+
+                core_limit = stream_core_limit(stream, cube_limit, vector_limit)
+            else:
+                core_limit = nullcontext()
+            with core_limit:
+                _launch_routing_simulation(
+                    topk_ids,
+                    topk_weights,
+                    num_experts,
+                    random=envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get(),
+                    layer_id=layer_id,
+                    num_token_non_padded=num_token_non_padded,
+                    weight_scale=weight_scale,
+                    to_physical_map=to_physical_map,
+                    logical_count=logical_count,
+                    tokens_per_block=tokens_per_block,
+                )
+            # The allocator frees by the caller's stream; the kernel runs on this one.
+            topk_ids.record_stream(stream)
+            topk_weights.record_stream(stream)
+    except BaseException:
+        # Half a launch must not outlive this call on the caller's buffers.
+        current_stream.wait_stream(stream)
+        raise
+    return ForkedRoutingSimulation(topk_ids, topk_weights, stream)
+
+
+def _launch_routing_simulation(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+    *,
+    random: bool,
+    layer_id: Optional[int],
+    num_token_non_padded: Optional[torch.Tensor],
+    weight_scale: float,
+    to_physical_map: Optional[torch.Tensor],
+    logical_count: Optional[torch.Tensor],
+    tokens_per_block: int,
 ) -> None:
-    simulate_uniform_experts = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
-    # Benchmark-only: override gating with a balanced expert assignment (so
-    # dummy/random benchmark tokens don't skew MoE load) via a single fused
-    # Triton kernel — one launch instead of the ~5-7 small elementwise ops it
-    # replaces, to minimize timing perturbation. Do NOT use in production.
+    """Launch the override kernel with this forward's shard and EPLB placement."""
     parallel = get_parallel()
     if is_moe_input_scattered_across_dp_ranks():
         token_shard_rank = parallel.attn_dp_rank
@@ -2403,17 +2571,11 @@ def apply_routing_simulation(
         # its routing must remain identical across those replicas.
         token_shard_rank, num_token_shards = 0, 1
 
-    override_topk_ids, override_topk_weights = topk_ids, topk_weights
-    if num_routed_topk < top_k:
-        # Only the routed columns are simulated; a fused shared-expert
-        # column keeps the id and weight the router gave it.
-        override_topk_ids = topk_ids[:, :num_routed_topk]
-        override_topk_weights = topk_weights[:, :num_routed_topk]
     _simulate_balanced_routing(
-        override_topk_ids,
-        override_topk_weights,
+        topk_ids,
+        topk_weights,
         num_experts,
-        random=simulate_uniform_experts,
+        random=random,
         num_ranks=parallel.moe_ep_size,
         layer_id=layer_id,
         token_shard_rank=token_shard_rank,
@@ -2423,6 +2585,45 @@ def apply_routing_simulation(
         to_physical_map=to_physical_map,
         logical_count=logical_count,
         ep_rank=parallel.moe_ep_rank if to_physical_map is not None else 0,
+        tokens_per_block=tokens_per_block,
+    )
+
+
+def apply_routing_simulation(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+    *,
+    num_routed_topk: int,
+    top_k: int,
+    layer_id: Optional[int],
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    weight_scale: float = 1.0,
+    to_physical_map: Optional[torch.Tensor] = None,
+    logical_count: Optional[torch.Tensor] = None,
+) -> None:
+    # Benchmark-only: override gating with a balanced expert assignment (so
+    # dummy/random benchmark tokens don't skew MoE load) via a single fused
+    # Triton kernel — one launch instead of the ~5-7 small elementwise ops it
+    # replaces, to minimize timing perturbation. Do NOT use in production.
+    simulate_uniform_experts = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+    override_topk_ids, override_topk_weights = topk_ids, topk_weights
+    if num_routed_topk < top_k:
+        # Only the routed columns are simulated; a fused shared-expert
+        # column keeps the id and weight the router gave it.
+        override_topk_ids = topk_ids[:, :num_routed_topk]
+        override_topk_weights = topk_weights[:, :num_routed_topk]
+    _launch_routing_simulation(
+        override_topk_ids,
+        override_topk_weights,
+        num_experts,
+        random=simulate_uniform_experts,
+        layer_id=layer_id,
+        num_token_non_padded=num_token_non_padded,
+        weight_scale=weight_scale,
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
+        tokens_per_block=1,
     )
 
 

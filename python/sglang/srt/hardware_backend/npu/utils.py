@@ -1,6 +1,7 @@
 import functools
 import logging
 import sys
+from contextlib import contextmanager
 from enum import IntEnum
 from inspect import signature
 from typing import TYPE_CHECKING, Callable, Optional
@@ -585,6 +586,35 @@ def set_routed_stream(stream):
     routed_stream = stream
     # TODO LKL: set stream limit has impact on precision
     # torch.npu.set_stream_limit(routed_stream, 16, 32)
+    # stream_core_limit below scopes such a cap to the kernels of one block.
+
+
+def _stream_limit_of(limit) -> tuple[int, int]:
+    """(cube, vector) cores of a ``get_stream_limit`` result; -1 is no limit."""
+    fields = {str(key).lower(): value for key, value in dict(limit).items()}
+    cube = next((v for k, v in fields.items() if "cube" in k or "aic" in k), -1)
+    vector = next((v for k, v in fields.items() if "vector" in k or "aiv" in k), -1)
+    return int(cube), int(vector)
+
+
+@contextmanager
+def stream_core_limit(stream, cube_num: int, vector_num: int):
+    """Cap the cores kernels launched on ``stream`` may take, then restore.
+
+    The cap is stream state that every later launch on the stream inherits, so
+    a stream shared with other work gets its own limit back before this
+    returns, exceptions included. The calls are host-side only: a graph
+    captured through the block replays just the kernels launched inside it.
+    """
+    getter = getattr(torch.npu, "get_stream_limit", None)
+    cube_before, vector_before = (
+        _stream_limit_of(getter(stream)) if getter is not None else (-1, -1)
+    )
+    torch.npu.set_stream_limit(stream, cube_num, vector_num)
+    try:
+        yield stream
+    finally:
+        torch.npu.set_stream_limit(stream, cube_before, vector_before)
 
 
 def wait_share_stream():

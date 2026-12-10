@@ -391,6 +391,7 @@ def _auto_configure_bisheng_cxx_env() -> None:
 def setup_common_env(
     *,
     force_load_balance: bool,
+    simulate_dual_stream: bool = False,
     affinity: str = "default",
     sglang_path: str | None = None,
     profile_with_stack: bool = False,
@@ -424,6 +425,10 @@ def setup_common_env(
     os.environ["PROFILE_MEMORY"] = "1" if profile_memory else "0"
     os.environ["SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS"] = "1" if force_load_balance else "0"
     os.environ["SGLANG_SIMULATE_UNIFORM_EXPERTS"] = "0"
+    # Balanced routing beside the router on its own stream; only with forced balance.
+    os.environ["SGLANG_SIMULATE_ROUTING_DUAL_STREAM"] = (
+        "1" if force_load_balance and simulate_dual_stream else "0"
+    )
 
 
 def build_offline_throughput_argv(

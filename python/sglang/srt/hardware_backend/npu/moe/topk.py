@@ -10,6 +10,7 @@ from sglang.srt.layers.moe.topk import (
     _zero_topk_weights_padded_region,
     apply_routing_simulation,
     capture_routed_experts_if_allowed,
+    fork_routing_simulation,
     routing_simulation_enabled,
     select_experts,
 )
@@ -26,6 +27,60 @@ def fused_topk_npu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional["ExpertLocationDispatchInfo"] = None,
     layer_id: Optional[int] = None,
+    simulation_stream=None,
+) -> "TopKOutput":
+    """NPU fused gating TopK.
+
+    Given ``simulation_stream`` and a routing simulation, the balanced override
+    is forked onto that stream here, before the gating runs: it replaces the
+    gating's whole result and does not depend on it, so the two overlap.
+    """
+    forked = None
+    if (
+        simulation_stream is not None
+        and routing_simulation_enabled()
+        and topk_config.num_shared_topk_slots == 0
+        and router_logits.shape[0] > 0
+    ):
+        forked = fork_routing_simulation(
+            torch.empty(
+                (router_logits.shape[0], topk_config.top_k),
+                dtype=torch.int32,
+                device=router_logits.device,
+            ),
+            torch.empty(
+                (router_logits.shape[0], topk_config.top_k),
+                dtype=torch.float32,
+                device=router_logits.device,
+            ),
+            router_logits.shape[1],
+            stream=simulation_stream,
+            layer_id=layer_id,
+        )
+    try:
+        return _fused_topk_npu(
+            hidden_states=hidden_states,
+            router_logits=router_logits,
+            topk_config=topk_config,
+            num_token_non_padded=num_token_non_padded,
+            expert_location_dispatch_info=expert_location_dispatch_info,
+            layer_id=layer_id,
+            forked=forked,
+        )
+    finally:
+        # The finalize step already joined; this covers a gating that raised.
+        if forked is not None:
+            forked.wait()
+
+
+def _fused_topk_npu(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    topk_config: "TopKConfig",
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    expert_location_dispatch_info: Optional["ExpertLocationDispatchInfo"] = None,
+    layer_id: Optional[int] = None,
+    forked=None,
 ) -> "TopKOutput":
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
@@ -121,6 +176,7 @@ def fused_topk_npu(
         num_token_non_padded=num_token_non_padded,
         expert_location_dispatch_info=expert_location_dispatch_info,
         layer_id=layer_id,
+        forked=forked,
     )
 
 
@@ -133,13 +189,19 @@ def _finalize_topk_npu(
     num_token_non_padded,
     expert_location_dispatch_info,
     layer_id,
+    forked=None,
 ):
     num_shared = topk_config.num_shared_topk_slots
-    if routing_simulation_enabled():
-        # Benchmark-only override: rewrite the router's pick with a balanced
-        # round-robin/uniform assignment before the logical->physical remap.
-        # Keep valid ids on padded rows (NPU dispatch relies on them) and only
-        # zero their weights below, so pass no padding mask here.
+    # Benchmark-only override: rewrite the router's pick with a balanced
+    # round-robin/uniform assignment before the logical->physical remap. Keep
+    # valid ids on padded rows (NPU dispatch relies on them) and only zero
+    # their weights below, so the override gets no padding mask.
+    if forked is not None:
+        # It already ran beside the gating on its own stream: order this
+        # stream after it before the remap, the recorder and dispatch read it.
+        forked.wait()
+        topk_ids, topk_weights = forked.topk_ids, forked.topk_weights
+    elif routing_simulation_enabled():
         apply_routing_simulation(
             topk_ids,
             topk_weights,

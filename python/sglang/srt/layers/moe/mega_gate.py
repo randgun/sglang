@@ -14,6 +14,7 @@ from sglang.srt.layers.moe.topk import (
     TopKConfig,
     _post_process_topk_ids,
     apply_routing_simulation,
+    fork_routing_simulation,
     routing_simulation_enabled,
 )
 from sglang.srt.models.deepseek_common.utils import _device_sm, _is_npu
@@ -268,28 +269,70 @@ def run_mega_gate(
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
         # under EPLB the gate must map logical ids in-kernel to stay on this path.
         to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
-    weights, ids = bf16_mega_gate(
-        hidden_states,
-        moe.gate.weight,
-        moe.config.num_experts_per_tok,
-        routed_scaling_factor=(
-            routed_scaling_factor if in_buffer or fused_in_topk else 1.0
-        ),
-        ep_rank=get_parallel().moe_ep_rank,
-        bias=moe.gate.e_score_correction_bias,
-        image_bias=moe.gate.e_score_correction_bias_vl if image is not None else None,
-        image_token_mask=image,
-        valid_token_mask=valid,
-        hash_topk_ids=hash_ids,
-        to_physical_map=to_physical_map,
-        logical_count=logical_count,
-        out=(
-            (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
-            if in_buffer
-            else None
-        ),
+    gate_out = (
+        (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
+        if in_buffer
+        else None
     )
-    if not moe.is_hash and routing_simulation_enabled():
+    simulate = not moe.is_hash and routing_simulation_enabled()
+    weight_scale = routed_scaling_factor if in_buffer and not fused_in_topk else 1.0
+    forked = None
+    simulation_stream = getattr(moe.topk, "balanced_routing_stream", None)
+    if simulate and simulation_stream is not None:
+        # The override replaces the gate's routing whole and does not read it, so
+        # it runs on its own stream beside the gate. Both write the same
+        # ids/weights: the override takes them (the buffer, or fresh outputs) and
+        # the gate writes scratch instead.
+        top_k = moe.config.num_experts_per_tok
+        if in_buffer:
+            override_ids, override_weights = gate_out
+        else:
+            override_ids = torch.empty(
+                (num_tokens, top_k), dtype=torch.int64, device=hidden_states.device
+            )
+            override_weights = torch.empty_like(override_ids, dtype=torch.float32)
+        forked = fork_routing_simulation(
+            override_ids,
+            override_weights,
+            moe.gate.weight.shape[0],
+            stream=simulation_stream,
+            layer_id=moe.layer_id,
+            num_token_non_padded=bound,
+            weight_scale=weight_scale,
+            to_physical_map=to_physical_map,
+            logical_count=logical_count,
+        )
+        if forked is not None:
+            gate_out = None
+    try:
+        weights, ids = bf16_mega_gate(
+            hidden_states,
+            moe.gate.weight,
+            moe.config.num_experts_per_tok,
+            routed_scaling_factor=(
+                routed_scaling_factor if in_buffer or fused_in_topk else 1.0
+            ),
+            ep_rank=get_parallel().moe_ep_rank,
+            bias=moe.gate.e_score_correction_bias,
+            image_bias=moe.gate.e_score_correction_bias_vl
+            if image is not None
+            else None,
+            image_token_mask=image,
+            valid_token_mask=valid,
+            hash_topk_ids=hash_ids,
+            to_physical_map=to_physical_map,
+            logical_count=logical_count,
+            out=gate_out,
+        )
+    finally:
+        # Keep the fork and the join in this call and capture segment, a failing
+        # gate included: the recorder, the remap and dispatch all read the
+        # override on this stream.
+        if forked is not None:
+            forked.wait()
+    if forked is not None:
+        ids, weights = forked.topk_ids, forked.topk_weights
+    elif simulate:
         top_k = ids.shape[1]
         apply_routing_simulation(
             ids,
@@ -299,9 +342,7 @@ def run_mega_gate(
             top_k=top_k,
             layer_id=moe.layer_id,
             num_token_non_padded=bound,
-            weight_scale=(
-                routed_scaling_factor if in_buffer and not fused_in_topk else 1.0
-            ),
+            weight_scale=weight_scale,
             to_physical_map=to_physical_map,
             logical_count=logical_count,
         )
