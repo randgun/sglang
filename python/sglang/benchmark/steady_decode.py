@@ -182,7 +182,8 @@ async def workload(engine, args, dp, nextn, vocabulary):
             input_ids=requests, routed_dp_rank=rank,
             rid=[f"bench-{rank}-{i}" for i in range(len(requests))],
             sampling_params={**sampling, "max_new_tokens": limit},
-            return_logprob=True, top_logprobs_num=5,
+            return_logprob=args.bench_return_logprob,
+            top_logprobs_num=args.bench_top_logprobs_num if args.bench_return_logprob else 0,
         )
         for out in outputs if isinstance(outputs, list) else [outputs]:
             meta = out["meta_info"]
@@ -223,12 +224,21 @@ def main(argv=None):
         help="Use greedy target sampling (default) or DeepInfer's temperature=0.3, top_k=1024, top_p=0.95.",
     )
     parser.add_argument("--bench-seed", type=int, default=42)
+    parser.add_argument(
+        "--bench-return-logprob", action="store_true",
+        help="Request token logprobs for the measured workload (default: off).",
+    )
+    parser.add_argument(
+        "--bench-top-logprobs-num", type=int, default=5,
+        help="Top logprobs per token with --bench-return-logprob; 0 requests only the selected token.",
+    )
     parser.add_argument("--run-dir", type=Path, required=True, help="Fresh shared directory per launch")
     args = parser.parse_args(argv)
     if not (0 < args.suffix_len <= args.input_len and args.measure_steps > 0
             and args.warmup_steps >= 0 and args.bench_extra_decode_steps >= 0
             and args.decode_batch_size_per_dp > 0
-            and 0 <= args.assumed_acceptance <= 1):
+            and 0 <= args.assumed_acceptance <= 1
+            and args.bench_top_logprobs_num >= 0):
         parser.error("Invalid workload or measurement window")
     server = ServerArgs.from_cli_args(args)
     server.resolve_once()
@@ -279,7 +289,9 @@ def main(argv=None):
         data.update(input_len=args.input_len, suffix_len=args.suffix_len, dp=dp,
                     batch_per_dp=args.decode_batch_size_per_dp, nextn=nextn,
                     assumed_acceptance=args.assumed_acceptance, bench_sampling=args.bench_sampling,
-                    bench_extra_decode_steps=args.bench_extra_decode_steps)
+                    bench_extra_decode_steps=args.bench_extra_decode_steps,
+                    return_logprob=args.bench_return_logprob,
+                    top_logprobs_num=args.bench_top_logprobs_num if args.bench_return_logprob else 0)
         output = json.dumps(data, indent=2)
         (folder / "result.json").write_text(output)
         print(output, flush=True)

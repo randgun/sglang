@@ -9,7 +9,7 @@ import triton.language as tl
 
 class DraftSWAReplay(NamedTuple):
     positions: torch.Tensor
-    final_seq_lens: torch.Tensor
+    final_seq_lens: torch.Tensor | None
     actual_seq_lengths_kv: torch.Tensor
     swa_loc: torch.Tensor
     cycle_state: torch.Tensor | None
@@ -51,9 +51,19 @@ def _build_draft_swa_slots(
         pos = tl.load(positions + query).to(tl.int64)
         tl.store(swa_loc + query, request_slot * RING_SIZE + pos % RING_SIZE)
         if query % DRAFT_WIDTH == 0:
-            final_len = tl.load(final_seq_lens + request).to(tl.int32)
-            live_len = tl.load(seq_lens + request).to(tl.int32)
-            tl.store(actual_kv + request, tl.maximum(tl.where(live_len > 0, final_len, live_len), 1))
+            if final_seq_lens is None:
+                # Raw graph inputs may contain arbitrary padded-row lengths.
+                # prefix_len was masked by live_requests above; derive the same
+                # int32 live/final values as the eager zero/cast/add chain.
+                live_len = prefix_len
+                final_len = live_len + DRAFT_WIDTH
+            else:
+                final_len = tl.load(final_seq_lens + request).to(tl.int32)
+                live_len = tl.load(seq_lens + request).to(tl.int32)
+            tl.store(
+                actual_kv + request,
+                tl.maximum(tl.where(live_len > 0, final_len, live_len), 1),
+            )
             if cycle_state is not None:
                 tl.store(cycle_state + request, request_slot.to(tl.int32))
     if RING_SIZE or valid_from is not None:
@@ -112,6 +122,8 @@ def build_draft_swa_slots(
     locations and optional cycle bank in the same launch. In that case
     seq_lens and req_pool_indices cover the full bucket, and live_requests
     records the live prefix consumed by the physical-slot lookup.
+    If replay.final_seq_lens is None, derive final lengths inside the kernel
+    from the raw sequence lengths and draft_width, masking padded requests.
     """
     if slots_out.shape[0] == 0:
         return

@@ -9,6 +9,10 @@ a zero cap trim (FinalizeAcceptLens), the output tokens (BuildOutTokens), and th
 gated commit lengths the static epilogue's draft-KV commit reads. Every output equals
 the separate ops' bit for bit. With a simulated length and ``bonus_parts`` the argmax
 ids are not read.
+
+CUDA/HIP and Ascend use the Triton kernel; CPU uses the Torch reference. Optional
+block lengths and FutureMap relay stores share the same launch. Relay publication
+is unconditional, as in the separate static epilogue, even when KV's gate is closed.
 """
 
 from __future__ import annotations
@@ -42,6 +46,10 @@ def _static_accept_tail_kernel(
     new_seq_out_ptr,
     out_tokens_ptr,
     gated_out_ptr,
+    block_accept_out_ptr,
+    req_slots_ptr,
+    future_seq_ptr,
+    future_tokens_ptr,
     cand_stride,
     out_tokens_stride,
     vocab,
@@ -52,6 +60,8 @@ def _static_accept_tail_kernel(
     HAS_PARTS: tl.constexpr,
     NEED_TARGET: tl.constexpr,
     HAS_GATED: tl.constexpr,
+    HAS_BLOCK_ACCEPT: tl.constexpr,
+    HAS_RELAY: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_T)
@@ -85,6 +95,13 @@ def _static_accept_tail_kernel(
     tl.store(cap_trim_out_ptr + row, 0)
     tl.store(commit_out_ptr + row, commit)
     tl.store(new_seq_out_ptr + row, new_seq)
+    if HAS_BLOCK_ACCEPT:
+        # Static verify does not cap-trim; block length equals commit length.
+        tl.store(block_accept_out_ptr + row, commit)
+    if HAS_RELAY:
+        slot = tl.load(req_slots_ptr + row).to(tl.int64)
+        tl.store(future_seq_ptr + slot, new_seq)
+        tl.store(future_tokens_ptr + slot, bonus)
     token = tl.where(
         offs == correct, bonus, tl.where(offs < correct, drafts.to(tl.int64), 0)
     )
@@ -112,12 +129,33 @@ def static_accept_tail(
     simulated_correct_len: Optional[torch.Tensor] = None,
     bonus_parts: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
     gated_commit_lens_out: Optional[torch.Tensor] = None,
+    block_accept_lens_out: Optional[torch.Tensor] = None,
+    req_pool_indices: Optional[torch.Tensor] = None,
+    future_seq_lens_out: Optional[torch.Tensor] = None,
+    future_tokens_out: Optional[torch.Tensor] = None,
 ) -> None:
     """``candidates`` [bs, T] (anchor + drafts), ``target_predict`` [bs * T] argmax ids,
-    ``bonus_parts`` (part_val [bs, NSPLIT], part_idx, vocab); outputs go to rows [:bs]."""
+    ``bonus_parts`` (part_val [bs, NSPLIT], part_idx, vocab); outputs go to rows [:bs].
+
+    Relay tensors are all-or-none, contiguous vectors with distinct live request
+    slots. Padding may share the ignored dummy slot. Gate/verify lengths only
+    mask the gated KV lengths, not the accept outputs or relay publication.
+    """
+    relay = (req_pool_indices, future_seq_lens_out, future_tokens_out)
+    if any(t is not None for t in relay):
+        if not all(t is not None for t in relay):
+            raise ValueError(
+                "request indices and both future relay outputs are required"
+            )
+        if not all(t.ndim == 1 and t.is_contiguous() for t in relay):
+            raise ValueError("future relay tensors must be contiguous vectors")
+        if req_pool_indices.numel() < candidates.shape[0]:
+            raise ValueError("request indices must cover every candidate row")
+    if candidates.shape[0] == 0:
+        return
     fn = (
         _static_accept_tail_triton
-        if inputs_on_cuda(candidates)
+        if candidates.device.type == "npu" or inputs_on_cuda(candidates)
         else static_accept_tail_torch
     )
     fn(
@@ -135,6 +173,10 @@ def static_accept_tail(
         simulated_correct_len=simulated_correct_len,
         bonus_parts=bonus_parts,
         gated_commit_lens_out=gated_commit_lens_out,
+        block_accept_lens_out=block_accept_lens_out,
+        req_pool_indices=req_pool_indices,
+        future_seq_lens_out=future_seq_lens_out,
+        future_tokens_out=future_tokens_out,
     )
 
 
@@ -164,6 +206,14 @@ def _static_accept_tail_triton(**kw) -> None:
         kw["new_seq_lens_out"],
         kw["out_tokens_out"],
         gated if gated is not None else dummy,
+        (
+            kw["block_accept_lens_out"]
+            if kw["block_accept_lens_out"] is not None
+            else dummy
+        ),
+        kw["req_pool_indices"] if kw["req_pool_indices"] is not None else dummy,
+        kw["future_seq_lens_out"] if kw["future_seq_lens_out"] is not None else dummy,
+        kw["future_tokens_out"] if kw["future_tokens_out"] is not None else dummy,
         candidates.stride(0),
         kw["out_tokens_out"].stride(0),
         parts[2] if parts is not None else 0,
@@ -175,6 +225,8 @@ def _static_accept_tail_triton(**kw) -> None:
         # The argmax ids only decide a length or bonus nothing else supplies.
         NEED_TARGET=sim is None or parts is None,
         HAS_GATED=gated is not None,
+        HAS_BLOCK_ACCEPT=kw["block_accept_lens_out"] is not None,
+        HAS_RELAY=kw["req_pool_indices"] is not None,
         num_warps=4,
     )
 
@@ -195,6 +247,10 @@ def static_accept_tail_torch(
     simulated_correct_len: Optional[torch.Tensor] = None,
     bonus_parts: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
     gated_commit_lens_out: Optional[torch.Tensor] = None,
+    block_accept_lens_out: Optional[torch.Tensor] = None,
+    req_pool_indices: Optional[torch.Tensor] = None,
+    future_seq_lens_out: Optional[torch.Tensor] = None,
+    future_tokens_out: Optional[torch.Tensor] = None,
 ) -> None:
     """Reference: the same outputs from per-row torch ops (CPU or GPU)."""
     bs, T = candidates.shape
@@ -221,6 +277,12 @@ def static_accept_tail_torch(
     cap_trim_lens_out[:bs].zero_()
     commit_lens_out[:bs].copy_(commit)
     new_seq_lens_out[:bs].copy_(new_seq)
+    if block_accept_lens_out is not None:
+        block_accept_lens_out[:bs].copy_(commit)
+    if req_pool_indices is not None:
+        slots = req_pool_indices[:bs].long()
+        future_seq_lens_out[slots] = new_seq.to(future_seq_lens_out.dtype)
+        future_tokens_out[slots] = bonus.to(future_tokens_out.dtype)
     tokens = torch.zeros((bs, T), dtype=torch.int64, device=candidates.device)
     keep = torch.arange(gamma, device=candidates.device)[None, :] < correct[:, None]
     tokens[:, :gamma] = torch.where(keep, candidates[:, 1:].to(torch.int64), 0)

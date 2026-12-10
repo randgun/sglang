@@ -20,6 +20,11 @@ def bf16_mega_gate(
     to_physical_map: Optional[torch.Tensor] = None,
     logical_count: Optional[torch.Tensor] = None,
     out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    round_robin: bool = False,
+    ep_size: int = 1,
+    deal_offset: int = 0,
+    override_weight_scale: float = 1.0,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     import deep_gemm
 
@@ -32,6 +37,15 @@ def bf16_mega_gate(
         weights = torch.empty_like(ids, dtype=torch.float32)
     else:
         ids, weights = out
+    routing_override = {}
+    if round_robin:
+        routing_override = dict(
+            round_robin=True,
+            ep_size=ep_size,
+            deal_offset=deal_offset,
+            override_weight_scale=override_weight_scale,
+            num_token_non_padded=num_token_non_padded,
+        )
     deep_gemm.bf16_mega_gate(
         hidden_states,
         weight,
@@ -54,5 +68,6 @@ def bf16_mega_gate(
         to_physical_map=to_physical_map,
         logical_count=logical_count,
         out=(ids, weights),
+        **routing_override,
     )
     return weights, ids

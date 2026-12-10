@@ -1362,8 +1362,13 @@ class Envs:
     # captured at startup, before any request has told us its top-k, so the
     # tail is captured once for this k; a step asking for a different k (or a
     # non-greedy / logit-adjusted / watermarked batch) stays on the eager path.
-    # Set to a negative value to keep the tail completely out of the graph.
-    SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH = EnvInt(5)
+    # Opt in only for a fixed logprob workload: captured kernels run even when
+    # a replay's requests do not ask for logprobs. By default keep the tail out
+    # of the graph; TargetVerify.commit computes logprobs only when requested.
+    SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH = EnvInt(-1)
+    # Ascend 950 DSV4.1 static greedy verify: fuse accept bookkeeping, block
+    # lengths and the optional future relay. 0 restores the separate operators.
+    SGLANG_NPU_DSV41_FUSED_ACCEPT_TAIL = EnvBool(True)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill
     # chunk up to this many tokens runs it too. Larger chunks keep the unfused
@@ -1768,6 +1773,7 @@ class Envs:
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    SGLANG_OPT_DEEPGEMM_MEGA_GATE_ROUND_ROBIN = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT = EnvBool(False)
     SGLANG_NPU_DSPARK_ENTRY_HC_PRE_IMPL = EnvStr("")
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
@@ -2360,6 +2366,18 @@ class Envs:
     SGLANG_NPU_DSV41_C1_PAGED_CANDIDATES = EnvBool(False)
     # Score C2 Decode/Verify with the DeepGEMM paged indexer on Ascend 950.
     SGLANG_NPU_DSV41_C2_DEEPGEMM_INDEXER = EnvBool(False)
+    # DeepSeek-V4.1 NPU (arch35): replace the fused ds41 ratio-2 compressor op
+    # with a split path — one packed | gate | kv | bf16→fp32 DeepGEMM plus the
+    # tilelang state-ring compressor — for decode and target-verify steps.
+    # Falls back to the fused op for any other mode or when tilelang/deep_gemm
+    # is unavailable.
+    SGLANG_NPU_DSV41_SPLIT_COMPRESSOR = EnvBool(False)
+    # DeepSeek-V4.1 NPU (arch35): replace the ratio-1/2 compress tail
+    # (rms_norm, RoPE, separate c-pool store) with one vendored fused
+    # norm+RoPE+FP4-store kernel plus a small Index-K coefficient gather,
+    # on decode and target-verify steps. Falls back to the unfused tail
+    # for any other mode or when the fused kernel is unavailable.
+    SGLANG_NPU_DSV41_FUSED_COMPRESS_TAIL = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # DeepSeek-V4.1 NPU: run the legacy A5 MQSMLA attention instead of the

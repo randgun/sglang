@@ -32,6 +32,9 @@ class Dsv4NpuRoPE:
         self._tables: dict[
             tuple[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]
         ] = {}
+        # [max_pos, rope_dim] fp32 [cos | sin] half-split table for the vendored
+        # fused-transform kernels; built lazily by the fused compress tail.
+        self._half_split: Optional[torch.Tensor] = None
 
     @classmethod
     def for_freqs(
@@ -119,6 +122,43 @@ class Dsv4NpuRoPE:
         else:
             self._tables[(dtype, self.freqs_cis.device)] = (cos, sin)
         return cos, sin
+
+    def ensure_half_split(self) -> torch.Tensor:
+        """[max_pos, rope_dim] fp32 with [cos | sin] halves per row.
+
+        The vendored fused-transform kernels gather rotary coefficients from
+        this layout with lane selects: lane i reads cos at ``i % (dim/2)`` and
+        sin at ``i % (dim/2) + dim/2``, so one rope_dim-wide row carries both
+        members of every rotary pair. Registered like ``ensure_tables`` so a
+        captured graph sees a stable tensor that model moves keep carrying.
+        """
+        expected_shape = (self.freqs_cis.shape[0], self.freqs_cis.shape[1] * 2)
+
+        if self.rotary_emb is not None:
+            name = "_npu_half_split_rope_cache_float32"
+            cached = getattr(self.rotary_emb, name, None)
+            if (
+                cached is not None
+                and tuple(cached.shape) == expected_shape
+                and cached.dtype == torch.float32
+                and cached.device == self.freqs_cis.device
+            ):
+                return cached
+        elif self._half_split is not None:
+            cached = self._half_split
+            if (
+                tuple(cached.shape) == expected_shape
+                and cached.dtype == torch.float32
+                and cached.device == self.freqs_cis.device
+            ):
+                return cached
+
+        real, imag = self._contig_real_imag()
+        table = torch.cat([real, imag], dim=-1).to(torch.float32).contiguous()
+        self._half_split = table
+        if self.rotary_emb is not None:
+            self._register_or_set_buffer(name, table)
+        return table
 
     def get_cos_sin(
         self,

@@ -209,7 +209,8 @@ def test_528b_commit_matches_per_layer_writer_on_replay(monkeypatch, fused_write
             torch.testing.assert_close(a.view(torch.uint8), b.view(torch.uint8), rtol=0, atol=0)
 
 
-def test_swa_only_draft_replay_refreshes_slots_lengths_and_cycle_bank():
+@pytest.mark.parametrize("derive_lengths", [False, True])
+def test_swa_only_draft_replay_refreshes_slots_lengths_and_cycle_bank(derive_lengths):
     if not is_ascend_950():
         pytest.skip("requires Ascend 950")
 
@@ -217,6 +218,9 @@ def test_swa_only_draft_replay_refreshes_slots_lengths_and_cycle_bank():
     width, ring, page = 3, 256, 128
     req = torch.tensor([6, 3, 7], device=device, dtype=torch.int64)
     live = torch.tensor([257, 0, 0], device=device, dtype=torch.int32)
+    # The graph's padded input may contain a stale nonzero value; the fused
+    # length derivation must mask it without first allocating a zeroed tensor.
+    raw_live = torch.tensor([257, 0, 12345], device=device, dtype=torch.int64)
     final = torch.tensor([260, 3, 3], device=device, dtype=torch.int32)
     positions = torch.tensor([257, 258, 259, 0, 1, 2, 0, 1, 2], device=device)
     floor = torch.zeros(8, device=device, dtype=torch.int64)
@@ -232,21 +236,50 @@ def test_swa_only_draft_replay_refreshes_slots_lengths_and_cycle_bank():
 
     def fused():
         build_draft_swa_slots(
-            live, req, floor, table, slots, lengths,
-            window=128, draft_width=width, page_size=page, ring_size=ring,
-            replay=DraftSWAReplay(positions, final, actual_kv, write_loc, cycle, 2),
+            raw_live if derive_lengths else live,
+            req,
+            floor,
+            table,
+            slots,
+            lengths,
+            window=128,
+            draft_width=width,
+            page_size=page,
+            ring_size=ring,
+            replay=DraftSWAReplay(
+                positions,
+                None if derive_lengths else final,
+                actual_kv,
+                write_loc,
+                cycle,
+                2,
+            ),
         )
 
     def check():
         table.copy_(req[:, None] * (ring // page) + page_ids)
         build_draft_swa_slots(
-            live[:2], req[:2], floor, table, old_slots, old_lens,
-            window=128, draft_width=width, page_size=page,
+            live[:2],
+            req[:2],
+            floor,
+            table,
+            old_slots,
+            old_lens,
+            window=128,
+            draft_width=width,
+            page_size=page,
         )
         torch.testing.assert_close(slots, old_slots, atol=0, rtol=0)
         torch.testing.assert_close(lengths, old_lens, atol=0, rtol=0)
-        torch.testing.assert_close(actual_kv, torch.where(live > 0, final, live).clamp(min=1), atol=0, rtol=0)
-        torch.testing.assert_close(write_loc, req.repeat_interleave(width)*ring+positions.remainder(ring), atol=0, rtol=0)
+        torch.testing.assert_close(
+            actual_kv, torch.where(live > 0, final, live).clamp(min=1), atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            write_loc,
+            req.repeat_interleave(width) * ring + positions.remainder(ring),
+            atol=0,
+            rtol=0,
+        )
         torch.testing.assert_close(cycle, req.to(torch.int32), atol=0, rtol=0)
 
     fused()
@@ -257,6 +290,7 @@ def test_swa_only_draft_replay_refreshes_slots_lengths_and_cycle_bank():
     g.replay()
     check()
     live[1] = 383
+    raw_live[1] = 383
     final[1] = 386
     req[0] = 1
     positions[3:6] = torch.tensor([383, 384, 385], device=device)

@@ -131,6 +131,18 @@ def static_epilogue_dp_allowed(*, device_type: str, attn_dp_enabled: bool) -> bo
     return device_type == "npu" or not attn_dp_enabled
 
 
+def _fused_static_accept_tail_enabled(*, dsv41_static: bool) -> bool:
+    if not _is_npu:
+        return envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get()
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    return (
+        dsv41_static
+        and envs.SGLANG_NPU_DSV41_FUSED_ACCEPT_TAIL.get()
+        and is_npu_arch35()
+    )
+
+
 @runtime_checkable
 class _SupportsDSparkTargetHiddenProjection(Protocol):
     def set_dspark_target_hidden_projector(
@@ -561,7 +573,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 tp_sync=self._tp_sync,
                 simulated_correct_len=self._simulated_correct_len,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
-                fused_accept_tail=envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get(),
+                fused_accept_tail=_fused_static_accept_tail_enabled(
+                    dsv41_static=dsv41_static
+                ),
                 accept_tail_min_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get(),
                 accept_tail_max_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS.get(),
                 deferred_draft_kv=self._deferred_draft_kv,

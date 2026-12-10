@@ -141,6 +141,26 @@ def has_deepgemm_mega_gate() -> bool:
     return True
 
 
+@lru_cache(maxsize=1)
+def has_deepgemm_mega_gate_round_robin() -> bool:
+    """Probe the loaded extension, since a stale wheel can still run ordinary Gate."""
+    if not has_deepgemm_mega_gate():
+        return False
+    from deep_gemm import bf16_mega_gate
+
+    signature = bf16_mega_gate.__doc__ or ""
+    supported = all(
+        name in signature
+        for name in (
+            "round_robin", "ep_size", "deal_offset", "override_weight_scale",
+            "num_token_non_padded",
+        )
+    )
+    if not supported:
+        logger.warning("DeepGEMM MegaGate lacks round-robin support; keeping the simulator.")
+    return supported
+
+
 def prepare_deepgemm_prefill_weights(layer: torch.nn.Module, *, up_first: bool) -> None:
     """Pack checkpoint bytes directly, without retaining a second weight layout."""
     if up_first:

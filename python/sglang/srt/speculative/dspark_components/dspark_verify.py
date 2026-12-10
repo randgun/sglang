@@ -208,6 +208,16 @@ class TargetVerifyExecutor:
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
 
+        target_predict = None
+        if (
+            self._simulated_correct_len is not None
+            and simulate_bonus_sampling_info is None
+            and (sampling_info is None or sampling_info.is_all_greedy)
+            and (_is_npu or target_logits.device.type == "cpu")
+        ):
+            # The simulated bonus is another row's greedy prediction. Keep the
+            # first reduction so the override never gathers full-vocabulary rows.
+            target_predict = sampling_argmax(target_logits)
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,
             target_logits=target_logits,
@@ -219,6 +229,7 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            target_predict=target_predict,
         )
         greedy_bonus = simulate_bonus_sampling_info is None and (
             sampling_info is None or sampling_info.is_all_greedy
@@ -242,6 +253,7 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
+            target_predict=target_predict,
         )
 
     def begin_simulated_step(self) -> None:
@@ -791,6 +803,9 @@ class DsparkVerifyEpilogue:
         verify_lens = self.verify_lens_buf[:bs]
         folds = self.folds_static_commit
         gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
+        fused_future_relay = (
+            accept == self._accept_static_greedy and self._serves_accept_tail(bs)
+        )
         # Both accept branches leave the ungated commit lengths in commit_lens_buf.
         committed_engram = self._commit_engram_history(
             io.candidates,
@@ -799,7 +814,7 @@ class DsparkVerifyEpilogue:
             verify_lens,
             gate,
         )
-        if self._post_fold:
+        if self._post_fold and not fused_future_relay:
             self._scatter_future_relay(io.req_pool_indices, bs)
         if not folds:
             return committed_engram
@@ -851,12 +866,9 @@ class DsparkVerifyEpilogue:
                 logits=io.logits,
                 seq_lens=io.seq_lens,
                 verify_lens=verify_lens,
+                req_pool_indices=io.req_pool_indices,
                 gated=gated,
             )
-            block = self.read_block_accept_lens(bs)
-            if block is not None:
-                # The static tail never cap-trims (it writes cap_trim_lens 0).
-                block.copy_(self.commit_lens_buf[:bs])
             return gated_commit_lens
         commit_lens = self._accept(
             candidates=io.candidates,
@@ -883,7 +895,14 @@ class DsparkVerifyEpilogue:
         return self._fused_accept_tail and low <= bs and (high == 0 or bs <= high)
 
     def _static_accept_tail(
-        self, *, candidates, logits, seq_lens, verify_lens, gated: bool
+        self,
+        *,
+        candidates,
+        logits,
+        seq_lens,
+        verify_lens,
+        gated: bool,
+        req_pool_indices=None,
     ) -> Optional[torch.Tensor]:
         """The greedy ``_accept`` and gated commit lengths in one launch; under
         simulate_fold the bonus select runs in the tail."""
@@ -897,6 +916,11 @@ class DsparkVerifyEpilogue:
                 logits.shape[1],
             )
         self._log_accept_tail(bs)
+        relay = (
+            self._ensure_future_relay(req_pool_indices)
+            if self._post_fold and req_pool_indices is not None
+            else None
+        )
         static_accept_tail(
             candidates=candidates,
             target_predict=target_predict,
@@ -912,6 +936,10 @@ class DsparkVerifyEpilogue:
             simulated_correct_len=self.simulated_correct_len,
             bonus_parts=bonus_parts,
             gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
+            block_accept_lens_out=self.block_accept_lens_buf,
+            req_pool_indices=req_pool_indices if relay is not None else None,
+            future_seq_lens_out=relay.new_seq_lens if relay is not None else None,
+            future_tokens_out=relay.output_tokens if relay is not None else None,
         )
         return self.gated_commit_lens_buf[:bs] if gated else None
 
@@ -932,10 +960,11 @@ class DsparkVerifyEpilogue:
 
     def _log_accept_tail(self, bs: int) -> None:
         """Once per captured batch size, from the branch that launches the kernel."""
+        device = self.correct_len_buf.device
         if (
             bs in self._accept_tail_logged
-            or not torch.cuda.is_available()
-            or not torch.cuda.is_current_stream_capturing()
+            or device.type not in ("cuda", "npu")
+            or not torch.get_device_module(device).is_current_stream_capturing()
         ):
             return
         self._accept_tail_logged.add(bs)
@@ -963,23 +992,37 @@ class DsparkVerifyEpilogue:
         )
         return True
 
+    def _ensure_future_relay(
+        self, req_pool_indices: torch.Tensor
+    ) -> Optional[FutureRelayBuffers]:
+        """Create stable relay buffers at warmup, shared by eager and fused writers."""
+        if self.future_relay is not None:
+            return self.future_relay
+        if self.commit_ctx is None:
+            return None
+        device = req_pool_indices.device
+        if device.type in ("cuda", "npu"):
+            assert not torch.get_device_module(
+                device
+            ).is_current_stream_capturing(), (
+                "the future relay is built at a warmup, before capture"
+            )
+        self.future_relay = FutureRelayBuffers(
+            req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
+            device=device,
+        )
+        offer_future_relay_buffers(self.future_relay)
+        return self.future_relay
+
     def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
         """Unconditional: a step that takes another accept publishes and stashes on
         the host afterwards. Padded rows index slot 0, every pool's dummy row."""
-        if self.commit_ctx is None:
+        relay = self._ensure_future_relay(req_pool_indices)
+        if relay is None:
             return
-        if self.future_relay is None:
-            assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-            ), "the future relay is built at a warmup, before capture"
-            self.future_relay = FutureRelayBuffers(
-                req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
-                device=req_pool_indices.device,
-            )
-            offer_future_relay_buffers(self.future_relay)
         rows = req_pool_indices[:bs].to(torch.int64)
-        self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
-        self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
+        relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
+        relay.output_tokens[rows] = self.bonus_buf[:bs]
 
     def read_accept(self, bs: int) -> AcceptOuts:
         return AcceptOuts(
@@ -1103,11 +1146,21 @@ class DsparkVerifyEpilogue:
         self, *, candidates, logits, draft_tokens, seq_lens, cutoff_verify_lens=None
     ) -> torch.Tensor:
         bs = candidates.shape[0]
+        target_predict = None
+        if (
+            self.simulated_correct_len is not None
+            and not self.simulate_fold
+            and (_is_npu or logits.device.type == "cpu")
+        ):
+            # NPU/CPU argmax retains Torch's NaN selection. CUDA's row kernel
+            # excludes NaNs, so keep its original simulated-bonus reduction.
+            target_predict = sampling_argmax(logits)
         correct_len, bonus, cap_trim_lens = AcceptGreedy.execute(
             candidates=candidates,
             target_logits=logits,
             verify_num_draft_tokens=self.stride,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=target_predict,
         )
         if self.simulate_fold:
             # Before the TP broadcast in build_accept_outs: every rank commits rank 0's draw.
@@ -1124,6 +1177,7 @@ class DsparkVerifyEpilogue:
             sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
             simulated_correct_len=self.simulated_correct_len,
             target_logits=None if self.simulate_fold else logits,
+            target_predict=target_predict,
             out=self.read_accept(bs),
             block_accept_lens_out=self.read_block_accept_lens(bs),
         )
@@ -1181,12 +1235,15 @@ def build_accept_outs(
     target_logits: Optional[torch.Tensor] = None,
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
+    target_predict: Optional[torch.Tensor] = None,
     out: Optional[AcceptOuts] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
 ) -> AcceptOuts:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets commit_lens + cap_trim_lens.
-    ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
+    ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus.
+    ``target_predict`` reuses the first row-wise argmax for a simulated greedy
+    bonus; a sampled bonus still takes precedence over these predictions."""
     bs = correct_len.shape[0]
     if simulated_correct_len is not None:
         # The accept runs as served; only its length is replaced.
@@ -1201,6 +1258,13 @@ def build_accept_outs(
                 bs=bs,
                 verify_num_draft_tokens=verify_num_draft_tokens,
                 seed=simulated_bonus_seed,
+            )
+        elif target_predict is not None:
+            bonus = (
+                target_predict.view(bs, verify_num_draft_tokens)
+                .gather(1, correct_len.long().view(bs, 1))
+                .to(bonus.dtype)
+                .view_as(bonus)
             )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
@@ -1374,6 +1438,7 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    target_predict: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1384,6 +1449,7 @@ def accept_draft_tokens(
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=target_predict,
         )
     if _accepts_on_shards(draft_block, sampling_info, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the

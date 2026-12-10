@@ -512,6 +512,22 @@ def _simulate_balanced_routing_kernel(
 _simulate_uniform_seed = 0
 
 
+def _round_robin_deal_offset(
+    layer_id: Optional[int], num_ranks: int, token_shard_rank: int, num_token_shards: int
+) -> int:
+    # Rank rotation keeps different shards' partial tail blocks off the same
+    # ranks; the expert rotation (a multiple of num_ranks, so it leaves the
+    # rank untouched) keeps small batches from piling every shard's slots onto
+    # the same one or two experts of each rank.
+    rank_rotation = (
+        token_shard_rank * max(num_ranks, num_token_shards)
+    ) // num_token_shards
+    expert_rotation = token_shard_rank * num_ranks
+    return (
+        (0 if layer_id is None else layer_id) + rank_rotation + expert_rotation
+    )
+
+
 def _simulate_balanced_routing(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -566,16 +582,8 @@ def _simulate_balanced_routing(
     assert 0 <= token_shard_rank < num_token_shards
     assert num_ranks >= 1 and num_experts % num_ranks == 0, (num_experts, num_ranks)
     experts_per_rank = num_experts // num_ranks
-    # Rank rotation keeps different shards' partial tail blocks off the same
-    # ranks; the expert rotation (a multiple of num_ranks, so it leaves the
-    # rank untouched) keeps small batches from piling every shard's slots onto
-    # the same one or two experts of each rank.
-    rank_rotation = (
-        token_shard_rank * max(num_ranks, num_token_shards)
-    ) // num_token_shards
-    expert_rotation = token_shard_rank * num_ranks
-    deal_offset = (
-        (0 if layer_id is None else layer_id) + rank_rotation + expert_rotation
+    deal_offset = _round_robin_deal_offset(
+        layer_id, num_ranks, token_shard_rank, num_token_shards
     )
     if random and seed is None:
         seed = _simulate_uniform_seed
@@ -2366,6 +2374,35 @@ def routing_simulation_enabled() -> bool:
     )
 
 
+def _routing_simulation_token_shard(parallel) -> tuple[int, int]:
+    if is_moe_input_scattered_across_dp_ranks():
+        token_shard_rank = parallel.attn_dp_rank
+        num_token_shards = parallel.attn_dp_size
+        forward = get_forward()
+        if forward.attn_tp_sequence_sharded or forward.attn_input_scattered:
+            # This forward routes attention-TP-local rows (sequence-sharded
+            # attention TP, or the layer-boundary attention input scatter):
+            # each attention-TP rank holds its own slice of the DP shard, so
+            # it is a shard of its own rather than a replica of its peers.
+            token_shard_rank = (
+                token_shard_rank * parallel.attn_tp_size + parallel.attn_tp_rank
+            )
+            num_token_shards *= parallel.attn_tp_size
+    else:
+        # Gathered MoE presents one global token buffer to every rank, so
+        # its routing must remain identical across those replicas.
+        token_shard_rank, num_token_shards = 0, 1
+    return token_shard_rank, num_token_shards
+
+
+def routing_simulation_round_robin_offset(layer_id: Optional[int]) -> tuple[int, int]:
+    """Return the EP size and the same layer/shard offset used by the simulator."""
+    parallel = get_parallel()
+    shard, shards = _routing_simulation_token_shard(parallel)
+    ep_size = parallel.moe_ep_size
+    return ep_size, _round_robin_deal_offset(layer_id, ep_size, shard, shards)
+
+
 def apply_routing_simulation(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -2385,23 +2422,7 @@ def apply_routing_simulation(
     # Triton kernel — one launch instead of the ~5-7 small elementwise ops it
     # replaces, to minimize timing perturbation. Do NOT use in production.
     parallel = get_parallel()
-    if is_moe_input_scattered_across_dp_ranks():
-        token_shard_rank = parallel.attn_dp_rank
-        num_token_shards = parallel.attn_dp_size
-        forward = get_forward()
-        if forward.attn_tp_sequence_sharded or forward.attn_input_scattered:
-            # This forward routes attention-TP-local rows (sequence-sharded
-            # attention TP, or the layer-boundary attention input scatter):
-            # each attention-TP rank holds its own slice of the DP shard, so
-            # it is a shard of its own rather than a replica of its peers.
-            token_shard_rank = (
-                token_shard_rank * parallel.attn_tp_size + parallel.attn_tp_rank
-            )
-            num_token_shards *= parallel.attn_tp_size
-    else:
-        # Gathered MoE presents one global token buffer to every rank, so
-        # its routing must remain identical across those replicas.
-        token_shard_rank, num_token_shards = 0, 1
+    token_shard_rank, num_token_shards = _routing_simulation_token_shard(parallel)
 
     override_topk_ids, override_topk_weights = topk_ids, topk_weights
     if num_routed_topk < top_k:

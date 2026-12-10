@@ -1728,6 +1728,26 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         return decide(True, f"3-stage V4_FP8 ring, rows={rows}")
 
+    def get_dsv41_fused_store_args(self, layer_id: int):
+        """(kv_cache view, block_size) for the fused compress tail.
+
+        The arch35 ``V41_CMP_FP4`` compressed pool only: the tail fuses its
+        quantize+store with the norm and RoPE in one vendored kernel, so it
+        takes the raw ``(pages, block, 288)`` uint8 view and the physical page
+        size instead of going through ``set_compress_buffer``. Every other
+        layout (A3 bf16, MQSMLA, missing pool) declines with None.
+        """
+        item = self.layer_mapping[layer_id]
+        pool = item.compress_kv_pool
+        if (
+            pool is None
+            or not isinstance(pool, DSV41NPUSingleKVPool)
+            or pool.layout is not NPUDSV4KVLayout.V41_CMP_FP4
+        ):
+            return None
+        buf = pool.kv_buffer[item.compress_layer_id]
+        return buf[:, :, 0, :], buf.shape[1]
+
     def set_compress_buffer(
         self,
         layer_id: int,

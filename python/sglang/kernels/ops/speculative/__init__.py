@@ -101,4 +101,19 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="speculative.dspark_static_accept_tail",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.static_accept_tail:static_accept_tail",
+        capabilities=frozenset(
+            {
+                CapabilityRequirement.CUDA,
+                CapabilityRequirement.HIP,
+                CapabilityRequirement.NPU,
+            }
+        ),
+    )
+)
+
 __all__ = []

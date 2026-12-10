@@ -67,3 +67,55 @@ def compressed_index_rope(latent, positions, slots, cos_table, sin_table):
             enable_fp_fusion=False,
         )
     return kv, (cos, sin, index_slots)
+
+
+@triton.jit
+def _compressed_index_rows_kernel(
+    POS,
+    SLOTS,
+    COS,
+    SIN,
+    ROW_COS,
+    ROW_SIN,
+    INDEX_SLOTS,
+    ROTARY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    pos = tl.load(POS + row).to(tl.int64)
+    # Preserve the signed -1 padding slot consumed by Index-K.
+    tl.store(INDEX_SLOTS + row, tl.load(SLOTS + row).to(tl.int64))
+    rotary_col = tl.arange(0, BLOCK)
+    mask = rotary_col < ROTARY
+    cos = tl.load(COS + pos * ROTARY + rotary_col, mask=mask)
+    sin = tl.load(SIN + pos * ROTARY + rotary_col, mask=mask)
+    tl.store(ROW_COS + row * ROTARY + rotary_col, cos, mask=mask)
+    tl.store(ROW_SIN + row * ROTARY + rotary_col, sin, mask=mask)
+
+
+def compressed_index_rows(positions, slots, cos_table, sin_table):
+    """Gather the (cos, sin, slot) rows Index-K consumes, without the RoPE.
+
+    The gather half of :func:`compressed_index_rope`: when a fused tail has
+    already roped and stored the KV, the index step only needs the
+    position-gathered FP32 coefficient rows and the int64 slot row.
+    """
+    rows = positions.shape[0]
+    rotary = cos_table.shape[1]
+    cos = cos_table.new_empty((rows, rotary))
+    sin = sin_table.new_empty((rows, rotary))
+    index_slots = slots.new_empty((rows,), dtype=torch.int64)
+    if rows:
+        _compressed_index_rows_kernel[(rows,)](
+            positions,
+            slots,
+            cos_table,
+            sin_table,
+            cos,
+            sin,
+            index_slots,
+            rotary,
+            triton.next_power_of_2(rotary),
+            enable_fp_fusion=False,
+        )
+    return cos, sin, index_slots
