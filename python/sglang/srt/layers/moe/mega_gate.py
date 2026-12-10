@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import functools
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import NamedTuple, Optional
 
 import torch
@@ -268,43 +268,88 @@ def run_mega_gate(
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
         # under EPLB the gate must map logical ids in-kernel to stay on this path.
         to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
-    weights, ids = bf16_mega_gate(
-        hidden_states,
-        moe.gate.weight,
-        moe.config.num_experts_per_tok,
-        routed_scaling_factor=(
-            routed_scaling_factor if in_buffer or fused_in_topk else 1.0
-        ),
-        ep_rank=get_parallel().moe_ep_rank,
-        bias=moe.gate.e_score_correction_bias,
-        image_bias=moe.gate.e_score_correction_bias_vl if image is not None else None,
-        image_token_mask=image,
-        valid_token_mask=valid,
-        hash_topk_ids=hash_ids,
-        to_physical_map=to_physical_map,
-        logical_count=logical_count,
-        out=(
-            (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
-            if in_buffer
-            else None
-        ),
+    gate_out = (
+        (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
+        if in_buffer
+        else None
     )
-    if not moe.is_hash and routing_simulation_enabled():
-        top_k = ids.shape[1]
-        apply_routing_simulation(
-            ids,
-            weights,
-            moe.gate.weight.shape[0],
-            num_routed_topk=top_k,
-            top_k=top_k,
-            layer_id=moe.layer_id,
-            num_token_non_padded=bound,
-            weight_scale=(
-                routed_scaling_factor if in_buffer and not fused_in_topk else 1.0
+    simulate = not moe.is_hash and routing_simulation_enabled()
+    simulation_stream = (
+        getattr(moe, "balanced_routing_stream", None)
+        if _is_npu and simulate and num_tokens > 0
+        else None
+    )
+    simulation_out = None
+    if simulation_stream is not None:
+        # Allocate on the main stream before the fork so allocator reuse and
+        # dynamic bound / EPLB-map updates are ordered before the side writes.
+        if gate_out is not None:
+            simulation_out = gate_out
+        else:
+            ids = torch.empty(
+                (num_tokens, moe.config.num_experts_per_tok),
+                dtype=torch.int64,
+                device=hidden_states.device,
+            )
+            simulation_out = (ids, torch.empty_like(ids, dtype=torch.float32))
+        current_stream = torch.npu.current_stream(hidden_states.device)
+        simulation_stream.wait_stream(current_stream)
+        # The real gate still runs for benchmark fidelity, but must not race
+        # with simulated routing for the same SymmBuffer / output tensors.
+        gate_out = None
+    try:
+        gate_output = bf16_mega_gate(
+            hidden_states,
+            moe.gate.weight,
+            moe.config.num_experts_per_tok,
+            routed_scaling_factor=(
+                routed_scaling_factor if in_buffer or fused_in_topk else 1.0
             ),
+            ep_rank=get_parallel().moe_ep_rank,
+            bias=moe.gate.e_score_correction_bias,
+            image_bias=(
+                moe.gate.e_score_correction_bias_vl if image is not None else None
+            ),
+            image_token_mask=image,
+            valid_token_mask=valid,
+            hash_topk_ids=hash_ids,
             to_physical_map=to_physical_map,
             logical_count=logical_count,
+            out=gate_out,
         )
+        # Hold gate_output through the join: its scratch must not be recycled
+        # while the gate is still writing it on the main stream.
+        weights, ids = gate_output
+        if simulate:
+            if simulation_out is not None:
+                ids, weights = simulation_out
+            with (
+                torch.npu.stream(simulation_stream)
+                if simulation_stream is not None
+                else nullcontext()
+            ):
+                top_k = ids.shape[1]
+                apply_routing_simulation(
+                    ids,
+                    weights,
+                    moe.gate.weight.shape[0],
+                    num_routed_topk=top_k,
+                    top_k=top_k,
+                    layer_id=moe.layer_id,
+                    num_token_non_padded=bound,
+                    weight_scale=(
+                        routed_scaling_factor
+                        if in_buffer and not fused_in_topk
+                        else 1.0
+                    ),
+                    to_physical_map=to_physical_map,
+                    logical_count=logical_count,
+                )
+    finally:
+        if simulation_stream is not None:
+            # Keep the fork and join in this call/capture segment, including on
+            # exceptions. Recorder, remapping and dispatch consume on main.
+            current_stream.wait_stream(simulation_stream)
     if in_buffer:
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=buf.topk_idx[:num_tokens]
