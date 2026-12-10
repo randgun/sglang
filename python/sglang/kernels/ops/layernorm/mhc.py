@@ -2793,6 +2793,36 @@ def mhc_stream_mean(x: torch.Tensor, out: torch.Tensor | None = None) -> torch.T
     """y[m, h] = x[m, :, h].mean(), bitwise equal to ``x.mean(dim=1)``, written
     into ``out`` when given."""
     m, hc, h = x.shape
+    if (
+        x.device.type == "npu"
+        and m > 0
+        and (hc, h) == (4, 5120)
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.storage_offset() % 4 == 0
+        and out is not None
+        and out.shape == (m, h)
+        and out.dtype == x.dtype
+        and out.device == x.device
+        and out.stride(1) == 1
+        and out.stride(0) >= h
+        and out.stride(0) % 4 == 0
+        and out.storage_offset() % 4 == 0
+        and not (torch.is_grad_enabled() and (x.requires_grad or out.requires_grad))
+        and not torch.compiler.is_compiling()
+        and out.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+    ):
+        from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+            get_sglang_tilelang_op,
+        )
+
+        op = get_sglang_tilelang_op(
+            x.device, "dsv4.dspark_stream_mean_tl", "dflash_input_store_tl"
+        )
+        if op is not None:
+            op(h, hc)(x, out)
+            return out
+
     # Bitwise equality with torch's CUDA mean holds for 4 streams (the mHC width)
     # over whole 1024-element blocks; torch orders some other widths differently.
     if (
