@@ -67,6 +67,7 @@ from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hardware_backend.npu.dsv4.aux_stream import get_dsv41_aux_stream
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
@@ -233,7 +234,6 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_spec,
-    get_stream,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
@@ -734,7 +734,7 @@ class DeepseekV2MoE(nn.Module):
         # Lease once at model construction, outside graph capture. All layers
         # join this stream before returning their routing results.
         self.balanced_routing_stream = (
-            get_stream("balanced_routing")
+            get_dsv41_aux_stream("balanced_routing")
             if _is_npu
             and is_deepseek_v4
             and config.model_type == "deepseek_v41"

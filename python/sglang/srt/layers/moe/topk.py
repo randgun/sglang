@@ -754,6 +754,20 @@ class TopK(BaseFusedOp):
             and not self.is_draft,
         )
 
+        self.balanced_routing_stream = None
+        if (
+            _is_npu
+            and scoring_func == "sqrtsoftplus"
+            and num_shared_slots == 0
+            and envs.SGLANG_OPT_NPU_BALANCED_ROUTING_DUAL_STREAM.get()
+            and routing_simulation_enabled()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.aux_stream import (
+                get_dsv41_aux_stream,
+            )
+
+            self.balanced_routing_stream = get_dsv41_aux_stream("balanced_routing")
+
     def routing_inputs(self):
         return resolve_routing_inputs(layer_id=self.layer_id, is_draft=self.is_draft)
 
@@ -983,6 +997,7 @@ class TopK(BaseFusedOp):
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
             layer_id=self.layer_id,
+            simulation_stream=self.balanced_routing_stream,
         )
 
     def empty_topk_output(

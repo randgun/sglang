@@ -3,6 +3,9 @@
 Run on a DeepGEMM-Ascend host (one NPU; no model weights or process group):
     python test/manual/layers/moe/test_npu_balanced_routing_stream.py
 Add --benchmark-iters 100 for router-only eager/graph A/B timings.
+Add --share-aux-stream to use the production shared auxiliary stream and check
+that routing, split-DSA KV and Engram prefetch lease the same stream handle.
+The alias check initializes stream handles; kernel coverage remains routing-only.
 
 The lightweight MoE owns real device tensors. Its buffer exposes the two
 SymmBuffer routing fields, so this checks direct writes and reuse, not peer
@@ -33,10 +36,11 @@ def run(args):
         raise SystemExit("DeepGEMM-Ascend with bf16_mega_gate is required")
 
     from sglang.srt.environ import envs
+    from sglang.srt.hardware_backend.npu.dsv4.aux_stream import get_dsv41_aux_stream
     from sglang.srt.layers.moe import topk as topk_runtime
     from sglang.srt.layers.moe.mega_gate import run_mega_gate
     from sglang.srt.layers.moe.topk import TopKConfig
-    from sglang.srt.runtime_context import get_context, get_parallel, get_stream
+    from sglang.srt.runtime_context import get_context, get_parallel
 
     torch.npu.set_device(args.device)
     device = torch.device(f"npu:{args.device}")
@@ -110,6 +114,7 @@ def run(args):
 
     try:
         with (
+            envs.SGLANG_OPT_NPU_DSV41_SHARE_AUX_STREAM.override(args.share_aux_stream),
             get_context().override_server_args(
                 model_path="dummy",
                 device="npu",
@@ -125,7 +130,30 @@ def run(args):
                 dwdp_size=1,
             ),
         ):
-            side = get_stream("test_npu_balanced_routing")
+            side = get_dsv41_aux_stream("balanced_routing")
+            if args.share_aux_stream:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv41_dsa_projection import (
+                    initialize_dsa_projection_stream,
+                )
+                from sglang.srt.hardware_backend.npu.modules.engram_offload import (
+                    EngramOffloadManager,
+                )
+
+                # Resolve all three production leases before graph capture.
+                # This manager only owns a stream handle; no pool is opened.
+                projection = SimpleNamespace()
+                with envs.SGLANG_NPU_DSV41_DSA_KV_SIDE_STREAM.override(True):
+                    initialize_dsa_projection_stream(projection)
+                offload = EngramOffloadManager(
+                    entity=None,
+                    world_size=1,
+                    rank=0,
+                    slot=0,
+                    tables=[],
+                    owner_ranks=[0],
+                )
+                assert side is projection._dsa_kv_stream is offload.prefetch_stream()
+                print("PASS stream alias: routing, split-DSA KV and Engram prefetch")
             for rows in args.rows:
                 hidden = torch.randn(
                     (rows, args.hidden), device=device, dtype=torch.bfloat16
@@ -255,6 +283,11 @@ def main():
     parser.add_argument("--ep-size", type=int, default=16)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--benchmark-iters", type=int, default=0)
+    parser.add_argument(
+        "--share-aux-stream",
+        action="store_true",
+        help="Use the shared auxiliary stream and verify all three stream leases",
+    )
     args = parser.parse_args()
     if (
         min(args.rows) < 1

@@ -18,6 +18,7 @@ from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.dsv4.aux_stream import get_dsv41_aux_stream
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
 from sglang.srt.runtime_context import (
@@ -99,7 +100,7 @@ class EngramOffloadManager:
     def prefetch_stream(self) -> torch.npu.Stream:
         """One shared side stream so earlier Engram layers finish before later ones."""
         if self._prefetch_stream is None:
-            self._prefetch_stream = torch.npu.Stream()
+            self._prefetch_stream = get_dsv41_aux_stream("npu_engram_prefetch")
         return self._prefetch_stream
 
     def prepare_owners(self, device: torch.device) -> None:
@@ -470,6 +471,9 @@ class NpuEngramOffloadBackend:
         )
         if self._mapped_bases is not None:
             return
+        if envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get():
+            # First use during capture must only reuse an existing stream.
+            self._manager.prefetch_stream()
         self._manager.prepare_owners(self._scale.device)
         # Captured graphs retain these addresses; include expanded MTP batches.
         chunked_prefill = get_schedule().chunked_prefill_size or 0

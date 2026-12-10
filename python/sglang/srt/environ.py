@@ -578,9 +578,12 @@ class Envs:
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
-    # Ascend MegaGate: run simulated routing beside the real gate on a dedicated
+    # Ascend MegaGate / sqrtsoftplus TopK: run simulated routing on a dedicated
     # stream. Both kernels keep separate outputs and join before MoE dispatch.
     SGLANG_OPT_NPU_BALANCED_ROUTING_DUAL_STREAM = EnvBool(False)
+    # Share one auxiliary stream between simulated routing, Engram offload
+    # prefetch and split-DSA KV norm/RoPE/cache writes. Set before model loading.
+    SGLANG_OPT_NPU_DSV41_SHARE_AUX_STREAM = EnvBool(False)
 
     # ===================================================================
     # DSpark speculative decoding

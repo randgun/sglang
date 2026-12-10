@@ -1,8 +1,10 @@
 """Balanced routes must be ready for dispatch without depending on gate output."""
 
+import importlib
+import sys
 import unittest
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -160,6 +162,53 @@ class TestMegaGateBalancedStream(CustomTestCase):
                 weights[int(bound) :] = 0
 
         self.current.submit(execute)
+
+    def test_npu_topk_entry_overlaps_simulation_and_preserves_output(self):
+        """The standard NPU TopK path must also honor the routing side stream."""
+        vendor = ModuleType("sgl_kernel_npu.operators.moe")
+        vendor.moe_gating_top_k = lambda **kwargs: None
+        self.enterContext(patch.dict(sys.modules, {vendor.__name__: vendor}))
+        npu_topk = importlib.import_module("sglang.srt.hardware_backend.npu.moe.topk")
+
+        def gate(**kwargs):
+            weights, ids = self._gate(
+                kwargs["x"],
+                None,
+                kwargs["k"],
+                hash_topk_ids=None,
+                routed_scaling_factor=kwargs["routed_scaling_factor"],
+            )
+            return weights, ids, None
+
+        config = topk.TopKConfig(
+            top_k=2,
+            scoring_func="sqrtsoftplus",
+            allow_routed_experts_capture=False,
+        )
+        for side in (self.side, None):
+            with self.subTest(dual=side is not None), patch.object(
+                npu_topk, "moe_gating_top_k", gate
+            ), patch.object(
+                npu_topk,
+                "get_global_expert_distribution_recorder",
+                return_value=SimpleNamespace(on_select_experts=self._record),
+            ):
+                before = self.main.tail.end
+                router = topk.TopK.__new__(topk.TopK)
+                torch.nn.Module.__init__(router)
+                router.topk_config = config
+                router.layer_id = 0
+                router.is_draft = True
+                router.balanced_routing_stream = side
+                result = router.forward_npu(self.hidden, torch.ones(3, 4))
+                self.assertEqual(result.topk_ids.tolist(), [[0, 1], [2, 3], [0, 1]])
+                self.assertEqual(result.topk_weights.tolist(), [[0.5, 0.5]] * 3)
+                self.assertEqual(self.main.tail.end - before, 5 if side else 10)
+                if side is not None:
+                    self.assertNotEqual(
+                        result.topk_ids.data_ptr(), self.gate_outputs[0].data_ptr()
+                    )
+                    self.assertEqual(self.gate_outputs[0].tolist(), [[3, 3]] * 3)
 
     def test_balanced_dispatch_overlaps_gate_and_preserves_scratch(self):
         """Serializing the kernels doubles the critical path; aliasing races outputs."""
