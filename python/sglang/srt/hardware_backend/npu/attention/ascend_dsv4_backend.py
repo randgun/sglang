@@ -42,6 +42,7 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_req_positions,
     ring_row_loc,
 )
+from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import can_use_ascend_tilelang
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
@@ -50,7 +51,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     late_layer_num_tokens,
     late_layer_whole_extend,
 )
-from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.cp.base import get_cp_strategy, is_interleave
 from sglang.srt.layers.cp.utils import cp_materialize_global_token_order
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -60,6 +61,9 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
@@ -4974,24 +4978,6 @@ class DeepseekV4AscendAttnBackend(
 
         device = global_positions.device
         num_tokens = int(global_positions.shape[0])
-        local_idx = strategy.local_q_indices(num_tokens, forward_batch).to(
-            device=device, dtype=torch.long
-        )
-        if local_idx.numel() > 0:
-            # Same bound the runner uses to shard model inputs (x[:total_seq_lens]).
-            shard_bound = int(
-                getattr(forward_batch.attn_cp_metadata, "total_seq_lens", num_tokens)
-            )
-            local_idx = local_idx[local_idx < shard_bound]
-        local_positions = global_positions.index_select(0, local_idx)
-        # Sharded model inputs are padded to per_rank_actual_token; pad rows get
-        # position 0 so per-token metadata matches the sharded q length.
-        from sglang.srt.layers.cp.padding import pad_local_rows
-
-        local_positions = pad_local_rows(
-            local_positions, forward_batch.attn_cp_metadata, dim=0
-        )
-
         extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
         if extend_lens is None:
             seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
@@ -5002,40 +4988,116 @@ class DeepseekV4AscendAttnBackend(
         extend_lens = [int(x) for x in extend_lens]
         real_num_tokens = min(sum(extend_lens), num_tokens)
 
-        batch_ids_parts = []
-        for batch_id, length in enumerate(extend_lens):
-            if length <= 0:
-                continue
-            batch_ids_parts.append(
-                torch.full((length,), batch_id, dtype=torch.long, device=device)
+        fused_rows = None
+        prefixes = fm.actual_seq_lengths_q_pa
+        if (
+            self._dsv4_has_low_ratio
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and is_interleave()
+            and not is_in_breakable_cuda_graph()
+            and forward_batch.extend_seq_lens_cpu is not None
+            and prefixes is not None
+            and prefixes.dtype == torch.int32
+            and prefixes.is_contiguous()
+            and prefixes.numel() == len(extend_lens) + 1
+            and forward_batch.out_cache_loc is not None
+            and global_positions.ndim == 1
+            and global_positions.is_contiguous()
+            and global_positions.dtype in (torch.int32, torch.int64)
+            and can_use_ascend_tilelang(device)
+        ):
+            slots = forward_batch.out_cache_loc.reshape(-1)
+            cp_metadata = forward_batch.attn_cp_metadata
+            shard_end = min(num_tokens, cp_metadata.total_seq_lens)
+            cp_rank = strategy.cp_rank
+            shard_size = max(
+                0, (shard_end - cp_rank + strategy.cp_size - 1) // strategy.cp_size
             )
-        if batch_ids_parts:
-            batch_ids = torch.cat(batch_ids_parts, dim=0)
-        else:
-            batch_ids = torch.empty(0, dtype=torch.long, device=device)
-        if batch_ids.shape[0] < num_tokens:
-            pad_len = num_tokens - batch_ids.shape[0]
-            batch_ids = torch.cat(
-                [batch_ids, torch.zeros(pad_len, dtype=torch.long, device=device)],
-                dim=0,
-            )
-        elif batch_ids.shape[0] > num_tokens:
-            batch_ids = batch_ids[:num_tokens]
+            local_size = shard_size
+            if (
+                cp_metadata.per_rank_logical_token is not None
+                and cp_metadata.per_rank_logical_token
+                != cp_metadata.per_rank_actual_token
+            ):
+                local_size = cp_metadata.per_rank_actual_token[0]
+            if (
+                local_size >= shard_size > 0
+                and slots.numel() > 0
+                and slots.is_contiguous()
+                and slots.dtype in (torch.int32, torch.int64)
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.cp_rows_tl import (
+                    prepare_interleave_cp_row_metadata,
+                )
 
-        local_batch_ids = batch_ids.index_select(0, local_idx)
-        valid_rows = local_idx < real_num_tokens
-        # Pad rows reuse request 0's page table (in-bounds) and stay invalid.
-        pad_rows = local_positions.shape[0] - local_batch_ids.shape[0]
-        if pad_rows > 0:
-            local_batch_ids = torch.cat(
-                [local_batch_ids, local_batch_ids.new_zeros(pad_rows)]
+                fused_rows = prepare_interleave_cp_row_metadata(
+                    global_positions,
+                    slots,
+                    prefixes,
+                    cp_size=strategy.cp_size,
+                    cp_rank=cp_rank,
+                    page_size=self.page_size,
+                    shard_end=shard_end,
+                    real_end=real_num_tokens,
+                    local_size=local_size,
+                )
+        if fused_rows is not None:
+            local_positions, local_batch_ids, live, seqused_kv = fused_rows
+        else:
+            local_idx = strategy.local_q_indices(num_tokens, forward_batch).to(
+                device=device, dtype=torch.long
             )
-            valid_rows = torch.cat([valid_rows, valid_rows.new_zeros(pad_rows)])
-        seqused_kv = torch.where(
-            valid_rows,
-            local_positions.to(torch.int32) + 1,
-            torch.ones_like(local_positions, dtype=torch.int32),
-        ).clamp(min=1)
+            if local_idx.numel() > 0:
+                # Same bound the runner uses to shard model inputs (x[:total_seq_lens]).
+                shard_bound = int(
+                    getattr(
+                        forward_batch.attn_cp_metadata, "total_seq_lens", num_tokens
+                    )
+                )
+                local_idx = local_idx[local_idx < shard_bound]
+            local_positions = global_positions.index_select(0, local_idx)
+            # Sharded model inputs are padded to per_rank_actual_token; pad rows get
+            # position 0 so per-token metadata matches the sharded q length.
+            from sglang.srt.layers.cp.padding import pad_local_rows
+
+            local_positions = pad_local_rows(
+                local_positions, forward_batch.attn_cp_metadata, dim=0
+            )
+
+            batch_ids_parts = []
+            for batch_id, length in enumerate(extend_lens):
+                if length <= 0:
+                    continue
+                batch_ids_parts.append(
+                    torch.full((length,), batch_id, dtype=torch.long, device=device)
+                )
+            if batch_ids_parts:
+                batch_ids = torch.cat(batch_ids_parts, dim=0)
+            else:
+                batch_ids = torch.empty(0, dtype=torch.long, device=device)
+            if batch_ids.shape[0] < num_tokens:
+                pad_len = num_tokens - batch_ids.shape[0]
+                batch_ids = torch.cat(
+                    [batch_ids, torch.zeros(pad_len, dtype=torch.long, device=device)],
+                    dim=0,
+                )
+            elif batch_ids.shape[0] > num_tokens:
+                batch_ids = batch_ids[:num_tokens]
+
+            local_batch_ids = batch_ids.index_select(0, local_idx)
+            valid_rows = local_idx < real_num_tokens
+            # Pad rows reuse request 0's page table (in-bounds) and stay invalid.
+            pad_rows = local_positions.shape[0] - local_batch_ids.shape[0]
+            if pad_rows > 0:
+                local_batch_ids = torch.cat(
+                    [local_batch_ids, local_batch_ids.new_zeros(pad_rows)]
+                )
+                valid_rows = torch.cat([valid_rows, valid_rows.new_zeros(pad_rows)])
+            seqused_kv = torch.where(
+                valid_rows,
+                local_positions.to(torch.int32) + 1,
+                torch.ones_like(local_positions, dtype=torch.int32),
+            ).clamp(min=1)
 
         full_fields = {
             field: getattr(fm, field, None) for field in self._DSV4_CP_LOCAL_FIELDS
@@ -5067,14 +5129,16 @@ class DeepseekV4AscendAttnBackend(
         if self._dsv4_has_low_ratio:
             # Each strided query is a one-token sequence ending at its actual
             # position. This preserves both SWA and compressed causal bounds.
-            slots = forward_batch.out_cache_loc.reshape(-1)
-            slot_live = F.pad(
-                slots >= self.page_size, (0, max(0, num_tokens - slots.numel()))
-            )
-            live = valid_rows.clone()
-            live[: local_idx.numel()] &= slot_live.index_select(0, local_idx)
+            if fused_rows is None:
+                slots = forward_batch.out_cache_loc.reshape(-1)
+                slot_live = F.pad(
+                    slots >= self.page_size, (0, max(0, num_tokens - slots.numel()))
+                )
+                live = valid_rows.clone()
+                live[: local_idx.numel()] &= slot_live.index_select(0, local_idx)
+                seqused_kv = torch.where(live, seqused_kv, 1)
             fm.dsv41_cp_live_mask = live
-            fm.dsv41_cp_kv_lens = torch.where(live, seqused_kv, 1)
+            fm.dsv41_cp_kv_lens = seqused_kv
             fm.actual_seq_lengths_kv = fm.dsv41_cp_kv_lens
             # Padding must never dereference an unallocated request page. Page
             # zero is reserved; the resulting query output is masked to zero.
@@ -7195,7 +7259,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.
