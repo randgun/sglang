@@ -1783,20 +1783,39 @@ class LowRatioCompressAscendBackendMixin:
             # offset comes from start_pos. Second arg False: the attention
             # state pool, never the nested c4-indexer one.
             state_pool = pool._get_state_pool(layer.layer_id, False)
-            compress = (
-                _ds41_ops().compressor if is_npu_arch35() else _dsv41_a3_compressor
-            )
-            kv = compress(
-                x=x.view(-1, x.shape[-1]),
-                wkv=compressor.wkv.weight,
-                wgate=compressor.wgate.weight,
-                seqused=fm.seqused,
-                start_pos=fm.start_pos,
-                cmp_ratio=ratio,
-                cu_seqlens=fm.actual_seq_lengths_q_pa,
-                state_cache=state_pool.state_cache_3d,
-                state_block_table=fm.dsv4_cycle_state_block_table,
-            )
+            mode = forward_batch.forward_mode
+            weight = getattr(compressor, "_tilelang_c2_projection_weight", None)
+            if (
+                weight is not None
+                and x.dtype == torch.bfloat16
+                and x.shape[0] > 0
+                and (mode.is_decode_or_idle() or mode.is_target_verify())
+                and forward_batch.ragged_verify_layout is None
+                and get_parallel().attn_cp_size == 1
+                and get_parallel().attn_dcp_size == 1
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.dsv41_tilelang_c2_decode import (
+                    decode_c2,
+                )
+
+                kv = decode_c2(
+                    x, weight, fm, state_pool.state_cache_3d, self._stable_compact_1d
+                )
+            else:
+                compress = (
+                    _ds41_ops().compressor if is_npu_arch35() else _dsv41_a3_compressor
+                )
+                kv = compress(
+                    x=x.view(-1, x.shape[-1]),
+                    wkv=compressor.wkv.weight,
+                    wgate=compressor.wgate.weight,
+                    seqused=fm.seqused,
+                    start_pos=fm.start_pos,
+                    cmp_ratio=ratio,
+                    cu_seqlens=fm.actual_seq_lengths_q_pa,
+                    state_cache=state_pool.state_cache_3d,
+                    state_block_table=fm.dsv4_cycle_state_block_table,
+                )
         out_dim = kv.shape[-1]
         kv = torch_npu.npu_rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
 
