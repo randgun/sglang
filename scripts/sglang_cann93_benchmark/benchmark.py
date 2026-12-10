@@ -239,6 +239,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--engram_config", "--engram-config", dest="engram_config", default=None)
     parser.add_argument("--force_load_balance", action="store_true", help="Set SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1")
+    parser.add_argument(
+        "--simulate_dual_stream",
+        action="store_true",
+        help="Run the forced balanced routing beside the router on its own stream (SGLANG_SIMULATE_ROUTING_DUAL_STREAM=1; needs --force_load_balance)",
+    )
     parser.add_argument("--affinity", default="local12" if os.environ.get("P8_CPU_LAYOUT") else "default", choices=["default", "local12"])
 
     parser.add_argument("--profile", action="store_true", help="Enable NPU profiling (equivalent to PROFILE=1)")
@@ -334,6 +339,7 @@ def _print_summary(
     profile_with_stack: bool,
     profile_record_shapes: bool,
     run_dir: Path,
+    simulate_dual_stream: bool = False,
 ) -> dict[str, Any]:
     mode = meta["mode"]
     total_len = cached_tokens + non_cached_tokens
@@ -359,6 +365,7 @@ def _print_summary(
         num_extra_experts=num_extra_experts,
         engram_offload=meta["effective_engram_offload"],
         force_load_balance=force_load_balance,
+        simulate_dual_stream=simulate_dual_stream,
         zos=meta["effective_overlap"],
     )
 
@@ -372,7 +379,8 @@ def _print_summary(
         f"deepmegamoe={meta['effective_deepmegamoe']} | Overlap={meta['effective_overlap']}",
         f" EPLB & Experts : enable_eplb={meta['effective_eplb']} "
         f"({'dynamic' if meta['effective_eplb'] else 'static'}), "
-        f"redundant_experts={num_extra_experts}, force_lb={force_load_balance}",
+        f"redundant_experts={num_extra_experts}, force_lb={force_load_balance}, "
+        f"sim_dual_stream={simulate_dual_stream}",
         f" Memory & Chunk : mem_fraction_static={mem_fraction_static}, "
         f"engram_offload={meta['effective_engram_offload']} "
         f"| chunksize={chunksize} tokens/step/DP (yoco_clip={yoco_clip}, "
@@ -526,6 +534,7 @@ def main() -> None:
 
     setup_common_env(
         force_load_balance=args.force_load_balance,
+        simulate_dual_stream=args.simulate_dual_stream,
         affinity=args.affinity,
         sglang_path=args.sglang_path,
         profile_with_stack=profile_with_stack,
@@ -627,7 +636,7 @@ def main() -> None:
             f"seq={args.context_length}(hit={cached_tokens}, miss={args.non_cached_tokens}), "
             f"overlap={meta['effective_overlap']}, yoco_clip={args.yoco_clip}, "
             f"encoder_replay={meta['enable_encoder_swa_bounded_replay']}, "
-            f"force_lb={args.force_load_balance}, profile={prof_desc}",
+            f"force_lb={args.force_load_balance}, sim_dual_stream={args.simulate_dual_stream}, profile={prof_desc}",
             flush=True,
         )
 
@@ -650,6 +659,7 @@ def main() -> None:
             mem_fraction_static=args.mem_fraction_static,
             yoco_clip=args.yoco_clip,
             force_load_balance=args.force_load_balance,
+            simulate_dual_stream=args.simulate_dual_stream,
             profiling_enabled=profiling_enabled,
             profile_activities=profile_activities,
             profiler_level=profiler_level,

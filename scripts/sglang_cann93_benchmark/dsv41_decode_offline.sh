@@ -61,6 +61,11 @@ export FORCE_DRAFT_MODEL_NON_QUANT=1
 export SGLANG_ENABLE_SPEC_V2=1
 export SGLANG_RAGGED_VERIFY_MODE=static
 export SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1
+# Balanced-routing override beside the MegaGate on its own stream; opt in with
+# SIMULATE_DUAL_STREAM=1 until it is validated on device. One kernel block per 32
+# tokens; hard stream caps are opt-in via SGLANG_SIMULATE_ROUTING_CUBE_LIMIT /
+# SGLANG_SIMULATE_ROUTING_VECTOR_LIMIT.
+export SGLANG_SIMULATE_ROUTING_DUAL_STREAM="${SIMULATE_DUAL_STREAM:-0}"
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$(( b * 4 > 128 ? b * 4 : 128 ))
 
 # DSV4 model and attention kernels

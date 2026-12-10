@@ -578,6 +578,22 @@ class Envs:
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
+    # Benchmark-only (NPU): run the balanced-routing override on a side stream,
+    # beside the router whose pick it replaces, and join before its result is
+    # read.
+    SGLANG_SIMULATE_ROUTING_DUAL_STREAM = EnvBool(False)
+    # Name of the stream (runtime_context.get_stream) the override runs on.
+    # Point it at a stream leased elsewhere to share that stream.
+    SGLANG_SIMULATE_ROUTING_STREAM = EnvStr("balanced_routing")
+    # Tokens per kernel block on the dual-stream path (power of two). One block
+    # per token makes the kernel contend for the router's cores; grouped tokens
+    # take one block, one vector core, for a decode-sized batch.
+    SGLANG_SIMULATE_ROUTING_TOKENS_PER_BLOCK = EnvInt(32)
+    # Hard core split for launches too large for one block: the cube / vector
+    # core cap (torch.npu.set_stream_limit) the stream runs under while the
+    # override is enqueued, restored right after. 0 disables the cap.
+    SGLANG_SIMULATE_ROUTING_CUBE_LIMIT = EnvInt(0)
+    SGLANG_SIMULATE_ROUTING_VECTOR_LIMIT = EnvInt(0)
 
     # ===================================================================
     # DSpark speculative decoding
