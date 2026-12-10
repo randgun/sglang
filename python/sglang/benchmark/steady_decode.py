@@ -194,6 +194,62 @@ async def workload(engine, args, dp, nextn, vocabulary):
     await asyncio.gather(*(run_rank(rank, *seed) for rank, seed in enumerate(seeds)))
 
 
+class _PeerNodeFailed(RuntimeError):
+    """A different benchmark node published the original failure."""
+
+
+def _check_node_failures(folder: Path) -> None:
+    if failure := next(folder.glob("launch-node-*.failed"), None):
+        node_rank = failure.stem.removeprefix("launch-node-")
+        error = failure.read_text(encoding="utf-8").strip()
+        raise _PeerNodeFailed(f"Decode benchmark node {node_rank} failed: {error}")
+
+
+async def _run_workload(work, folder: Path) -> None:
+    task = asyncio.create_task(work)
+    try:
+        while not task.done():
+            _check_node_failures(folder)
+            await asyncio.wait((task,), timeout=1)
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+def _run_node(folder: Path, node_rank: int, start_engine, run_driver) -> None:
+    engine = None
+    try:
+        _check_node_failures(folder)
+        engine = start_engine()
+        if node_rank == 0:
+            run_driver(engine)
+            _check_node_failures(folder)
+            (folder / "finished").touch()
+        else:
+            while True:
+                _check_node_failures(folder)
+                if (folder / "finished").exists():
+                    return
+                time.sleep(1)
+    except _PeerNodeFailed:
+        # Keep the first node's error as the diagnosis on its peers.
+        raise
+    except BaseException as error:
+        failed = folder / f"launch-node-{node_rank}.failed"
+        pending = failed.with_suffix(".failed.tmp")
+        try:
+            pending.write_text(f"{type(error).__name__}: {error}\n", encoding="utf-8")
+            pending.replace(failed)
+        except OSError as report_error:
+            error.add_note(f"Could not report node failure to peers: {report_error}")
+        raise
+    finally:
+        if engine is not None:
+            engine.shutdown()
+
+
 def main(argv=None):
     from sglang.benchmark.utils import get_tokenizer
     from sglang.srt.entrypoints.engine import Engine
@@ -255,23 +311,26 @@ def main(argv=None):
     os.environ["DSV41_BENCH_PROFILE_SKIP"] = str(args.warmup_steps + args.measure_steps + 1)
     os.environ["SGLANG_BLOCK_NONZERO_RANK_CHILDREN"] = "0"
     Engine.run_scheduler_process_func = staticmethod(measured_scheduler)
-    engine = Engine(server_args=server)
-    try:
-        if cfg.node_rank:
-            while not (folder / "finished").exists():
-                time.sleep(1)
-            return
+
+    def run_driver(engine):
         tokenizer = get_tokenizer(cfg.tokenizer_path or cfg.model_path)
         excluded = set(tokenizer.all_special_ids) | set(tokenizer.added_tokens_decoder)
         vocabulary = sorted(set(tokenizer.get_vocab().values()) - excluded)
-        engine.loop.run_until_complete(workload(engine, args, dp, nextn, vocabulary))
-        if args.bench_profile_steps and not (folder / f"profile-dp{args.bench_profile_dp_rank}.done").exists():
-            raise RuntimeError("Requested full-batch NPU profile did not complete")
+        engine.loop.run_until_complete(
+            _run_workload(workload(engine, args, dp, nextn, vocabulary), folder)
+        )
         paths = [folder / f"rank-{r}.json" for r in range(dp)]
+        required_paths = paths
+        if args.bench_profile_steps:
+            profile_done = folder / f"profile-dp{args.bench_profile_dp_rank}.done"
+            required_paths = [*paths, profile_done]
         deadline = time.monotonic() + 30
-        while missing := [p.name for p in paths if not p.is_file()]:
+        while missing := [p.name for p in required_paths if not p.is_file()]:
+            _check_node_failures(folder)
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"No completed decode trace for {missing}; check the shared run directory")
+                raise RuntimeError(
+                    f"Decode benchmark files missing: {missing}; check the shared run directory"
+                )
             time.sleep(0.1)
         traces = [json.loads(path.read_text()) for path in paths]
         data = summarize(traces, args.warmup_steps, args.measure_steps,
@@ -283,10 +342,8 @@ def main(argv=None):
         output = json.dumps(data, indent=2)
         (folder / "result.json").write_text(output)
         print(output, flush=True)
-    finally:
-        if cfg.node_rank == 0:
-            (folder / "finished").touch()
-        engine.shutdown()
+
+    _run_node(folder, cfg.node_rank, lambda: Engine(server_args=server), run_driver)
 
 
 if __name__ == "__main__":
