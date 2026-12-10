@@ -79,7 +79,7 @@ class _FakeOffloadEntity:
         self.join = Mock(side_effect=self._join)
         self.synchronize = Mock(return_value=0)
 
-    def _join(self, config, contribute, identity, timeout_seconds):
+    def _join(self, config, contribute, timeout_seconds):
         return self.rank, self.owners if self.owners is not None else list(
             range(config.world_size)
         )
@@ -289,9 +289,7 @@ class TestPoolCoords(CustomTestCase):
                 self.assertIs(manager._entity, h.module.offload.Offload.return_value)
                 self.assertEqual(h.entity._config.store_url, "tcp://127.0.0.1:18500")
                 self.assertEqual(h.entity._config.scene, _FakeScene.SHARED)
-                h.entity.join.assert_called_once_with(
-                    h.entity._config, True, repr(_LAYOUT), 90
-                )
+                h.entity.join.assert_called_once_with(h.entity._config, True, 90)
 
     def test_default_pool_counts_local_workers_without_assigning_ranks(self):
         with _OffloadHarness(
@@ -301,7 +299,7 @@ class TestPoolCoords(CustomTestCase):
             manager = _open_manager()
             self.assertEqual((manager.world_size, manager.rank), (8, 7))
             self.assertEqual(h.entity._config.store_url, "tcp://127.0.0.1:8500")
-            self.assertEqual(h.entity.join.call_args.args[3], 1800)
+            self.assertEqual(h.entity.join.call_args.args[2], 1800)
             manager.finish_load(0)
             h.entity.synchronize.assert_called_once_with("table/0")
 

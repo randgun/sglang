@@ -684,12 +684,74 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             row_dim=row_dim,
             row_dtype=row_dtype,
         )
+        address_mode, reason = self._window_address_mode(
+            layout, row_dtype, spec.capacity, draft_tokens
+        )
+        logger.info(
+            "DeepSeek-V4 NPU request window: address mode=%s (%s); "
+            "capacity=%d rows, sliding_window=%d, draft_tokens=%d",
+            address_mode.value,
+            reason,
+            spec.capacity,
+            self.sliding_window,
+            draft_tokens,
+        )
         memory = NPURequestWindowMemory(
             spec,
             device=torch.device(device),
             enable_memory_saver=enable_memory_saver,
+            address_mode=address_mode,
         )
         return memory.view, memory
+
+    def _window_address_mode(
+        self,
+        layout: NPUDSV4KVLayout,
+        row_dtype: torch.dtype,
+        capacity: int,
+        draft_tokens: int,
+    ):
+        """Pick where Decode/Verify SWA rows live for the pool's lifetime.
+
+        ``RING`` is only valid when the window operator consumes explicit flat
+        row indices (A5 FlashMLA). Everything else reads a contiguous, implicitly
+        windowed span and needs the staged workspace.
+        """
+        from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+            WindowAddressMode,
+        )
+
+        if not envs.SGLANG_NPU_DSV41_DIRECT_SWA_RING.get():
+            return (
+                WindowAddressMode.STAGED,
+                "disabled by SGLANG_NPU_DSV41_DIRECT_SWA_RING",
+            )
+        if row_dtype == torch.bfloat16:
+            return (
+                WindowAddressMode.STAGED,
+                "BF16 rows need a contiguously staged request span",
+            )
+        if not self._is_v41_model():
+            return (
+                WindowAddressMode.STAGED,
+                "the V4 window operator reads implicit windows",
+            )
+        if not is_npu_arch35():
+            return (
+                WindowAddressMode.STAGED,
+                "A3 reads implicit windows (ori_mask_mode)",
+            )
+        if layout.is_mqsmla:
+            return (
+                WindowAddressMode.STAGED,
+                "MQSMLA reads the window through a block table",
+            )
+        if capacity < self.sliding_window - 1 + draft_tokens:
+            return (
+                WindowAddressMode.STAGED,
+                f"capacity {capacity} cannot hold window+draft rows",
+            )
+        return WindowAddressMode.RING, "A5 FlashMLA reads explicit row indices"
 
     def _make_kv_pool(
         self,
@@ -1190,8 +1252,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                         f"{loc.numel()} > {cache.shape[0]}"
                     )
             buf = window.buffer(local)
-            # Eager and graph layouts both park dead rows on the workspace tail.
-            sink = buf.shape[0] - 1
+            # Dead rows park on the active layout's sink: the workspace scratch
+            # row while staging, the window's reserved sink row in ring mode.
+            sink = window.sink_row if window.is_ring_layout else buf.shape[0] - 1
             if not all_valid:
                 cache, loc = self._dead_rows_to_sink(cache, loc, sink)
             layout = self._window_kv_layout()

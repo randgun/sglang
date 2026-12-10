@@ -1,8 +1,9 @@
 """NPU Engram offload through MemFabric SHARED DRAM pools.
 
 Owners pack layer chunks into one slot. A3 reads packed codes/scales directly;
-A5 uses entry_gather with device-resident scales. MemFabric assigns pool ranks,
-discovers contributors and synchronizes loading through its ConfigStore.
+A5 uses MTE or AICPU/URMA entry_gather with device-resident scales. MemFabric
+assigns pool ranks, discovers contributors and synchronizes loading through its
+ConfigStore.
 """
 
 from __future__ import annotations
@@ -31,9 +32,8 @@ from sglang.srt.utils.device import is_device_stream_capturing
 logger = logging.getLogger(__name__)
 
 _GIB = 1 << 30
-# One row must fit one 120KB UB ping-pong slot inside the entry_gather AIV
-# kernel (OFFLOAD_ENTRY_GATHER_MAX_ENTRY_BYTES in acc_offload.h).
-_MAX_ENTRY_BYTES = 120 * 1024
+# OFFLOAD_ENTRY_GATHER_MAX_ENTRY_BYTES in acc_offload.h.
+_MAX_ENTRY_BYTES = 64 * 1024
 # The share pool holds at most 16 node-local ranks.
 _MAX_LOCAL_WORLD = 16
 
@@ -84,6 +84,7 @@ class EngramOffloadManager:
         slot: int,
         tables: list[EngramOffloadTable],
         owner_ranks: list[int],
+        aicpu: bool,
     ):
         self._entity = entity
         self.world_size = world_size
@@ -95,6 +96,22 @@ class EngramOffloadManager:
         self.rows_per_slot = sum(table.rows for table in tables)
         self._owners: Optional[torch.Tensor] = None
         self._prefetch_stream: Optional[torch.npu.Stream] = None
+        self.aicpu = aicpu
+        self._registered_buffers: list[torch.Tensor] = []
+
+    def make_buffers(
+        self, capacity: int, entry_bytes: int, device: torch.device
+    ) -> _OffloadForwardBuffers:
+        buffers = _OffloadForwardBuffers(capacity, entry_bytes, device)
+        if self.aicpu:
+            # Keep storage alive through teardown, including partial registration failures.
+            self._registered_buffers.append(buffers.staging)
+            ret = self._entity.register_memory(
+                buffers.staging.data_ptr(), buffers.staging.numel()
+            )
+            if ret != 0:
+                raise RuntimeError(f"[engram_offload] register_memory failed ({ret})")
+        return buffers
 
     def prefetch_stream(self) -> torch.npu.Stream:
         """One shared side stream so earlier Engram layers finish before later ones."""
@@ -164,7 +181,9 @@ class EngramOffloadManager:
             "[engram_offload] rank %d: pool uninitialize (collective teardown)",
             self.rank,
         )
-        self._entity.uninitialize()
+        ret = self._entity.uninitialize()
+        if ret in (None, 0):
+            self._registered_buffers.clear()
 
 
 def _make_offload_entity():
@@ -258,6 +277,11 @@ def _allocate_pool(entity, config, entry_bytes: int, rows_per_slot: int):
 
 def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
     pool = get_exec().offload.engram_config.pool
+    aicpu = pool.executor == "aicpu"
+    if aicpu and is_npu_arch22():
+        raise ValueError(
+            "A3 Engram pools use executor 'mte', including cross-node pools"
+        )
     parallel = get_parallel()
     if parallel.pp_size != 1:
         raise ValueError("Engram host pools do not support pipeline parallelism")
@@ -278,11 +302,29 @@ def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
     config.device_id = _current_device_id()
     config.world_size = world
     config.scene = entity.Scene.SHARED
+    if aicpu:
+        executor = getattr(entity, "Executor", None)
+        if executor is None or not hasattr(executor, "AICPU"):
+            raise RuntimeError(
+                "[engram_offload] pool.executor 'aicpu' needs a memfabric-hybrid "
+                "build with the Executor enum and Offload.register_memory "
+                "(PR #52723); this wheel only supports 'mte'"
+            )
+        config.executor = executor.AICPU
     config.store_url = pool.store_url or "tcp://127.0.0.1:8500"
     try:
-        rank, owner_ranks = entity.join(
-            config, pool.contribute, repr(layout), pool.timeout_seconds
-        )
+        try:
+            rank, owner_ranks = entity.join(
+                config, pool.contribute, pool.timeout_seconds
+            )
+        except TypeError:
+            # Pre-#52723 memfabric-hybrid wheels still require the per-layout
+            # identity argument that the upstream port dropped. An unrelated
+            # TypeError from inside join re-raises here with the 4-argument
+            # signature, which is still diagnosable.
+            rank, owner_ranks = entity.join(
+                config, pool.contribute, repr(layout), pool.timeout_seconds
+            )
         entry_bytes, chunks, used, slot = _plan_pool_layout(layout, len(owner_ranks))
         config.reserve_size = slot
         config.alloc_size = slot if pool.contribute else 0
@@ -291,11 +333,13 @@ def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
     except BaseException:
         entity.uninitialize()
         raise
-    manager = EngramOffloadManager(entity, world, rank, slot, tables, owner_ranks)
+    manager = EngramOffloadManager(
+        entity, world, rank, slot, tables, owner_ranks, aicpu
+    )
     atexit.register(manager.uninitialize)
     logger.info(
         "[engram_offload] pool init: slot=%.2f GiB, tables=%.2f MiB (%.1f%% "
-        "used), row=%dB, world=%d rank=%d owners=%s contribute=%s store=%s",
+        "used), row=%dB, world=%d rank=%d owners=%s contribute=%s executor=%s store=%s",
         slot / _GIB,
         used / (1 << 20),
         100.0 * used / slot,
@@ -304,6 +348,7 @@ def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
         rank,
         owner_ranks,
         pool.contribute,
+        pool.executor,
         config.store_url,
     )
     return manager
@@ -477,7 +522,7 @@ class NpuEngramOffloadBackend:
         decode_width = max_speculative_num_draft_tokens() or 1
         max_tokens = max(chunked_prefill, decode_bs * decode_width, 0)
         if max_tokens:
-            self._buffers = _OffloadForwardBuffers(
+            self._buffers = self._manager.make_buffers(
                 max_tokens * self._n_hash_cols,
                 self._table.entry_bytes,
                 self._scale.device,
@@ -497,7 +542,11 @@ class NpuEngramOffloadBackend:
     ) -> _OffloadForwardBuffers:
         buffers = self._buffers
         if buffers is None:
-            self._buffers = _OffloadForwardBuffers(
+            if self._manager.aicpu and is_device_stream_capturing(device):
+                raise RuntimeError(
+                    "[engram_offload] AICPU buffers must be registered before graph capture"
+                )
+            self._buffers = self._manager.make_buffers(
                 count, self._table.entry_bytes, device
             )
             return self._buffers
@@ -510,6 +559,9 @@ class NpuEngramOffloadBackend:
                 "undersized the graph batch (check chunked_prefill_size and "
                 "the decode max batch size)"
             )
+        if self._manager.aicpu:
+            # Reuse the registered destination; oversized eager requests are chunked.
+            return buffers
         # Eager allocations must not replace buffers referenced by existing graphs.
         logger.warning(
             "[engram_offload] rank %d: layer %d eager lookup of %d ids "
@@ -573,7 +625,15 @@ class NpuEngramOffloadBackend:
         stream = self._manager.prefetch_stream()
         current = torch.npu.current_stream()
         if current is stream:
-            return False
+            # Already on the prefetch stream: the model moved the hash onto
+            # it and chains this launch behind the hash kernel inside its
+            # stream context, so the ordering is implicit and there is
+            # nothing to fork from. The layer's gather() still joins through
+            # the recorded event below.
+            out = self._gather_now(indices)
+            event = stream.record_event()
+            self._pending = (out, event, tuple(indices.shape))
+            return True
         # The hash ids come from the main stream (they may be a fresh slice).
         stream.wait_stream(current)
         with torch.npu.stream(stream):
@@ -581,6 +641,15 @@ class NpuEngramOffloadBackend:
             event = stream.record_event()
         self._pending = (out, event, tuple(indices.shape))
         return True
+
+    def prefetch_stream(self) -> torch.npu.Stream:
+        """The shared side stream, which the model also hashes on.
+
+        Exposed so the model can run the engram hash kernel ahead of the
+        layer gathers on the same stream (decode/verify); prefetch() called
+        from inside that stream context takes the on-stream branch above.
+        """
+        return self._manager.prefetch_stream()
 
     def _gather_now(self, indices: torch.Tensor) -> torch.Tensor:
         assert self._finalized, "engram offload rows are not flushed yet"
@@ -610,6 +679,15 @@ class NpuEngramOffloadBackend:
                 device=indices.device,
             )
         buffers = self._ensure_buffers(count, indices.device)
+        if count > buffers.capacity:
+            # AICPU keeps one registered destination; replay it in chunks.
+            return torch.cat(
+                [
+                    self._gather_now(chunk)
+                    for chunk in indices.split(buffers.capacity // num_cols)
+                ],
+                dim=0,
+            )
         fused = (
             envs.SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_LOOKUP.get()
             and self._code_dtype == torch.float8_e4m3fn

@@ -45,6 +45,9 @@ class EngramPoolConfig:
     world_size: int = 0
     contribute: bool = True
     timeout_seconds: int = 1800
+    # 'mte' for A3 mapped pools and A5 node-local pools; 'aicpu' selects the
+    # AICPU-driven URMA transport for A5 cross-node pools.
+    executor: str = "mte"
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "EngramPoolConfig":
@@ -55,6 +58,8 @@ class EngramPoolConfig:
         ):
             raise ValueError("--engram-config: invalid pool fields or types")
         config = cls(**raw)
+        if config.executor not in ("mte", "aicpu"):
+            raise ValueError("--engram-config: pool.executor must be 'mte' or 'aicpu'")
         if config.world_size < 0 or config.timeout_seconds <= 0:
             raise ValueError(
                 "--engram-config: pool world_size must be nonnegative and timeout_seconds positive"

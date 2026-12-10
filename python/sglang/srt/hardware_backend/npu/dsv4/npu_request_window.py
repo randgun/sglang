@@ -1,5 +1,8 @@
 """Row-style request-window storage and metadata for NPU encoder bounded replay."""
 
+import logging
+from enum import Enum
+
 import msgspec
 import torch
 
@@ -15,6 +18,26 @@ from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import async_h2d_tensor
 from sglang.srt.utils.invariants import expect, resolve_level
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+logger = logging.getLogger(__name__)
+
+
+class WindowAddressMode(Enum):
+    """Where one pool's Decode/Verify SWA rows live.
+
+    ``STAGED`` keeps the historical contract: the window-side operator reads one
+    contiguous chronological block per request, so every step gathers the
+    request's history into the shared workspace, writes the new rows there and
+    scatters them back into the persistent ring. ``RING`` lets the operator read
+    and write the persistent ring rows in place, because it consumes explicit
+    flat row indices; the layout then carries ring rows directly and no step
+    ever touches the workspace. The mode is fixed for the pool's lifetime, but a
+    single graph bucket may still fall back to ``STAGED`` when its write block
+    does not fit in the ring (see ``NPURequestWindowController``).
+    """
+
+    STAGED = "staged"
+    RING = "ring"
 
 
 class NPURequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
@@ -92,28 +115,50 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
     group_pages: torch.Tensor
     group_pages_max: int
     has_history: bool = True
-    direct_ring: bool = False
 
     def copy_(self, other: "NPUWindowLayout") -> None:
-        if self.direct_ring:
-            # Geometry and empty staging fields stay fixed for this graph bucket.
-            # commit_tags aliases pos; write_loc and commit_dst differ in dtype.
-            for name in (
-                "req",
-                "pos",
-                "indices",
-                "lengths",
-                "write_loc",
-                "commit_dst",
-                "commit_mask",
-            ):
-                getattr(self, name).copy_(getattr(other, name))
-            return
+        # A ring layout has no workspace addresses; copying one here would
+        # silently bind staged row indices to the persistent ring.
+        assert not isinstance(other, NPURingWindowLayout), type(other)
         super().copy_(other)
+        # base/group_pages stay fixed per graph bucket; commit_tags aliases
+        # positions, which the base copy already refreshed.
         names = ["kv_lens", "commit_src", "commit_dst"]
         if self.commit_tags is not self.pos:
             names.append("commit_tags")
         for name in names:
+            getattr(self, name).copy_(getattr(other, name))
+
+
+class NPURingWindowLayout(msgspec.Struct, frozen=True, kw_only=True):
+    """Decode/Verify rows resolved straight into the persistent SWA ring.
+
+    Only the fields a ring-replay refresh has to rewrite exist: no history plan,
+    no commit plan and no workspace address, so nothing downstream can stage a
+    copy for this bucket even by accident. ``base``/``group_pages`` describe the
+    bucket's ring pages; they are constant for the bucket, and the FlashMLA
+    decode API reads ``indices`` instead of a block table.
+    """
+
+    req: torch.Tensor
+    pos: torch.Tensor
+    indices: torch.Tensor
+    lengths: torch.Tensor
+    write_loc: torch.Tensor
+    kv_lens: torch.Tensor
+    base: torch.Tensor
+    group_pages: torch.Tensor
+    group_pages_max: int
+    size: int
+
+    def copy_(self, other: "NPURingWindowLayout") -> None:
+        # Captured refresh kernels read these tensors by address, so replay must
+        # rewrite their contents, never rebind the object. A staged layout's
+        # indices name workspace rows; copying them here would point the graph
+        # at the workspace through the ring's buffers.
+        assert isinstance(other, NPURingWindowLayout), type(other)
+        assert self.size == other.size, (self.size, other.size)
+        for name in ("req", "pos", "indices", "lengths", "write_loc", "kv_lens"):
             getattr(self, name).copy_(getattr(other, name))
 
 
@@ -241,6 +286,7 @@ class NPURequestWindowMemory:
         *,
         device: torch.device,
         enable_memory_saver: bool = False,
+        address_mode: WindowAddressMode = WindowAddressMode.STAGED,
     ):
         self.spec = spec
         # The window outlives every forward, like the KV pools: put it in the
@@ -267,7 +313,11 @@ class NPURequestWindowMemory:
             # via a byte view because A5 fp8 rows do not implement fill_.
             self.workspace.view(torch.uint8).zero_()
         self.view = NPURequestWindow(
-            spec, state=self.state, tags=self.tags, workspace=self.workspace
+            spec,
+            state=self.state,
+            tags=self.tags,
+            workspace=self.workspace,
+            address_mode=address_mode,
         )
 
     def reset_rows(self, rows) -> None:
@@ -276,23 +326,45 @@ class NPURequestWindowMemory:
 
 
 class NPURequestWindow(RequestWindow):
-    def __init__(self, spec, *, state, tags, workspace):
+    def __init__(
+        self,
+        spec,
+        *,
+        state,
+        tags,
+        workspace,
+        address_mode: WindowAddressMode = WindowAddressMode.STAGED,
+    ):
         super().__init__(spec, state=state, tags=tags, workspace=workspace)
         self.graph_capture = False
+        self.address_mode = address_mode
+        # Ring commits write the ring directly and never update history tags, so
+        # a pool that can mix ring and staged buckets cannot validate tags.
+        self._validate_history = address_mode is WindowAddressMode.STAGED
         # The A3 BF16 operator requires each request's staged KV to be contiguous.
         self.segmented = spec.row_dtype == torch.bfloat16
         self._graph_geometry = {}
+        # Ring page geometry is constant per batch width; the shared metadata
+        # contract still asks for one page table per bucket.
+        self._ring_pages: dict[int, tuple[torch.Tensor, torch.Tensor, int]] = {}
 
     def activate(self, layout) -> None:
         if self.layout is layout:
             return
-        if layout.size >= self.workspace.shape[0]:
+        if not isinstance(layout, NPURingWindowLayout) and (
+            layout.size >= self.workspace.shape[0]
+        ):
             raise RuntimeError(
                 f"request-window workspace too small: {self.workspace.shape[0]} rows "
                 f"for a layout of {layout.size} plus a scratch row"
             )
         self.layout = layout
         self.prepared = None
+
+    @property
+    def is_ring_layout(self) -> bool:
+        """Whether the active layout addresses the persistent ring rows."""
+        return isinstance(self.layout, NPURingWindowLayout)
 
     def _layout_inputs(self, req, counts, window, graph, cache_geometry):
         key = (tuple(counts.tolist()), window)
@@ -357,45 +429,131 @@ class NPURequestWindow(RequestWindow):
             self._graph_geometry[key] = geometry
         return geometry, slots
 
-    def _direct_ring_layout(self, geometry, req, pos, live, window):
-        """Address one Decode/Verify graph bucket without a history gather."""
-        lookback = torch.arange(window, device=pos.device)
-        # The first query may see at most W-1 preceding tokens. Follow the
-        # same floor as the staged path even if padded positions are repeated.
-        floor = (pos[geometry.first] - (window - 1)).clamp_min(0)
-        lengths = torch.where(live, (pos - floor + 1).clamp(0, window), 0)
-        ring_base = req * self.capacity
+    def _ring_page_geometry(self, batch_size: int):
+        """Constant per-width ring page geometry for the shared metadata contract.
+
+        The FlashMLA decode API reads explicit flat rows (``block_table=None``),
+        so the table is informational and must stay *fixed per bucket*: the
+        captured graph binds it once and never refreshes it. It therefore keeps
+        the staged path's zero base instead of the per-step ``req*capacity``
+        ring base. Nothing on the FlashMLA path dereferences it.
+        """
+        cached = self._ring_pages.get(batch_size)
+        if cached is None:
+            device = self.tags.device
+            pages_per_req = self.capacity // self.page_size
+            base = torch.zeros(batch_size, dtype=torch.int64, device=device)
+            group_pages = torch.full(
+                (batch_size,), pages_per_req, dtype=torch.int64, device=device
+            )
+            cached = (base, group_pages, pages_per_req)
+            self._ring_pages[batch_size] = cached
+        return cached
+
+    def activate_idle(self, num_rows: int) -> torch.Tensor:
+        """Idle rows write the sink and read the zero row, never a request ring."""
+        if self.address_mode is not WindowAddressMode.RING or self.segmented:
+            return super().activate_idle(num_rows)
+        layout = self._idle_layout
+        if layout is None or layout.size != num_rows:
+            device = self.tags.device
+            zeros = torch.zeros(num_rows, dtype=torch.int64, device=device)
+            base, group_pages, pages_per_req = self._ring_page_geometry(num_rows)
+            layout = NPURingWindowLayout(
+                req=zeros,
+                pos=zeros,
+                # One column: an idle forward runs no window attention, and a
+                # zero-length request already reads nothing.
+                indices=torch.full(
+                    (num_rows, 1), self.zero_row, dtype=torch.int32, device=device
+                ),
+                lengths=torch.ones((num_rows, 1), dtype=torch.int32, device=device),
+                write_loc=torch.full(
+                    (num_rows,), self.sink_row, dtype=torch.int32, device=device
+                ),
+                kv_lens=torch.zeros(1, dtype=torch.int32, device=device),
+                base=base,
+                group_pages=group_pages,
+                group_pages_max=pages_per_req,
+                size=num_rows,
+            )
+            self._idle_layout = layout
+        self.activate(layout)
+        return layout.write_loc
+
+    def build_ring_layout(
+        self,
+        req,
+        positions,
+        *,
+        extend_lens_cpu,
+        window,
+        live=None,
+        graph=False,
+    ) -> NPURingWindowLayout:
+        """Resolve one Decode/Verify bucket directly into the persistent ring.
+
+        Every query reads at most W-1 preceding rows and, on Verify, the block's
+        own W..W+T-1 rows; the caller only admits a bucket whose ring holds both
+        without aliasing. Padded rows are parked on the sink row so a fully
+        padded replay never rewrites a live request's ring.
+        """
+        counts = torch.as_tensor(extend_lens_cpu, dtype=torch.int64, device="cpu")
+        rows = positions.numel()
+        if rows == 0:
+            raise ValueError("request-window layout needs at least one query")
+        if counts.numel() != req.numel():
+            raise ValueError(
+                f"request-window lengths describe {counts.numel()} requests for "
+                f"{req.numel()} request slots"
+            )
+        if int(counts.sum()) != rows:
+            raise ValueError(
+                f"request-window lengths describe {int(counts.sum())} rows for "
+                f"{rows} positions"
+            )
+        # Decode/Verify blocks are uniform; a ragged block would need its own
+        # floor per row and belongs on the staged path.
+        if int(counts.min()) != int(counts.max()):
+            raise ValueError(
+                "ring window layouts need uniform per-request row counts, got "
+                f"{sorted(set(counts.tolist()))}"
+            )
+        geometry, slots = self._layout_inputs(
+            req, counts, int(window), graph, cache_geometry=True
+        )
+        row_req = slots[geometry.owner]
+        pos = positions.reshape(-1).to(torch.int64)
+        active = (
+            torch.ones_like(pos, dtype=torch.bool)
+            if live is None
+            else live.reshape(-1).to(torch.bool)
+        )
+        # The block's first query may see at most W-1 preceding rows; later
+        # queries add their own row, so the floor is per request, not per row.
+        floor = (pos[geometry.first] - (window - 1)).clamp_min(0)[geometry.owner]
+        lengths = torch.where(active, (pos - floor + 1).clamp(0, window), 0)
+        ring_base = row_req * self.capacity
         offset = pos.remainder(self.capacity)
-        dst = torch.where(live, ring_base + offset, self.sink_row)
-        # capacity >= window: the lookback can wrap at most once per query.
-        delta = offset[:, None] - lookback
+        write_loc = torch.where(active, ring_base + offset, self.sink_row)
+        # capacity >= window: one lookback can wrap around the ring at most once.
+        delta = offset[:, None] - torch.arange(window, device=pos.device)
         read = ring_base[:, None] + torch.where(delta < 0, delta + self.capacity, delta)
-        indices = torch.where(lookback < lengths[:, None], read, -1).int()
-        # No payload is staged. Empty views also keep dummy initialization
-        # from populating history tags for a gather that will never run.
-        empty = pos[:0]
-        return NPUWindowLayout(
-            req=req,
+        indices = torch.where(
+            torch.arange(window, device=pos.device) < lengths[:, None], read, -1
+        ).int()
+        base, group_pages, pages_per_req = self._ring_page_geometry(counts.numel())
+        return NPURingWindowLayout(
+            req=row_req,
             pos=pos,
             indices=indices,
             lengths=lengths.int(),
-            write_loc=dst.int(),
-            commit_dst=dst,
-            commit_src=empty,
-            commit_tags=pos,
-            commit_mask=live,
-            history_req=empty,
-            history_pos=empty,
-            history_loc=empty,
-            history_src=empty,
-            history_valid=live[:0],
-            size=geometry.size,
+            write_loc=write_loc.int(),
             kv_lens=geometry.counts.int(),
-            base=geometry.base,
-            group_pages=geometry.pages,
-            group_pages_max=geometry.max_pages,
-            has_history=False,
-            direct_ring=True,
+            base=base,
+            group_pages=group_pages,
+            group_pages_max=pages_per_req,
+            size=geometry.size,
         )
 
     def build_layout(
@@ -410,7 +568,6 @@ class NPURequestWindow(RequestWindow):
         graph=False,
         cache_geometry=False,
         history_needed=True,
-        direct_ring=False,
     ) -> NPUWindowLayout:
         counts = torch.as_tensor(extend_lens_cpu, dtype=torch.int64, device="cpu")
         rows = positions.numel()
@@ -432,13 +589,6 @@ class NPURequestWindow(RequestWindow):
         owner = geometry.owner
         row_req = slots[owner]
         pos = positions.reshape(-1).to(torch.int64)
-        if direct_ring:
-            active = (
-                torch.ones_like(pos, dtype=torch.bool)
-                if live is None
-                else live.reshape(-1).bool()
-            )
-            return self._direct_ring_layout(geometry, row_req, pos, active, window)
         live_req = None
         if live is not None:
             live = live.reshape(-1).to(torch.bool)
@@ -613,12 +763,11 @@ class NPURequestWindow(RequestWindow):
 
     def _commit_rows(self, layer: int, layout: NPUWindowLayout, rows: slice) -> None:
         dst = layout.commit_dst[rows]
-        if not layout.direct_ring:
-            _row_view(self.state[layer]).index_copy_(
-                0,
-                dst,
-                _row_view(self.workspace).index_select(0, layout.commit_src[rows]),
-            )
+        _row_view(self.state[layer]).index_copy_(
+            0,
+            dst,
+            _row_view(self.workspace).index_select(0, layout.commit_src[rows]),
+        )
         self.tags[layer].index_copy_(0, dst, layout.commit_tags[rows])
 
     def initialize_dummy_history(self) -> None:
@@ -626,13 +775,20 @@ class NPURequestWindow(RequestWindow):
         self.tags.fill_(-1)
         # See __init__: float8 rows cannot use fill_ on A5.
         self.state.view(torch.uint8).zero_()
-        if layout.history_src.numel():
+        # A ring layout never reads staged history, so there are no tags to mark.
+        if (
+            layout is not None
+            and not isinstance(layout, NPURingWindowLayout)
+            and layout.history_src.numel()
+        ):
             self.tags[:, layout.history_src.to(torch.int64)] = layout.history_pos
         self.prepared = None
 
     def buffer(self, layer: int) -> torch.Tensor:
         """Return the layer's ring or populate the staged workspace."""
-        if getattr(self.layout, "direct_ring", False):
+        if isinstance(self.layout, NPURingWindowLayout):
+            # The layout addresses the persistent ring rows; the KV writer and
+            # the attention kernels both use it in place.
             return self.state[layer]
         if self.prepared != layer:
             layout = self.layout
@@ -648,7 +804,8 @@ class NPURequestWindow(RequestWindow):
                 return self.workspace
             src = layout.history_src.to(torch.int64)
             if (
-                not self.graph_capture
+                self._validate_history
+                and not self.graph_capture
                 and not isinstance(layout, NPUPrefillWindowLayout)
                 and resolve_level() >= InvariantCheckLevel.WARN
             ):
@@ -670,6 +827,9 @@ class NPURequestWindow(RequestWindow):
 
     def commit(self, layer: int) -> None:
         layout = self.layout
+        if isinstance(layout, NPURingWindowLayout):
+            # The KV writer already stored the rows in the persistent ring.
+            return
         if not isinstance(layout, NPUWindowLayout):
             raise RuntimeError("request-window commit needs a staged layout")
         self._scatter_commit(layer, layout)
@@ -687,7 +847,7 @@ class NPURequestWindowController:
         device: torch.device,
         graph_metadata,
         graph_tokens_per_req: int,
-        direct_ring: bool = False,
+        ring_supported: bool = True,
     ) -> None:
         self.window = window
         self.page_size = page_size
@@ -696,11 +856,36 @@ class NPURequestWindowController:
         # The backend rebinds graph_metadata when graph buffers are built.
         self.graph_metadata = graph_metadata
         self.graph_tokens_per_req = graph_tokens_per_req
-        # Every query may read the previous W-1 tokens. Verify writes its whole
-        # block before the first query reads history, even if it later rejects
-        # the suffix. Both ranges must fit in one ring without aliasing.
-        self._direct_ring_enabled = direct_ring and not window.segmented
+        # The pool decides where the SWA rows live; the backend only confirms
+        # that its operator consumes explicit row indices. A mismatch would
+        # silently stage rows the kernel never reads, so keep it loud.
+        address_mode = window.address_mode
+        if address_mode is WindowAddressMode.RING and not ring_supported:
+            logger.warning(
+                "DeepSeek-V4.1 NPU SWA window requests ring rows but the "
+                "attention backend does not consume explicit indices; "
+                "falling back to staged rows"
+            )
+            address_mode = WindowAddressMode.STAGED
+            # Keep the window itself consistent: activate_idle reads
+            # window.address_mode, not this controller's copy.
+            self.window.address_mode = WindowAddressMode.STAGED
+        self.address_mode = address_mode
         self._graph_page_tables: dict[tuple, torch.Tensor] = {}
+
+    def _ring_bucket(self, num_draft: int) -> bool:
+        """Whether this bucket can address the ring instead of staging.
+
+        Every query may read the previous W-1 rows, and Verify writes its whole
+        block before the first query reads history even if it later rejects the
+        suffix. Both ranges must fit in one ring without aliasing, so a bucket
+        whose block does not fit falls back to staging on its own.
+        """
+        return (
+            self.address_mode is WindowAddressMode.RING
+            and not self.window.segmented
+            and self.window.capacity >= self.sliding_window - 1 + num_draft
+        )
 
     def _page_table(self, layout, width: int):
         base_pages = layout.base // self.page_size
@@ -761,18 +946,41 @@ class NPURequestWindowController:
             if floor.numel() < num_rows:
                 floor = torch.cat([floor, floor.new_zeros(num_rows - floor.numel())])
             floor = floor[:num_rows]
-        layout = window.build_layout(
-            req_cpu,
-            positions,
-            floor=floor,
-            extend_lens_cpu=lens_cpu,
-            window=self.sliding_window,
-            live=live,
-            # Decode/verify counts are uniform and repeat every step; prefill
-            # chunk lengths vary, so only the former are worth caching.
-            cache_geometry=not mode.is_extend_without_speculative(),
-            history_needed=history_needed,
-        )
+        if mode.is_extend_without_speculative():
+            layout = window.build_layout(
+                req_cpu,
+                positions,
+                floor=floor,
+                extend_lens_cpu=lens_cpu,
+                window=self.sliding_window,
+                live=live,
+                # Chunk lengths vary per step, so prefill never caches geometry.
+                cache_geometry=False,
+                history_needed=history_needed,
+            )
+        elif self._ring_bucket(int(lens_cpu[0]) if lens_cpu else 0):
+            layout = window.build_ring_layout(
+                req_cpu,
+                positions,
+                extend_lens_cpu=lens_cpu,
+                window=self.sliding_window,
+                live=live,
+                # Decode/verify counts are uniform and repeat every step.
+                graph=False,
+            )
+        else:
+            layout = window.build_layout(
+                req_cpu,
+                positions,
+                floor=floor,
+                extend_lens_cpu=lens_cpu,
+                window=self.sliding_window,
+                live=live,
+                # Decode/verify counts are uniform and repeat every step; prefill
+                # chunk lengths vary, so only the former are worth caching.
+                cache_geometry=True,
+                history_needed=history_needed,
+            )
         window.activate(layout)
         fm.request_window_layout = layout
         fm.dsv41_window_kv_lens = layout.kv_lens
@@ -807,22 +1015,27 @@ class NPURequestWindowController:
         rows = bs * num_draft
         raw_bs = bs - int(getattr(forward_batch, "num_padding", 0) or 0)
         live = token_live_rows(forward_batch, rows, raw_bs, self.page_size, self.device)
-        direct = (
-            self._direct_ring_enabled
-            and window.capacity >= self.sliding_window - 1 + num_draft
-        )
-        if direct and live is None:
-            # A fully padded capture must not write any persistent request row.
-            live = torch.zeros(rows, dtype=torch.bool, device=self.device)
-        layout = window.build_layout(
-            forward_batch.req_pool_indices[:bs],
-            forward_batch.positions[:rows],
-            extend_lens_cpu=(num_draft,) * bs,
-            window=self.sliding_window,
-            live=live,
-            graph=True,
-            direct_ring=direct,
-        )
+        if self._ring_bucket(num_draft):
+            if live is None:
+                # A fully padded capture must not write any persistent request row.
+                live = torch.zeros(rows, dtype=torch.bool, device=self.device)
+            layout = window.build_ring_layout(
+                forward_batch.req_pool_indices[:bs],
+                forward_batch.positions[:rows],
+                extend_lens_cpu=(num_draft,) * bs,
+                window=self.sliding_window,
+                live=live,
+                graph=True,
+            )
+        else:
+            layout = window.build_layout(
+                forward_batch.req_pool_indices[:bs],
+                forward_batch.positions[:rows],
+                extend_lens_cpu=(num_draft,) * bs,
+                window=self.sliding_window,
+                live=live,
+                graph=True,
+            )
         window.activate(layout)
         metadata.request_window_layout = layout
         metadata.swa_loc = layout.write_loc
@@ -862,17 +1075,25 @@ class NPURequestWindowController:
         if loc.numel() < rows:
             loc = torch.cat([loc, loc.new_zeros(rows - loc.numel())])
         live = loc >= self.page_size
-        layout.copy_(
-            self.window.build_layout(
+        if isinstance(layout, NPURingWindowLayout):
+            rebuilt = self.window.build_ring_layout(
                 forward_batch.req_pool_indices[:bs],
                 forward_batch.positions[:rows],
                 extend_lens_cpu=(num_draft,) * bs,
                 window=self.sliding_window,
                 live=live,
                 graph=True,
-                direct_ring=layout.direct_ring,
             )
-        )
+        else:
+            rebuilt = self.window.build_layout(
+                forward_batch.req_pool_indices[:bs],
+                forward_batch.positions[:rows],
+                extend_lens_cpu=(num_draft,) * bs,
+                window=self.sliding_window,
+                live=live,
+                graph=True,
+            )
+        layout.copy_(rebuilt)
 
     def activate(self, metadata) -> None:
         layout = getattr(metadata, "request_window_layout", None)
