@@ -195,34 +195,29 @@ def segments_from_sorted(selected: torch.Tensor, page_size: int) -> torch.Tensor
 
 
 def dedup_slots(
-    indices: torch.Tensor, scratch: torch.Tensor
+    indices: torch.Tensor, num_slots: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Deduplicate physical slots (with -1 holes) into a gather plan.
 
     Returns ``(unique_slots, remapped)`` where ``unique_slots`` is the sorted
     unique slot list and ``remapped`` mirrors ``indices`` with each valid
-    entry replaced by its position in ``unique_slots`` (-1 holes kept). Uses
-    a pool-wide mark buffer instead of a full sort of the selected entries;
-    ``scratch`` is a persistent int32 zeroed buffer sized to the pool, and is
-    returned zeroed.
+    entry replaced by its position in ``unique_slots``. Missing and
+    out-of-range slots become -1. The pool capacity is measured in token
+    rows; it also provides a sentinel larger than every valid slot.
     """
     flat = indices.reshape(-1).to(torch.int64)
-    sentinel = scratch.numel()
     # A large boolean index (indices[valid]) lowers to aclnnNonzeroV2, which
-    # faults on aicore at prefill batch sizes. Sort-dedup instead, and clamp
-    # any out-of-range physical slot to the sentinel so a bad index cannot
-    # fault the scatter.
-    safe = torch.where(flat >= 0, flat, torch.full_like(flat, sentinel))
-    safe = torch.where(safe < sentinel, safe, torch.full_like(safe, sentinel))
-    uniq = torch.unique(safe)
-    keep = uniq != sentinel
-    unique_slots = uniq[keep].to(torch.int32)
-    query = safe.clamp_max(sentinel - 1)
-    remapped = torch.searchsorted(unique_slots.to(torch.int64), query).to(torch.int32)
-    remapped = torch.where(
-        safe == sentinel, torch.full_like(remapped, -1), remapped
-    )
-    return unique_slots, remapped.reshape(indices.shape)
+    # faults on aicore at prefill batch sizes. Map holes to the sentinel
+    # before dedup, then filter only the much smaller sorted unique list.
+    valid = (flat >= 0) & (flat < num_slots)
+    safe = torch.where(valid, flat, num_slots)
+    uniq = torch.unique(safe, sorted=True)
+    unique_slots = uniq[uniq != num_slots]
+    # searchsorted may return the end of the compact list for a sentinel.
+    # Mask it before the remap reaches a KV consumer.
+    remapped = torch.searchsorted(unique_slots, safe).to(torch.int32)
+    remapped.masked_fill_(~valid, -1)
+    return unique_slots.to(torch.int32), remapped.reshape(indices.shape)
 
 
 def dsv41_flashmla_mega_decode(
