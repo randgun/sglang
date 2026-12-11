@@ -7,7 +7,8 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.hardware_backend.npu.dsv4 import mxfp8_handoff
-from sglang.srt.hardware_backend.npu.moe import deepgemm_prefill
+from sglang.srt.hardware_backend.npu.moe import deepgemm_pod, deepgemm_prefill
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -59,6 +60,56 @@ class _HandoffOn(CustomTestCase):
 
 
 class TestHandoffDestination(_HandoffOn):
+
+    def test_pod_v5_handoff_and_staging_share_the_same_buffer(self):
+        from sglang.srt.models.deepseek_v4_mhc import npu_mega_moe_handoff_of
+
+        x = torch.zeros(_ROWS, _HIDDEN, dtype=torch.bfloat16)
+        normal_buffer, v5_buffer = _symmetric_buffer(), _symmetric_buffer()
+        moe = _moe(normal_buffer)
+        dispatcher = moe.experts.dispatcher
+        dispatcher.ep_size = 32
+        route = deepgemm_pod.DecodePodRoute(v5_buffer, "v5", True)
+        dispatcher._deepgemm_pod_routes = {_ROWS: route}
+
+        produce = npu_mega_moe_handoff_of(moe)
+        with patch.object(
+            deepgemm_pod, "get_uniform_dp_token_rows", return_value=_ROWS
+        ) as uniform:
+            handoff = produce(
+                x, SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+            )
+            self.assertIs(handoff.buffer, v5_buffer)
+            self.assertEqual(handoff.x_fp8.data_ptr(), v5_buffer.x.data_ptr())
+            self.assertEqual(handoff.sf.data_ptr(), v5_buffer.x_sf.data_ptr())
+            mxfp8_handoff.stage(x, handoff)
+            staged = mxfp8_handoff.take(x, routed=True)
+            selected = deepgemm_pod.select_decode_pod_route(
+                dispatcher._deepgemm_pod_routes,
+                _ROWS,
+                ForwardMode.TARGET_VERIFY,
+                32,
+                staged_route=staged.pod_route,
+            )
+        uniform.assert_called_once_with(32)
+        self.assertIs(selected, route)
+
+        _fill_fp8(handoff.x_fp8, 9)
+        handoff.sf.fill_(127)
+        with patch.object(
+            torch.ops.npu, "npu_dynamic_mx_quant", create=True
+        ) as quantize:
+            deepgemm_prefill._stage_tile(
+                x,
+                v5_buffer.topk_idx[:_ROWS],
+                v5_buffer.topk_weights[:_ROWS],
+                selected.buffer,
+            )
+        quantize.assert_not_called()
+        self.assertTrue(v5_buffer.x[:_ROWS].view(torch.uint8).eq(9).all())
+        self.assertTrue(v5_buffer.x_sf[:_ROWS].eq(127).all())
+        self.assertTrue(normal_buffer.x.view(torch.uint8).eq(0).all())
+
     def test_mega_moe_destination_is_the_buffer_rows_megamoe_loads(self):
         sym_buffer = _symmetric_buffer()
         handoff = mxfp8_handoff.mega_moe_destination(_moe(sym_buffer), _ROWS)

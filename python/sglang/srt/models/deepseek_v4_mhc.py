@@ -268,7 +268,7 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
-    npu_mxfp8: Optional[Callable[[torch.Tensor], Any]] = None
+    npu_mxfp8: Optional[Callable[[torch.Tensor, Optional[ForwardBatch]], Any]] = None
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -315,7 +315,7 @@ def npu_attention_handoff_ready() -> bool:
 
 def npu_mega_moe_handoff_of(
     mlp,
-) -> Optional[Callable[[torch.Tensor], Any]]:
+) -> Optional[Callable[[torch.Tensor, Optional[ForwardBatch]], Any]]:
     """Hand the next MegaMoE its activation rows already MXFP8 in its own buffer.
 
     Every phase qualifies: the DeepGEMM provider stages both prefill and decode
@@ -327,15 +327,28 @@ def npu_mega_moe_handoff_of(
     if not mxfp8_handoff.handoff_enabled():
         return None
 
-    def produce(rows: torch.Tensor):
-        return mxfp8_handoff.mega_moe_destination(mlp, rows.shape[0])
+    def produce(rows: torch.Tensor, forward_batch: Optional[ForwardBatch] = None):
+        handoff = mxfp8_handoff.mega_moe_destination(
+            mlp,
+            rows.shape[0],
+            forward_mode=(
+                forward_batch.forward_mode if forward_batch is not None else None
+            ),
+        )
+
+        if handoff is not None and envs.SGLANG_NPU_DSV41_MEGA_MHC_GATE.get():
+            from sglang.srt.layers.moe.mega_gate import prepare_mega_mhc_gate
+
+            gate = prepare_mega_mhc_gate(mlp, rows, handoff.buffer, forward_batch)
+            handoff = handoff._replace(gate=gate)
+        return handoff
 
     return produce
 
 
 def npu_attention_handoff_of(
     self_attn,
-) -> Optional[Callable[[torch.Tensor], Any]]:
+) -> Optional[Callable[[torch.Tensor, Optional[ForwardBatch]], Any]]:
     """Hand the next attention layer its activation rows already MXFP8."""
     from sglang.srt.hardware_backend.npu.dsv4 import mxfp8_handoff
     from sglang.srt.layers.cp.utils import is_cp_active
@@ -350,7 +363,7 @@ def npu_attention_handoff_of(
         return None
     layer_id = getattr(self_attn, "layer_id", -1)
 
-    def produce(rows: torch.Tensor):
+    def produce(rows: torch.Tensor, _forward_batch: Optional[ForwardBatch] = None):
         fwd = get_forward()
         batch = getattr(fwd, "forward_batch", None)
         if batch is not None and is_cp_active(batch):
@@ -395,7 +408,7 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
-    npu_mxfp8: Optional[Callable[[torch.Tensor], Any]] = None,
+    npu_mxfp8: Optional[Callable[[torch.Tensor, Optional[ForwardBatch]], Any]] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -953,7 +966,11 @@ def _can_use_mega_mhc(cfg: HcConfig) -> bool:
         try:
             import deep_gemm
 
-            return deep_gemm.get_num_sms() == 32
+            get_mhc_cores = getattr(deep_gemm, "get_mega_mhc_num_ai_cores", None)
+            return (
+                get_mhc_cores() > 0 if get_mhc_cores is not None
+                else deep_gemm.get_num_sms() == 32
+            )
         except Exception:
             return False
     if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
@@ -1020,6 +1037,8 @@ def _post_fusion(
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
+    *,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
@@ -1045,7 +1064,8 @@ def _post_fusion(
         # the EP buffer rows (routed) or a scratch pair the fused QKV kernel
         # reads (column-major).
         if _is_npu:
-            handoff = None if next.npu_mxfp8 is None else next.npu_mxfp8(y)
+            if next.npu_mxfp8 is not None:
+                handoff = next.npu_mxfp8(y, forward_batch)
             if handoff is not None:
                 y_fp8 = handoff.x_fp8
                 if handoff.routed:
@@ -1078,6 +1098,7 @@ def _post_fusion(
             y_gemm_sf=gemm_sf,
             y_routed_sf=routed_sf,
             moe_input=None if moe_input is None else moe_input.views(),
+            gate=None if handoff is None else handoff.gate,
         )
         if handoff is not None:
             # The pair is delivered on the rows tensor, not through HcQuantized:
@@ -1157,6 +1178,7 @@ def run_attn_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcState:
     """The attention post. An `AttnOutput` rides the collective kernel (which also
     folds ``next``'s norm); the attention may decline the handover even when asked,
@@ -1180,7 +1202,9 @@ def run_attn_post(
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    return _post_fusion(
+        hc, out, residual, coefficients, next, forward_batch=forward_batch
+    )
 
 
 def run_moe_post(

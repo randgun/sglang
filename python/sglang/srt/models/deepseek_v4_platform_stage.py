@@ -194,6 +194,7 @@ class NonCudaDecoderMixin:
                 next=local_boundary,
                 world_size=world_size,
                 precomputed=precomputed,
+                forward_batch=forward_batch,
             )
 
         def run_ffn_hc(state: mhc.HcState) -> mhc.HcState:
@@ -638,6 +639,7 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
                 next=ffn_boundary,
                 world_size=self.self_attn.attn_tp_size,
                 precomputed=attn_stats,
+                forward_batch=forward_batch,
             )
 
         residual = ffn_state.residual

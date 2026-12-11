@@ -30,6 +30,7 @@ def mhc_mega_boundary(
     y_gemm_sf=None,
     y_routed_sf=None,
     moe_input=None,
+    gate=None,
 ):
     """Update the residual, collapse with carried pre, and compute next stats.
 
@@ -57,6 +58,7 @@ def mhc_mega_boundary(
         assert y_fp8 is None
         assert y_routed_sf is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
+    routing = {} if gate is None else {"gate": gate}
     deep_gemm.mega_mhc(
         x=x,
         residual=residual,
@@ -85,5 +87,6 @@ def mhc_mega_boundary(
         y_routed_sf=y_routed_sf,
         y_shared_sf=y_shared_sf,
         shared_sf_block_m=shared_sf_block_m,
+        **routing,
     )
     return updated, normalized, (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb)

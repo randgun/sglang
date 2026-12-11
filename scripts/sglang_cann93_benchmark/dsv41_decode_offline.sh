@@ -87,7 +87,7 @@ exec python3 -m sglang.benchmark.offline_throughput steady-decode \
     --device npu --attention-backend dsv4 --page-size 128 \
     --nnodes "${#nodes[@]}" --node-rank "$rank" --dist-init-addr "${nodes[0]}:${DIST_PORT:-5567}" \
     --tp-size "$world" --attn-dp-size "$world" --ep-size "$world" --enable-dp-lm-head \
-    --ep-num-redundant-experts "32" \
+    --ep-num-redundant-experts "${EP_NUM_REDUNDANT_EXPERTS:-32}" \
     --speculative-algorithm DSPARK --speculative-draft-model-path "$MODEL_PATH" \
     --speculative-dspark-block-size 3 --speculative-num-draft-tokens 4 \
     --cuda-graph-backend-prefill disabled --cuda-graph-bs-decode 1 "$b" \

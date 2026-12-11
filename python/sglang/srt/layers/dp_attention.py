@@ -276,6 +276,7 @@ class _DpGatheredBufferWrapper:
     _dp_max_padding: bool = False
     _global_num_tokens: Optional[List[int]] = None
     _global_num_tokens_gpu: Optional[torch.Tensor] = None
+    _uniform_token_rows: Optional[int] = None
 
     @classmethod
     def set_metadata(cls, hidden_size: int, dtype: torch.dtype, device: torch.device):
@@ -298,6 +299,7 @@ class _DpGatheredBufferWrapper:
         cls._dp_max_padding = dp_max_padding
         cls._global_num_tokens = global_num_tokens
         cls._global_num_tokens_gpu = global_num_tokens_gpu
+        cls._uniform_token_rows = None
 
     @classmethod
     def get_global_dp_buffer(cls, group: GroupCoordinator) -> torch.Tensor:
@@ -339,6 +341,17 @@ class _DpGatheredBufferWrapper:
     @classmethod
     def get_dp_global_num_tokens(cls) -> List[int]:
         return cls._global_num_tokens
+
+    @classmethod
+    def get_uniform_dp_token_rows(cls, num_ranks: int) -> Optional[int]:
+        counts = cls._global_num_tokens
+        if not counts or len(counts) != num_ranks:
+            return None
+        # Compute on demand. -1 records mixed counts until the next publication.
+        if cls._uniform_token_rows is None:
+            first = counts[0]
+            cls._uniform_token_rows = first if counts.count(first) == num_ranks else -1
+        return cls._uniform_token_rows if cls._uniform_token_rows >= 0 else None
 
     @classmethod
     def get_dp_global_num_tokens_gpu(cls) -> Optional[torch.Tensor]:
@@ -423,6 +436,10 @@ def set_dp_buffer_len_from_batch(forward_batch: ForwardBatch) -> None:
 
 def get_dp_global_num_tokens() -> List[int]:
     return _DpGatheredBufferWrapper.get_dp_global_num_tokens()
+
+
+def get_uniform_dp_token_rows(num_ranks: int) -> Optional[int]:
+    return _DpGatheredBufferWrapper.get_uniform_dp_token_rows(num_ranks)
 
 
 def ascend_allgather_row_sizes_for_batch(

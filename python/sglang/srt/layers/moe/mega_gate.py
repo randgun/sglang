@@ -232,6 +232,62 @@ def ascend_ops_mega_moe_buffer(moe):
     return getattr(dispatcher, "_mega_moe_symm_buffer", None)
 
 
+def record_mega_gate_in_buffer(buf, num_tokens):
+    get_global_expert_distribution_recorder().on_select_experts(
+        topk_ids=buf.topk_idx[:num_tokens]
+    )
+    return MegaGateRouting(None, None, 1.0, True)
+
+
+def prepare_mega_mhc_gate(moe, rows, buf, forward_batch):
+    """Build the native routing request for 32-row text Verify."""
+    if (
+        buf is None
+        or forward_batch is None
+        or not forward_batch.forward_mode.is_target_verify()
+        or not getattr(moe, "_fuse_ascend_shared_expert", False)
+        or rows.shape != (32, 5120)
+        or not should_use_mega_gate(moe, rows, forward_batch)
+        or moe.is_hash
+        or moe.gate.e_score_correction_bias_vl is not None
+        or moe.gate.weight.shape != (384, 5120)
+        or moe.config.num_experts_per_tok != 6
+        or _captures_routed_experts(moe)
+        or routing_simulation_enabled()
+    ):
+        return None
+
+    from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
+        get_deepgemm_ascend,
+    )
+
+    provider = get_deepgemm_ascend()
+    routing_type = getattr(provider, "MegaMhcGateRouting", None)
+    if routing_type is None:
+        return None
+    bound, dispatch_info = moe.topk.routing_inputs()
+    if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
+        "lp",
+        "fake",
+    ):
+        return None
+    valid, _ = _gate_row_masks(moe, 32, bound, None, rows.device, forward_batch)
+    physical_map, logical_count = (
+        (None, None) if dispatch_info is None else _physical_dispatch_maps(dispatch_info)
+    )
+    return routing_type(
+        moe.gate.weight,
+        moe.config.num_experts_per_tok,
+        routed_scaling_factor=float(moe.routed_scaling_factor),
+        ep_rank=get_parallel().moe_ep_rank,
+        out=(buf.topk_idx[:32], buf.topk_weights[:32]),
+        mask=valid,
+        bias=moe.gate.e_score_correction_bias,
+        to_physical_map=physical_map,
+        logical_count=logical_count,
+    )
+
+
 def run_mega_gate(
     moe, hidden_states, input_ids, buf=None, forward_batch=None
 ) -> Optional[MegaGateRouting]:
@@ -341,10 +397,7 @@ def run_mega_gate(
             logical_count=logical_count,
         )
     if in_buffer:
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=buf.topk_idx[:num_tokens]
-        )
-        return MegaGateRouting(None, None, 1.0, True)
+        return record_mega_gate_in_buffer(buf, num_tokens)
 
     if moe.is_hash:
         config = TopKConfig(

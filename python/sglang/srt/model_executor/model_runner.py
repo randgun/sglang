@@ -825,6 +825,14 @@ class ModelRunner:
                 model=self.model, model_config=self.model_config
             )
         prepare_moe_topk(model=self.model, model_config=self.model_config)
+        if _is_npu and not self.is_draft_worker:
+            pod_topology = envs.SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY.get()
+            if pod_topology is not None:
+                from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import (
+                    prepare_decode_pod,
+                )
+
+                prepare_decode_pod(self.model, self.device, pod_topology)
         self.maybe_warmup_bf16_gemms()
 
         self.maybe_init_dwdp()

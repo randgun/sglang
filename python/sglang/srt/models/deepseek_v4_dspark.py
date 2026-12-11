@@ -1245,7 +1245,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def _packed_mhc_boundaries(self):
         from sglang.srt.hardware_backend.npu.dsv4.mxfp8_handoff import attention_destination
 
-        def qkv_input(rows):
+        def qkv_input(rows, _forward_batch=None):
             return attention_destination(rows.shape[0], rows.shape[1], rows.device)
 
         return tuple(

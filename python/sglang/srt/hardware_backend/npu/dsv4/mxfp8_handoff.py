@@ -29,11 +29,15 @@ from __future__ import annotations
 
 from functools import lru_cache
 from inspect import signature
-from typing import Any, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
 
 from sglang.srt.environ import envs
+
+if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import DecodePodRoute
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
 # Set on the normed rows the producer filled, mirroring the CUDA MegaMoE
 # ``MEGA_MOE_INPUT_TAG`` handoff in ``layers/moe/mega_moe.py``. A tensor
@@ -69,6 +73,8 @@ class Mxfp8Handoff(NamedTuple):
     routed: bool
     # The ``SymmBuffer`` these views belong to; None for a scratch pair.
     buffer: Any = None
+    pod_route: DecodePodRoute | None = None
+    gate: Any = None
 
     def covers(self, rows: int, hidden: int) -> bool:
         return (
@@ -166,7 +172,9 @@ def _stages_through_the_buffer(moe) -> bool:
     return getattr(config, "fused_op_provider", None) == "deepgemm"
 
 
-def mega_moe_destination(moe, rows: int) -> Optional[Mxfp8Handoff]:
+def mega_moe_destination(
+    moe, rows: int, *, forward_mode: ForwardMode | None = None
+) -> Optional[Mxfp8Handoff]:
     """The symmetric-buffer rows the next MegaMoE will load, if writable.
 
     The DeepGEMM provider registers the buffer on the layer's first MoE call, so
@@ -182,7 +190,18 @@ def mega_moe_destination(moe, rows: int) -> Optional[Mxfp8Handoff]:
         return None
     if not _stages_through_the_buffer(moe):
         return None
-    buffer = _symm_buffer_of(moe)
+    dispatcher = getattr(getattr(moe, "experts", None), "dispatcher", None)
+    routes = getattr(dispatcher, "_deepgemm_pod_routes", None)
+    pod_route = None
+    if routes and forward_mode is not None:
+        from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import (
+            select_decode_pod_route,
+        )
+
+        pod_route = select_decode_pod_route(
+            routes, rows, forward_mode, dispatcher.ep_size
+        )
+    buffer = pod_route.buffer if pod_route is not None else _symm_buffer_of(moe)
     if buffer is None:
         return None
     x, sf = getattr(buffer, "x", None), getattr(buffer, "x_sf", None)
@@ -202,7 +221,7 @@ def mega_moe_destination(moe, rows: int) -> Optional[Mxfp8Handoff]:
     dst_x, dst_sf = x[:rows], sf[:rows]
     if not dst_x.is_contiguous() or not dst_sf.is_contiguous():
         return None
-    return Mxfp8Handoff(rows, dst_x, dst_sf, True, buffer)
+    return Mxfp8Handoff(rows, dst_x, dst_sf, True, buffer, pod_route)
 
 
 def attention_destination(

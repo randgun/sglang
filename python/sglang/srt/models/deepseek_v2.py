@@ -1640,16 +1640,42 @@ class DeepseekV2MoE(nn.Module):
 
         routing = None
         gate_buf = None
+        pod_route = None
+        staged = None
+        if _is_npu and forward_batch is not None:
+            dispatcher = getattr(self.experts, "dispatcher", None)
+            pod_routes = getattr(dispatcher, "_deepgemm_pod_routes", None)
+            if pod_routes or envs.SGLANG_NPU_DSV41_MEGA_MHC_GATE.get():
+                from sglang.srt.hardware_backend.npu.dsv4.mxfp8_handoff import take
+
+                staged = take(hidden_states, routed=True)
+            if pod_routes:
+                from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import (
+                    select_decode_pod_route,
+                )
+
+                pod_route = select_decode_pod_route(
+                    pod_routes,
+                    hidden_states.shape[0],
+                    forward_batch.forward_mode,
+                    dispatcher.ep_size,
+                    staged_route=staged.pod_route if staged is not None else None,
+                )
         if hidden_states.shape[0] > 0:
             if _is_npu:
                 from sglang.srt.layers.moe.mega_gate import (
                     ascend_ops_mega_moe_buffer,
+                    record_mega_gate_in_buffer,
                     run_mega_gate,
                     should_use_mega_gate,
                 )
 
                 if should_use_mega_gate(self, hidden_states, forward_batch):
-                    gate_buf = ascend_ops_mega_moe_buffer(self)
+                    gate_buf = (
+                        pod_route.buffer
+                        if pod_route is not None
+                        else ascend_ops_mega_moe_buffer(self)
+                    )
                     if gate_buf is not None:
                         capacity = gate_buf.topk_idx.shape[0]
                         if envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get():
@@ -1664,9 +1690,18 @@ class DeepseekV2MoE(nn.Module):
                                 capacity = min(capacity, PREFILL_WORKSPACE_TILE_ROWS)
                         if hidden_states.shape[0] > capacity:
                             gate_buf = None
-                    routing = run_mega_gate(
-                        self, hidden_states, input_ids_global, gate_buf, forward_batch
-                    )
+                    if (
+                        staged is not None
+                        and staged.gate is not None
+                        and staged.buffer is gate_buf
+                    ):
+                        routing = record_mega_gate_in_buffer(
+                            gate_buf, hidden_states.shape[0]
+                        )
+                    else:
+                        routing = run_mega_gate(
+                            self, hidden_states, input_ids_global, gate_buf, forward_batch
+                        )
             if (
                 not sbo_enabled_flag
                 and self.num_fused_shared_experts == 0
@@ -1869,10 +1904,17 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            topk_output=topk_output,
-        )
+        if pod_route is None:
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states,
+                topk_output=topk_output,
+            )
+        else:
+            with get_forward().scoped(deepgemm_pod_route=pod_route):
+                final_hidden_states = self.experts(
+                    hidden_states=hidden_states,
+                    topk_output=topk_output,
+                )
 
         if self._fuse_ascend_shared_expert:
             return final_hidden_states

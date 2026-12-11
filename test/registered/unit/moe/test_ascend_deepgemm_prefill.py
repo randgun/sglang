@@ -8,13 +8,15 @@ from unittest.mock import Mock, patch
 
 import torch
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.moe import deepgemm_prefill, mega_moe
+from sglang.srt.hardware_backend.npu.moe import deepgemm_pod, deepgemm_prefill, mega_moe
 from sglang.srt.hardware_backend.npu.moe.config import (
     AscendOpsConfig,
     _validate_deepgemm_prefill,
 )
 from sglang.srt.hardware_backend.npu.moe.mega_moe import run_mega_moe
+from sglang.srt.layers import dp_attention
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -34,6 +36,364 @@ def _checkpoint_layer():
 
 
 class TestDeepGemmPrefill(unittest.TestCase):
+
+    def test_pod_dp_consensus_checks_each_batch_once(self):
+        class CountingRows(list):
+            scans = 0
+
+            def count(self, value):
+                self.scans += 1
+                return super().count(value)
+
+        dp = dp_attention._DpGatheredBufferWrapper
+        names = (
+            "_global_dp_buffer_len",
+            "_local_dp_buffer_len",
+            "_dp_max_padding",
+            "_global_num_tokens",
+            "_global_num_tokens_gpu",
+            "_uniform_token_rows",
+        )
+        uniform = CountingRows([32] * 32)
+        mixed = CountingRows([64] * 31 + [32])
+        with patch.multiple(dp, **{name: getattr(dp, name) for name in names}):
+            for rows, expected in ((uniform, 32), (mixed, None), (uniform, 32)):
+                dp.set_dp_buffer_len(sum(rows), rows[0], False, rows)
+                self.assertIsNone(dp_attention.get_uniform_dp_token_rows(64))
+                for _ in range(3):
+                    self.assertEqual(
+                        dp_attention.get_uniform_dp_token_rows(32), expected
+                    )
+        self.assertEqual((uniform.scans, mixed.scans), (2, 1))
+
+    def test_pod_route_uses_only_a_common_decode_bucket(self):
+        v0 = deepgemm_pod.DecodePodRoute(object(), "v0", True)
+        v5 = deepgemm_pod.DecodePodRoute(object(), "v5", True)
+        routes = {32: v0, 512: v5}
+        for ep_size in (32, 64):
+            mixed = [512] * (ep_size - 1) + [32]
+            for rows, counts, mode, expected in (
+                (32, [32] * ep_size, ForwardMode.DECODE, v0),
+                (512, [512] * ep_size, ForwardMode.TARGET_VERIFY, v5),
+                (512, [512] * ep_size, ForwardMode.IDLE, v5),
+                (512, mixed, ForwardMode.TARGET_VERIFY, None),
+                (32, mixed, ForwardMode.TARGET_VERIFY, None),
+                (512, [512] * (ep_size // 2), ForwardMode.DECODE, None),
+                (32, None, ForwardMode.DECODE, None),
+                (192, [192] * ep_size, ForwardMode.DECODE, None),
+                (32, [32] * ep_size, ForwardMode.EXTEND, None),
+            ):
+                with (
+                    self.subTest(ep=ep_size, rows=rows, mode=mode, expected=expected),
+                    patch.object(
+                        dp_attention._DpGatheredBufferWrapper,
+                        "_global_num_tokens",
+                        counts,
+                    ),
+                    patch.object(
+                        dp_attention._DpGatheredBufferWrapper,
+                        "_uniform_token_rows",
+                        None,
+                    ),
+                ):
+                    self.assertIs(
+                        deepgemm_pod.select_decode_pod_route(
+                            routes, rows, mode, ep_size
+                        ),
+                        expected,
+                    )
+
+    def test_pod_ep32_route_config_maps_rows_to_an_explicit_backend(self):
+        self.assertEqual(deepgemm_pod._parse_routes({}, "ep32_routes"), {})
+        self.assertEqual(
+            deepgemm_pod._parse_routes({"32": "v0", "1024": "v5"}, "ep32_routes"),
+            {32: "v0", 1024: "v5"},
+        )
+        for config in ({"0": "v0"}, {"4097": "v5"}, {"32": "auto"}, {"3.5": "v5"}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                deepgemm_pod._parse_routes(config, "ep32_routes")
+
+    def test_pod_keeps_physical_slots_for_both_expert_layouts(self):
+        from sglang.srt.layers.moe.token_dispatcher import ascend_ops
+
+        topology = {
+            "rank_hosts": [rank // 8 for rank in range(32)],
+            "union_port_ids": [rank // 8 + 10 for rank in range(32)],
+            "ep32_routes": {"32": "v0", "512": "v5", "2048": "v5"},
+        }
+        parallel = SimpleNamespace(
+            moe_ep_group=SimpleNamespace(world_size=32),
+            attn_dp_size=32,
+            attn_tp_size=1,
+            attn_cp_size=1,
+            attn_dp_rank=0,
+        )
+        for physical in (384, 416):
+            dispatcher = Mock(spec=ascend_ops.AscendOpsDispatcher)
+            dispatcher.ep_size = 32
+            dispatcher.ep_rank = 0
+            dispatcher._fused_group = object()
+            dispatcher._fused_buffer_capacity = 4096
+            dispatcher._fused_decode_capacity = 1024
+            dispatcher.moe_ascend_ops_config = AscendOpsConfig(
+                prefill="fused_op", decode="fused_op", fused_op_provider="deepgemm"
+            )
+            config = SimpleNamespace(
+                num_experts=physical,
+                top_k=6,
+                hidden_size=5120,
+                intermediate_size_per_partition=2304,
+            )
+            layer = SimpleNamespace(
+                _fuse_ascend_shared_expert=True,
+                config=SimpleNamespace(n_routed_experts=384),
+                experts=SimpleNamespace(
+                    dispatcher=dispatcher, moe_runner_config=config
+                ),
+            )
+            model = SimpleNamespace(modules=lambda: [layer])
+            normal = object()
+            routes = {512: deepgemm_pod.DecodePodRoute(object(), "v5", True)}
+            with (
+                self.subTest(physical=physical),
+                patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+                patch.object(deepgemm_pod, "_pod_supported_on_all_ranks", return_value=True),
+                patch.object(
+                    mega_moe,
+                    "prepare_deepgemm_pod_workspace",
+                    return_value=(normal, routes),
+                ) as prepare,
+            ):
+                deepgemm_pod.prepare_decode_pod(model, "cpu", topology)
+                prepare.assert_called_once_with(
+                    dispatcher._fused_group,
+                    "cpu",
+                    config,
+                    4096,
+                    {32: "v0", 512: "v5"},
+                    topology["rank_hosts"],
+                    topology["union_port_ids"],
+                )
+                self.assertIs(dispatcher._deepgemm_pod_routes, routes)
+
+    def test_pod_ep64_replicas_require_an_explicit_bucket_map(self):
+        config = SimpleNamespace(
+            num_experts=448,
+            top_k=6,
+            hidden_size=5120,
+            intermediate_size_per_partition=2304,
+        )
+        self.assertEqual(
+            deepgemm_pod._routes_for_layer(64, 384, config, None, 1024), {}
+        )
+        self.assertEqual(
+            deepgemm_pod._routes_for_layer(64, 384, config, {512: "v5"}, 1024),
+            {512: "v5"},
+        )
+
+    def test_pod_ep32_topology_uses_four_groups_of_eight(self):
+        mapping = [rank // 8 for rank in range(32)]
+        deepgemm_pod._check_topology_mapping(mapping, 32, "rank_hosts")
+        with self.assertRaises(ValueError):
+            deepgemm_pod._check_topology_mapping(mapping[:-1] + [4], 32, "rank_hosts")
+
+    def test_pod_workspace_prepares_and_consumes_the_selected_handle(self):
+        events = []
+
+        class Buffer:
+            def __init__(
+                self, group, *, num_max_tokens_per_rank, union_sync=None, **kwargs
+            ):
+                self.layout = union_sync
+                events.append(("allocate", union_sync, num_max_tokens_per_rank))
+
+            def prepare_combine_urma(self, rank_hosts):
+                events.append(("prepare", self.layout, rank_hosts))
+
+        group = Mock()
+        group.rank.return_value = 0
+        provider = SimpleNamespace(SymmBuffer=Buffer)
+        config = SimpleNamespace(
+            num_experts=384,
+            top_k=6,
+            hidden_size=5120,
+            intermediate_size_per_partition=2304,
+        )
+        policies = {32: "v0", 512: "v5", 1024: "v5"}
+        hosts = [rank // 8 for rank in range(32)]
+        ports = [host + 20 for host in hosts]
+        with (
+            patch.object(
+                deepgemm_prefill, "get_deepgemm_ascend", return_value=provider
+            ),
+            patch.object(deepgemm_prefill, "require_deepgemm_shared_expert"),
+            patch.object(mega_moe, "get_buffer", return_value={}),
+        ):
+            base, v5_routes = mega_moe.prepare_deepgemm_pod_workspace(
+                group, "cpu", config, 4096, {512: "v5", 1024: "v5"}, hosts, ports
+            )
+            reused_base, routes = mega_moe.prepare_deepgemm_pod_workspace(
+                group, "cpu", config, 4096, policies, hosts, ports
+            )
+            _, reused_routes = mega_moe.prepare_deepgemm_pod_workspace(
+                group, "cpu", config, 4096, policies, hosts, ports
+            )
+            with self.assertRaisesRegex(ValueError, "URMA host mapping"):
+                mega_moe.prepare_deepgemm_pod_workspace(
+                    group, "cpu", config, 4096, policies, hosts[::-1], ports
+                )
+        self.assertEqual(
+            events,
+            [
+                ("allocate", None, 4096),
+                ("allocate", "v5", 1024),
+                ("prepare", "v5", hosts),
+                ("prepare", None, hosts),
+            ],
+        )
+        self.assertIs(reused_base, base)
+        self.assertIs(v5_routes[512].buffer, routes[512].buffer)
+        self.assertIs(reused_routes[512].buffer, routes[512].buffer)
+        self.assertIs(routes[32].buffer, base)
+        self.assertIs(routes[512].buffer, routes[1024].buffer)
+        state = SimpleNamespace(pod_route=routes[512])
+        layer = SimpleNamespace(dispatcher=SimpleNamespace(_mega_moe_symm_buffer=base))
+        selected = mega_moe._get_symm_buffer(layer, None, None, state, None, None, True)
+        self.assertIs(selected, routes[512].buffer)
+        group._get_backend.assert_called_once_with(torch.device("cpu"))
+
+    def test_pod_capability_uses_the_least_capable_ep_rank(self):
+        group = object()
+        seen = []
+
+        def remote_rank_disallows_pod(vote, *, op, group):
+            seen.append((vote.item(), op, group))
+            vote.zero_()
+
+        with (
+            patch.object(deepgemm_prefill, "get_deepgemm_ascend",
+                         return_value=SimpleNamespace(get_num_sms=lambda: 32)),
+            patch.object(deepgemm_prefill, "get_deepgemm_mte_num_ai_cores", return_value=None),
+            patch.object(deepgemm_pod.dist, "all_reduce", side_effect=remote_rank_disallows_pod),
+        ):
+            self.assertFalse(deepgemm_pod._pod_supported_on_all_ranks(group, "cpu"))
+        self.assertEqual(seen, [(1, deepgemm_pod.dist.ReduceOp.MIN, group)])
+
+    def test_mte_core_override_requires_provider_support_and_valid_geometry(self):
+        def launch(*, num_ai_cores=None):
+            """Launch MegaMoE with optional num_ai_cores."""
+
+        provider = SimpleNamespace(
+            get_num_sms=lambda: 28,
+            fp8_fp4_mega_moe=launch,
+            _C=SimpleNamespace(fp8_fp4_mega_moe=launch),
+        )
+        resolve = deepgemm_prefill.get_deepgemm_mte_num_ai_cores
+        self.addCleanup(resolve.cache_clear)
+        with patch.object(deepgemm_prefill, "get_deepgemm_ascend", return_value=provider):
+            for requested in (0, 20, 28, 27, 30):
+                resolve.cache_clear()
+                with (
+                    self.subTest(requested=requested),
+                    envs.SGLANG_NPU_DEEPGEMM_MEGA_MOE_NUM_AI_CORES.override(requested),
+                ):
+                    if requested in (27, 30):
+                        with self.assertRaises(ValueError):
+                            resolve()
+                    else:
+                        self.assertEqual(resolve(), requested or None)
+
+    def test_mega_mhc_gate_reuses_the_routed_output_views(self):
+        from sglang.srt.layers.moe import mega_gate
+
+        rows = torch.empty((32, 5120), dtype=torch.bfloat16)
+        buffer = SimpleNamespace(
+            topk_idx=torch.empty((64, 6), dtype=torch.int64),
+            topk_weights=torch.empty((64, 6)),
+        )
+        layer = SimpleNamespace(
+            _fuse_ascend_shared_expert=True,
+            is_hash=False,
+            routed_scaling_factor=1.5,
+            gate=SimpleNamespace(
+                weight=SimpleNamespace(shape=(384, 5120)),
+                e_score_correction_bias_vl=None,
+                e_score_correction_bias=None,
+            ),
+            config=SimpleNamespace(num_experts_per_tok=6),
+            topk=SimpleNamespace(routing_inputs=lambda: (None, None)),
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        mask = torch.ones(32, dtype=torch.bool)
+        routing_type = Mock()
+        with (
+            patch.object(mega_gate, "should_use_mega_gate", return_value=True),
+            patch.object(mega_gate, "_captures_routed_experts", return_value=False),
+            patch.object(mega_gate, "routing_simulation_enabled", return_value=False) as simulation,
+            patch.object(mega_gate, "_gate_row_masks", return_value=(mask, None)),
+            patch.object(mega_gate, "get_parallel", return_value=SimpleNamespace(moe_ep_rank=3)),
+            patch.object(deepgemm_prefill, "get_deepgemm_ascend",
+                         return_value=SimpleNamespace(MegaMhcGateRouting=routing_type)),
+        ):
+            self.assertIs(
+                mega_gate.prepare_mega_mhc_gate(layer, rows, buffer, batch),
+                routing_type.return_value,
+            )
+            args, kwargs = routing_type.call_args
+            self.assertEqual(args, (layer.gate.weight, 6))
+            self.assertEqual(kwargs["routed_scaling_factor"], 1.5)
+            self.assertEqual(kwargs["ep_rank"], 3)
+            self.assertIs(kwargs["mask"], mask)
+            for out, backing in zip(kwargs["out"], (buffer.topk_idx, buffer.topk_weights)):
+                self.assertEqual(out.shape, (32, 6))
+                self.assertEqual(out.data_ptr(), backing.data_ptr())
+
+            simulation.return_value = True
+            self.assertIsNone(mega_gate.prepare_mega_mhc_gate(layer, rows, buffer, batch))
+            simulation.return_value = False
+            layer.is_hash = True
+            self.assertIsNone(mega_gate.prepare_mega_mhc_gate(layer, rows, buffer, batch))
+            self.assertIsNone(mega_gate.prepare_mega_mhc_gate(layer, rows[:16], buffer, batch))
+        routing_type.assert_called_once()
+
+    def test_pod_urma_keyword_reaches_the_vendor_only_for_a_selected_route(self):
+        x = torch.empty((32, 8), dtype=torch.bfloat16)
+        layer = SimpleNamespace(
+            w13_weight=None,
+            w13_weight_scale_inv=None,
+            w2_weight=None,
+            w2_weight_scale_inv=None,
+        )
+        config = SimpleNamespace(layer=layer, hidden_size=8, swiglu_limit=10)
+        state = SimpleNamespace(
+            tile_count=1,
+            tile_barrier_group=None,
+            topk_ids=None,
+            topk_weights=None,
+            low_latency=True,
+            pod_route=None,
+        )
+        native = Mock()
+        buffer = object()
+        with (
+            patch.object(deepgemm_prefill, "_stage_tile"),
+            patch.object(deepgemm_prefill, "get_deepgemm_mte_num_ai_cores", return_value=20),
+            patch.object(
+                deepgemm_prefill,
+                "get_deepgemm_ascend",
+                return_value=SimpleNamespace(fp8_fp4_mega_moe=native),
+            ),
+        ):
+            deepgemm_prefill.run_deepgemm_mega_moe(x, config, state, buffer)
+            self.assertNotIn("combine_urma", native.call_args.kwargs)
+            self.assertEqual(native.call_args.kwargs["num_ai_cores"], 20)
+            state.pod_route = deepgemm_pod.DecodePodRoute(buffer, "v0", False)
+            deepgemm_prefill.run_deepgemm_mega_moe(x, config, state, buffer)
+        self.assertIs(native.call_args.args[3], buffer)
+        self.assertTrue(native.call_args.kwargs["combine_urma"])
+        self.assertNotIn("num_ai_cores", native.call_args.kwargs)
+        self.assertTrue(native.call_args.kwargs["low_latency"])
+
     def test_shared_expert_fusion_is_default_on_prefill_and_opt_in_on_decode(self):
         modes = (
             ("deepgemm", "low_latency", False, True),
