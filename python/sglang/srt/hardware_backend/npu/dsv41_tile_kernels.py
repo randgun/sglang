@@ -26,3 +26,20 @@ def get_tile_kernels_op(device, module, name):
     if device.type == "npu" and is_npu_arch35():
         return _load_tile_kernels_op(module, name)
     return None
+
+
+@cache
+def _load_sglang_tilelang_op(module, name):
+    if find_spec("tile_kernels") is None or find_spec("tilelang") is None:
+        return None
+    if find_spec("tilelang.ascend") is None:
+        return None
+    op = getattr(import_module(f"{__package__}.{module}"), name)
+    logger.info("DSV41_TILE_KERNELS=%s", name)
+    return op
+
+
+def get_sglang_tilelang_op(device, module, name):
+    if device.type == "npu" and is_npu_arch35():
+        return _load_sglang_tilelang_op(module, name)
+    return None
