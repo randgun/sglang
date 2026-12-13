@@ -1,0 +1,748 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index af058f5f0..9a6314454 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1321,6 +1321,9 @@ class Envs:
+     # explicitly for performance after validating workload accuracy.
+     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
+     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
++    SGLANG_NPU_DSV4_MXFP8_NORMAL_DISPATCH = EnvBool(False)
++    SGLANG_NPU_DSV4_TAIL_READER_GRAPH_LAYERS = EnvTuple(())
++    SGLANG_NPU_DSV4_TAIL_READER_GRAPH_VERIFY = EnvBool(False)
+     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
+     # routed front / DeepEP dispatch / routed GEMMs, respectively.
+     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+index 62ccff730..6a54e224f 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+@@ -2319,11 +2319,13 @@ class LowRatioCompressAscendBackendMixin:
+         forward_batch: ForwardBatch,
+         attn_sink: Optional[torch.Tensor],
+         compress_ratio: int,
++        *,
++        reader_metadata=None,
+     ) -> torch.Tensor:
+         """The V4.1 attention body: window side always, compressed side when
+         ``compress_ratio > 0``.
+         """
+-        fm = self.forward_metadata
++        fm = self.forward_metadata if reader_metadata is None else reader_metadata
+         pool = self.token_to_kv_pool
+         metadata = fm.kernel_metadata.get(
+             "win_metadata" if compress_ratio == 0 else f"c{compress_ratio}a_metadata"
+@@ -2371,7 +2373,11 @@ class LowRatioCompressAscendBackendMixin:
+                 )
+             return attn_out
+         # The metadata pass owns A5's explicit window geometry.
+-        query_tokens = self._dsv41_query_row_count(forward_batch)
++        query_tokens = (
++            self._dsv41_query_row_count(forward_batch)
++            if reader_metadata is None
++            else None
++        )
+         attention_q = q if query_tokens is None else q[:query_tokens]
+         win_indices = fm.dsv41_win_sparse_indices
+         win_lengths = fm.dsv41_win_topk_length
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/tail_reader_graph.py b/python/sglang/srt/hardware_backend/npu/dsv4/tail_reader_graph.py
+new file mode 100644
+index 000000000..4dab441b0
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/tail_reader_graph.py
+@@ -0,0 +1,207 @@
++"""Single-stream ACLGraph for the 128-row V4.1 C1 reader at 128K context."""
++
++import logging
++from types import SimpleNamespace
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++
++def is_reader(config, layer_id, indexer, compressor):
++    return (
++        bool(config.kv_source_layer_ids)
++        and max(config.kv_source_layer_ids) < layer_id < len(config.compress_ratios)
++        and layer_id not in config.index_source_layer_ids
++        and config.compress_ratios[layer_id] == 1
++        and indexer is None
++        and compressor is None
++    )
++
++
++class ReaderInputs:
++    """One stable input set shared by serial reader layers on one stream."""
++
++    def __init__(self, live, stream):
++        self.stream = stream
++        self.tensors = {
++            k: torch.empty_like(v, memory_format=torch.contiguous_format)
++            for k, v in live.items()
++        }
++        self.epoch = None
++
++    def stage(self, live, fm, stream):
++        if self.stream != stream or any(
++            v.shape != self.tensors[k].shape
++            or v.dtype != self.tensors[k].dtype
++            or v.device != self.tensors[k].device
++            for k, v in live.items()
++        ):
++            return False
++        # Eager metadata is built afresh for each tail. Source layers publish
++        # fresh top-k rows between readers within the very same metadata object.
++        epoch = getattr(fm, "_npu_reader_epoch", None)
++        if epoch is None:
++            epoch = fm._npu_reader_epoch = object()
++        keys = (
++            live if self.epoch is not epoch else ("x", "positions", "c1_topk_indices")
++        )
++        for key in keys:
++            self.tensors[key].copy_(live[key])
++        self.epoch = epoch
++        return True
++
++
++class TailReaderGraph:
++    def __init__(self, verify):
++        self.verify = verify
++        self.reset()
++
++    def reset(self):
++        self.stream = None
++        self.graph = None
++        self.signature = None
++        self.reuse_logged = False
++        self.inputs = None
++        self.output = None
++
++    def try_run(self, layer, backend, batch, x, positions, sink):
++        fm = backend.forward_metadata
++        layout = getattr(fm, "request_window_layout", None)
++        tail = getattr(fm, "late_layer_tail", None)
++        if tail is None:
++            return None
++        if layout is None:
++            if backend.request_window is not None:
++                return None
++            write_loc = tail.swa_out_cache_loc
++        else:
++            if layout.pos.numel() != 128:
++                return None
++            write_loc = layout.write_loc
++        if (
++            fm is not backend.tail_forward_metadata
++            or write_loc.numel() != 128
++            or batch.batch_size != 1
++            or x.ndim != 2
++            or x.shape[0] != 128
++            or x.dtype != torch.bfloat16
++            or positions.shape != (128,)
++            or torch.is_grad_enabled()
++            or torch.npu.is_current_stream_capturing()
++        ):
++            return None
++        # Read only a host mirror. In particular, never issue a device .item().
++        lengths = batch.seq_lens_cpu
++        if lengths is None:
++            context = getattr(batch, "max_seq_len_host", None)
++        elif lengths.device.type == "cpu":
++            context = int(lengths[0])
++        else:
++            return None
++        if (
++            context != 131072
++            or getattr(backend.token_to_kv_pool, "layer_transfer_counter", None)
++            is not None
++        ):
++            return None
++        stream = torch.npu.current_stream(x.device)
++        if self.stream is None:
++            self.stream = stream
++            return None  # warm the real eager path before the first capture
++        if self.stream != stream:
++            return None
++
++        pool = backend.token_to_kv_pool
++        lid = layer.layer_id
++        backend._activate_request_window()
++        # These calls can stage history or wait for a layer transfer. They must
++        # execute on every request, even when the following graph is reused.
++        swa = pool.get_swa_buffer(lid)
++        compressed = pool.get_compress_buffer(lid, False)
++        live = {
++            "x": x,
++            "positions": positions,
++            "write_loc": write_loc,
++            "seq_lens": batch.seq_lens,
++            "dsv41_win_sparse_indices": fm.dsv41_win_sparse_indices,
++            "dsv41_win_topk_length": fm.dsv41_win_topk_length,
++            "swa_page_table": fm.swa_page_table,
++            "actual_seq_lengths_q_pa": fm.actual_seq_lengths_q_pa,
++            "actual_seq_lengths_kv": fm.actual_seq_lengths_kv,
++            "c1_topk_indices": fm.c1_topk_indices,
++            "c1_page_table": fm.c1_page_table,
++            "dsv41_cmp_topk_length_c1": fm.dsv41_cmp_topk_length_c1,
++            "schedule": fm.kernel_metadata["c1a_metadata"],
++        }
++        if any(t is None or t.device != x.device for t in live.values()):
++            return None
++        signature = (
++            layout is not None,
++            tuple((t.shape, t.dtype) for t in live.values()),
++            tuple(
++                (t.data_ptr(), t.shape, t.stride(), t.dtype)
++                for t in (swa, compressed, sink)
++            ),
++        )
++        if self.graph is not None and self.signature != signature:
++            return None
++
++        def run(inputs):
++            state = SimpleNamespace(**inputs)
++            state.kernel_metadata = {"c1a_metadata": state.schedule}
++            q, kv = layer._npu_reader_qkv(state.x, state.positions)
++            pool.set_swa_buffer(lid, state.write_loc, kv, all_valid=layout is not None)
++            return backend._forward_low_ratio_attention(
++                q,
++                layer.attn_mqa,
++                state,
++                sink,
++                1,
++                reader_metadata=state,
++            )
++
++        bank = getattr(backend, "_tail_reader_inputs", None)
++        if bank is None:
++            bank = backend._tail_reader_inputs = ReaderInputs(live, stream)
++        if self.graph is not None and bank.tensors is not self.inputs:
++            return None
++        if not bank.stage(live, fm, stream):
++            return None
++        first_capture = self.graph is None
++        if first_capture:
++            tensors = bank.tensors
++            side = torch.npu.Stream(device=x.device)
++            side.wait_stream(stream)
++            graph = torch.npu.NPUGraph()
++            with torch.npu.graph(graph, stream=side, auto_dispatch_capture=True):
++                output = run(tensors)
++            stream.wait_stream(side)
++            self.graph, self.inputs, self.output = graph, tensors, output
++            self.signature = signature
++            logger.info("Captured NPU tail reader through MLA, layer %d", lid)
++        self.graph.replay()
++        if not self.reuse_logged and not first_capture:
++            logger.info("Reused NPU tail reader through MLA, layer %d", lid)
++            self.reuse_logged = True
++        if self.verify:
++            # Same cache slots and same inputs. Compare packed KV and attention
++            # before the outer code commits these workspace rows to the ring.
++            # Compare physical pages to include scales and device-packed layout.
++            pages = torch.unique(write_loc.reshape(-1).long() // swa.shape[1])
++            packed = swa.view(torch.uint8)
++            saved = packed.index_select(0, pages)
++            q, kv = layer._npu_reader_qkv(x, positions, batch)
++            backend.store_cache(layer_id=lid, swa_k=kv, forward_batch=batch)
++            reference = backend._forward_low_ratio_attention(
++                q, layer.attn_mqa, batch, sink, 1
++            )
++            if not torch.equal(reference, self.output) or not torch.equal(
++                saved, packed.index_select(0, pages)
++            ):
++                raise RuntimeError(
++                    f"NPU reader graph differs from eager at layer {lid}"
++                )
++        if layout is not None:
++            backend.request_window.commit(pool._swa_local_layer_id(lid))
++        return self.output
+diff --git a/python/sglang/srt/hardware_backend/npu/quantization/fp4_moe_methods.py b/python/sglang/srt/hardware_backend/npu/quantization/fp4_moe_methods.py
+index 211577553..471f7c86e 100644
+--- a/python/sglang/srt/hardware_backend/npu/quantization/fp4_moe_methods.py
++++ b/python/sglang/srt/hardware_backend/npu/quantization/fp4_moe_methods.py
+@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
+
+ import torch
+
++from sglang.srt.environ import envs
+ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+     NPUW4A8MXFP4MoEMethod,
+ )
+@@ -174,9 +175,25 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
+         )
+
+         if hasattr(layer, "dispatcher"):
+-            layer.dispatcher.set_quant_config(
+-                dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG)
+-            )
++            layer.dispatcher.set_quant_config(self._dispatcher_quant_config())
++
++    def _dispatcher_quant_config(self):
++        config = dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG)
++        if envs.SGLANG_NPU_DSV4_MXFP8_NORMAL_DISPATCH.get():
++            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
++            from sglang.srt.layers.moe.utils import get_moe_a2a_backend
++            from sglang.srt.runtime_context import get_parallel
++
++            parallel = get_parallel()
++            if (
++                is_npu_arch35()
++                and get_moe_a2a_backend().is_deepep()
++                and parallel.nnodes == 1
++                and parallel.moe_ep_size == 8
++                and envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() == 0
++            ):
++                config["normal_dispatcher_output_dtype"] = "mxfp8"
++        return config
+
+     def apply(self, layer: torch.nn.Module, dispatch_output: "DispatchOutput"):
+         if self.runner is None:
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index 0e635301e..9aef3ebfe 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -148,7 +148,7 @@ from sglang.srt.model_executor.forward_context import (
+     get_attn_backend,
+     get_token_to_kv_pool,
+ )
+-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
++from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+ from sglang.srt.model_executor.model_interfaces import (
+     CPBoundedTailLogits,
+     CPLogitsInputs,
+@@ -1563,6 +1563,21 @@ class MQALayer(MqaAttentionBase):
+             if self.fuse_wqa_wkv:
+                 self.wqkv_a.deepgemm_mxfp8_input = True
+
++        self.npu_tail_reader = None
++        if _is_npu and self.is_dsv41 and self.attn_tp_size == 1:
++            layers = envs.SGLANG_NPU_DSV4_TAIL_READER_GRAPH_LAYERS.get()
++            if layers and ("all" in layers or str(layer_id) in layers):
++                from sglang.srt.hardware_backend.npu.dsv4.tail_reader_graph import (
++                    TailReaderGraph,
++                    is_reader,
++                )
++                from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
++
++                if is_npu_arch35() and is_reader(config, layer_id, self.indexer, self.compressor):
++                    self.npu_tail_reader = TailReaderGraph(
++                        envs.SGLANG_NPU_DSV4_TAIL_READER_GRAPH_VERIFY.get()
++                    )
++
+         self.use_fused_qk_norm_rope = _is_hip and _hip.use_fused_qk_norm_rope(self)
+         # Static eligibility; token count and wo_b's output format are checked
+         # in forward, after weights have loaded.
+@@ -2295,6 +2310,47 @@ class MQALayer(MqaAttentionBase):
+
+         return q
+
++    def _project_qkv_a(self, x_linear):
++        if self.fuse_wqa_wkv:
++            qkv_a, _ = self.wqkv_a(x_linear)
++            q_lora = qkv_a[..., : self.q_lora_rank]
++        else:
++            q_lora, _ = self.wq_a(x_linear)
++            qkv_a = None
++        return q_lora, qkv_a
++
++    def _npu_finish_qkv(self, q_lora, qkv_a, x, positions, forward_batch):
++        q_lora = self.q_norm(q_lora)
++        q, _ = self.wq_b(q_lora)
++        q = q.view(-1, self.n_local_heads, self.head_dim)
++        # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
++        # False) does not -- its only q norm is the q_lora one above.
++        if self.q_head_norm:
++            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
++
++        if qkv_a is not None:
++            kv = qkv_a[..., self.q_lora_rank :]
++        else:
++            kv, _ = self.wkv(x)
++        kv = self.kv_norm(kv)
++
++        cos4, sin4 = self._get_npu_rope_position_cache(
++            forward_batch, positions, q.dtype, inverse=False
++        )
++        Dsv4NpuRoPE.apply_rotary_mul_inplace(
++            q,
++            kv.unsqueeze(1),
++            cos4,
++            sin4,
++            qk_nope_dim=self.qk_nope_head_dim,
++        )
++        return q, kv, q_lora
++
++    def _npu_reader_qkv(self, x, positions, batch=None):
++        q_lora, qkv_a = self._project_qkv_a(x)
++        q, kv, _ = self._npu_finish_qkv(q_lora, qkv_a, x, positions, batch)
++        return q, kv
++
+     def _forward_prepare(
+         self,
+         x: torch.Tensor,
+@@ -2308,12 +2364,7 @@ class MQALayer(MqaAttentionBase):
+         k_rope_out: Optional[torch.Tensor] = None,
+     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+         x_linear = x_quant if x_quant is not None else x
+-        if self.fuse_wqa_wkv:
+-            qkv_a, _ = self.wqkv_a(x_linear)
+-            q_lora = qkv_a[..., : self.q_lora_rank]
+-        else:
+-            q_lora, _ = self.wq_a(x_linear)
+-            qkv_a = None
++        q_lora, qkv_a = self._project_qkv_a(x_linear)
+
+         use_cp = is_cp_active(forward_batch)
+         kv: Optional[torch.Tensor]
+@@ -2504,30 +2555,7 @@ class MQALayer(MqaAttentionBase):
+             elif not (unified and fuse_verify and not fuse_verify_fp8):
+                 kv = None
+         elif _is_npu:
+-            q_lora = self.q_norm(q_lora)
+-            q, _ = self.wq_b(q_lora)
+-            q = q.view(-1, self.n_local_heads, self.head_dim)
+-            # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
+-            # False) does not -- its only q norm is the q_lora one above.
+-            if self.q_head_norm:
+-                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+-
+-            if qkv_a is not None:
+-                kv = qkv_a[..., self.q_lora_rank :]
+-            else:
+-                kv, _ = self.wkv(x)
+-            kv = self.kv_norm(kv)
+-
+-            cos4, sin4 = self._get_npu_rope_position_cache(
+-                forward_batch, positions, q.dtype, inverse=False
+-            )
+-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+-                q,
+-                kv.unsqueeze(1),
+-                cos4,
+-                sin4,
+-                qk_nope_dim=self.qk_nope_head_dim,
+-            )
++            q, kv, q_lora = self._npu_finish_qkv(q_lora, qkv_a, x, positions, forward_batch)
+             kv_for_cache = kv
+             if use_cp:
+                 kv_for_cache = cp_gather_full_sequence_states(
+@@ -2867,6 +2895,27 @@ class MQALayer(MqaAttentionBase):
+                 q_out = q_padded[:, tp_slice, :]
+         attn_sink = self._local_attn_sink(kernel_num_heads)
+
++        if (
++            self.npu_tail_reader is not None
++            and not (unified or self.use_mega_attention or enable_multi_stream)
++            and x_quant is None
++            and q_out is None
++            and kernel_num_heads == self.n_local_heads == 64
++            and not is_cp_active(forward_batch)
++            and forward_batch.forward_mode == ForwardMode.EXTEND
++            and not get_is_capture_mode()
++            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
++        ):
++            output = self.npu_tail_reader.try_run(
++                self, attn_backend, forward_batch, x, positions, attn_sink
++            )
++            if output is not None:
++                output = self._project_wo_a(
++                    output[:, tp_slice, :], positions=positions, forward_batch=forward_batch,
++                    inv_rope=None, wo_a_quant_freqs=None,
++                )
++                return self._project_wo_b(output, defer_all_reduce)
++
+         if enable_multi_stream:
+             # Multi-stream path always fuses cache write into the K kernel,
+             # so the bf16 KV intermediate is gone.
+@@ -5432,6 +5481,8 @@ class DeepseekV4ForCausalLM(
+
+         for module in self.modules():
+             if isinstance(module, MQALayer):
++                if module.npu_tail_reader is not None:
++                    module.npu_tail_reader.reset()
+                 module.setup_mega_attention()
+
+         if is_nextn:
+diff --git a/test/manual/ascend/test_tail_reader_graph_cpu.py b/test/manual/ascend/test_tail_reader_graph_cpu.py
+new file mode 100644
+index 000000000..967fce584
+--- /dev/null
++++ b/test/manual/ascend/test_tail_reader_graph_cpu.py
+@@ -0,0 +1,276 @@
++"""CPU contract test. Mock device capture, retaining arguments by address."""
++
++import ast
++import importlib.util
++import unittest
++from contextlib import contextmanager
++from pathlib import Path
++from types import SimpleNamespace as NS
++from unittest.mock import patch
++
++import torch
++
++path = (
++    Path(__file__).resolve().parents[3]
++    / "python/sglang/srt/hardware_backend/npu/dsv4/tail_reader_graph.py"
++)
++spec = importlib.util.spec_from_file_location("tail_reader_graph", path)
++reader = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(reader)
++
++
++class Graph:
++    def __init__(self):
++        self.ops = []
++
++    def replay(self):
++        for op in self.ops:
++            op()
++
++
++class Runtime:
++    def __init__(self):
++        self.recording = None
++        self.stream = NS(wait_stream=lambda _: None)
++
++    def operation(self, function, *inputs):
++        output = function(*inputs)
++        if self.recording is not None:
++            self.recording.ops.append(lambda: output.copy_(function(*inputs)))
++        return output
++
++    @contextmanager
++    def capture(self, graph, **kwargs):
++        self.recording = graph
++        try:
++            yield
++        finally:
++            self.recording = None
++
++
++class ReaderTest(unittest.TestCase):
++    def test_model_selection(self):
++        source = [2, 8, 14, 20, 24, 28, 32, 36]
++        config = NS(
++            kv_source_layer_ids=source[:4],
++            index_source_layer_ids=source,
++            compress_ratios=[2] * 20 + [1] * 20,
++        )
++        layers = [i for i in range(40) if reader.is_reader(config, i, None, None)]
++        self.assertEqual(
++            layers, [21, 22, 23, 25, 26, 27, 29, 30, 31, 33, 34, 35, 37, 38, 39]
++        )
++
++    def test_real_mla_argument_builder(self):
++        # Execute the real A5 backend method; replace only the native operator
++        # and the device feature probe, which cannot execute on a CPU host.
++        backend_path = path.parents[1] / "attention/ascend_dsv4_backend.py"
++        tree = ast.parse(backend_path.read_text(encoding="utf-8"))
++        (method,) = [
++            n
++            for n in ast.walk(tree)
++            if isinstance(n, ast.FunctionDef)
++            and n.name == "_forward_low_ratio_attention"
++        ]
++        calls = []
++
++        def mla(q, *, out, **kwargs):
++            calls.append(kwargs)
++            out.copy_(q)
++
++        globs = {
++            "torch": torch,
++            "is_npu_arch35": lambda: True,
++            "_ds41_ops": lambda: NS(mixed_quant_sparse_flash_mla_dsl=mla),
++        }
++        snippet = ast.Module(body=[method], type_ignores=[])
++        import __future__
++
++        exec(  # noqa: S102 - repository method under CPU contract test
++            compile(
++                snippet,
++                str(backend_path),
++                "exec",
++                flags=__future__.annotations.compiler_flag,
++            ),
++            globs,
++        )
++        func = globs[method.name]
++        cache = torch.zeros(8, 1, 1, 2, dtype=torch.uint8)
++        layer = NS(layer_id=21, scaling=0.1)
++
++        def metadata(value):
++            arr = torch.full((128, 1), value, dtype=torch.int32)
++            return NS(
++                kernel_metadata={"c1a_metadata": arr},
++                dsv41_win_sparse_indices=arr,
++                dsv41_win_topk_length=arr,
++                swa_page_table=arr,
++                actual_seq_lengths_q_pa=arr,
++                actual_seq_lengths_kv=arr,
++                c1_topk_indices=arr,
++                c1_page_table=arr,
++                dsv41_cmp_topk_length_c1=arr,
++            )
++
++        backend = NS(
++            forward_metadata=metadata(7),
++            _dsv4_q_head_num=1,
++            _dsv41_query_row_count=lambda _: 128,
++            _dsv41_attention_sinks=lambda *args: args[0],
++            token_to_kv_pool=NS(
++                get_swa_buffer=lambda *_: cache, get_compress_buffer=lambda *_: cache
++            ),
++        )
++        q = torch.ones(128, 1, 2, dtype=torch.bfloat16)
++        batch = NS(seq_lens=torch.tensor([131072]))
++        for value, state in ((7, None), (13, metadata(13))):
++            output = func(backend, q, layer, batch, None, 1, reader_metadata=state)
++            self.assertTrue(torch.equal(q, output))
++            for name in (
++                "ori_sparse_indices",
++                "ori_topk_length",
++                "ori_block_table",
++                "cu_seqlens_q",
++                "seqused_ori_kv",
++                "metadata",
++                "cmp_sparse_indices",
++                "cmp_block_table",
++                "cmp_topk_length",
++            ):
++                self.assertTrue((calls[-1][name] == value).all(), name)
++
++    def test_shared_tail_inputs(self):
++        fm, stream = NS(), object()
++        live = {
++            k: torch.tensor([3])
++            for k in ("x", "positions", "c1_topk_indices", "schedule")
++        }
++        bank = reader.ReaderInputs(live, stream)
++        self.assertTrue(bank.stage(live, fm, stream))
++        address = bank.tensors["c1_topk_indices"].data_ptr()
++        live["c1_topk_indices"].fill_(9)
++        self.assertTrue(bank.stage(live, fm, stream))
++        self.assertEqual(bank.tensors["c1_topk_indices"].item(), 9)
++        live["schedule"] = torch.tensor([8])
++        self.assertTrue(bank.stage(live, NS(), stream))
++        self.assertEqual(bank.tensors["schedule"].item(), 8)
++        self.assertEqual(bank.tensors["c1_topk_indices"].data_ptr(), address)
++
++    @torch.inference_mode()
++    def test_replay_relocation_and_admission(self):
++        for paged in (False, True):
++            with self.subTest(paged=paged):
++                self.check_replay_layout(paged)
++
++    def check_replay_layout(self, paged):
++        runtime = Runtime()
++        api = NS(
++            current_stream=lambda device: runtime.stream,
++            Stream=lambda device: NS(wait_stream=lambda _: None),
++            NPUGraph=Graph,
++            graph=runtime.capture,
++            is_current_stream_capturing=lambda: False,
++        )
++        runner = reader.TailReaderGraph(verify=True)
++        swa = torch.zeros(512, 1, 1, 2, dtype=torch.uint8)
++        compressed = torch.zeros(1)
++        sink = torch.zeros(1)
++        counters = []
++
++        def store(layer_id, loc, cache, all_valid=True):
++            def write():
++                swa.view(512, 2).index_copy_(0, loc, cache.to(torch.uint8))
++
++            write()
++            if runtime.recording is not None:
++                runtime.recording.ops.append(write)
++
++        pool = NS(
++            get_swa_buffer=lambda _: swa,
++            get_compress_buffer=lambda *_: compressed,
++            _swa_local_layer_id=lambda i: i,
++            set_swa_buffer=store,
++        )
++        backend = NS(
++            request_window=None if paged else NS(commit=counters.append),
++            token_to_kv_pool=pool,
++            _activate_request_window=lambda: None,
++        )
++
++        def qkv(x, p, batch=None):
++            return runtime.operation(
++                lambda x, p: x + p[:, None], x, p
++            ), runtime.operation(lambda x: x + 1, x)
++
++        layer = NS(layer_id=21, attn_mqa=object(), _npu_reader_qkv=qkv)
++
++        def attention(q, layer, state, sink, ratio, reader_metadata=None):
++            fm = (
++                backend.forward_metadata if reader_metadata is None else reader_metadata
++            )
++            return runtime.operation(
++                lambda q, table, topk, sched: q + table.sum() + topk[0] + sched[0],
++                q,
++                fm.c1_page_table,
++                fm.c1_topk_indices,
++                fm.kernel_metadata["c1a_metadata"],
++            )
++
++        backend._forward_low_ratio_attention = attention
++        backend.store_cache = lambda layer_id, swa_k, forward_batch: store(
++            layer_id, backend.forward_metadata.late_layer_tail.swa_out_cache_loc, swa_k
++        )
++        batch = NS(
++            batch_size=1,
++            seq_lens_cpu=torch.tensor([131072]),
++            seq_lens=torch.tensor([131072]),
++        )
++        with patch.object(torch, "npu", api, create=True):
++            for n in range(5):
++                positions = torch.arange(128, dtype=torch.int64) + n
++                x = torch.full((128, 2), n + 1, dtype=torch.bfloat16)
++                loc = torch.arange(128) + 128 * (n % 3)
++                fm = NS(
++                    request_window_layout=None if paged else NS(pos=positions, write_loc=loc),
++                    late_layer_tail=NS(swa_out_cache_loc=loc),
++                    kernel_metadata={"c1a_metadata": torch.tensor([n])},
++                )
++                for field in (
++                    "dsv41_win_sparse_indices",
++                    "dsv41_win_topk_length",
++                    "swa_page_table",
++                    "actual_seq_lengths_q_pa",
++                    "actual_seq_lengths_kv",
++                    "c1_topk_indices",
++                    "c1_page_table",
++                    "dsv41_cmp_topk_length_c1",
++                ):
++                    setattr(fm, field, torch.tensor([n]))
++                backend.forward_metadata = backend.tail_forward_metadata = fm
++                output = runner.try_run(layer, backend, batch, x, positions, sink)
++                if n == 0:
++                    self.assertIsNone(output)
++                else:
++                    self.assertTrue(torch.equal(output, x + positions[:, None] + 3 * n))
++                    self.assertTrue(torch.equal(swa.view(512, 2)[loc], (x + 1).byte()))
++            self.assertEqual(counters, [] if paged else [21] * 4)
++            batch.seq_lens_cpu.fill_(8192)
++            self.assertIsNone(runner.try_run(layer, backend, batch, x, positions, sink))
++            batch.seq_lens_cpu.fill_(131072)
++            fm.c1_page_table = torch.zeros(2)
++            self.assertIsNone(runner.try_run(layer, backend, batch, x, positions, sink))
++            fm.c1_page_table = torch.tensor([4])
++            # Deliberately damage the recorded output to exercise the verify path.
++            runner.graph.ops.append(lambda: runner.output.zero_())
++            with self.assertRaisesRegex(RuntimeError, "differs from eager"):
++                runner.try_run(layer, backend, batch, x, positions, sink)
++            runtime.stream = object()
++            self.assertIsNone(runner.try_run(layer, backend, batch, x, positions, sink))
++            self.assertEqual(counters, [] if paged else [21] * 4)
++            runner.reset()
++            self.assertIsNone(runner.graph)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)

@@ -1,0 +1,8 @@
+/runtime/
+/work/
+/logs/
+/runs-4k.*/
+/cannbot-cache/
+/p27-index-schedule/_aicpu/
+/*.zip
+__pycache__/

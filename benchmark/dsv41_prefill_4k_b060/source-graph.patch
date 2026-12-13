@@ -1,0 +1,171 @@
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+@@ -4,6 +4,7 @@
+ import functools
+ import logging
+ import math
++import os
+ from contextlib import contextmanager
+ from copy import copy
+ from types import SimpleNamespace
+@@ -1831,8 +1832,8 @@
+                 "DeepSeek-V4.1 QSLI candidate blocks are stale: "
+                 f"{candidate_indices.shape[0]} rows published, {t} needed."
+             )
+-        q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
+         if not is_npu_arch35():
++            q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
+             indices, _ = _dsv41_a3_ops().sparse_indexer(
+                 q_packed,
+                 self.token_to_kv_pool.get_index_k(layer.layer_id),
+@@ -1858,36 +1859,63 @@
+             )
+         topk = self._dsv4_index_topk
+         pool = self.token_to_kv_pool
+-        indices, _ = _ds41_ops().quant_sparse_lightning_indexer_dsl(
+-            q=q_packed,
+-            k=pool.get_index_k(layer.layer_id),
+-            descale_k=pool.get_index_scale(layer.layer_id),
+-            w=w,
+-            descale_q=descale_q,
+-            candidate_block_indices=candidate_indices,
+-            candidate_block_length=candidate_lengths,
+-            cu_seqlens_q=fm.actual_seq_lengths_q_pa,
+-            cu_seqlens_k=None,
+-            seqused_q=None,
+-            seqused_k=(self._dsv41_qli_kv_lens(forward_batch) // ratio).to(torch.int32),
+-            # Only mask_mode=3 with cmp_ratio != 1 needs it; consumers are
+-            # ratio-1 layers.
+-            cmp_residual_k=None,
+-            block_table=page_table.to(torch.int32),
+-            output_idx_offset=None,
+-            metadata=metadata,
+-            topk=topk,
+-            candidate_block_size=indexer.candidate_block_size,
+-            quant_mode=1,
+-            max_seqlen_q=-1,
+-            mask_mode=3,
+-            cmp_ratio=ratio,
+-            layout_q="TND",
+-            layout_k="PA_BBND",
+-            return_value=False,
+-        )
+-        scored = indices.view(t, topk).to(torch.int32)
+-        return scored
++        key = pool.get_index_k(layer.layer_id)
++        scale = pool.get_index_scale(layer.layer_id)
++
++        def compute(x, q_lora, pos, candidate_indices, candidate_lengths, cu_lens,
++                    kv_lens, page_table, metadata):
++            q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
++            indices, _ = _ds41_ops().quant_sparse_lightning_indexer_dsl(
++                q=q_packed,
++                k=key,
++                descale_k=scale,
++                w=w,
++                descale_q=descale_q,
++                candidate_block_indices=candidate_indices,
++                candidate_block_length=candidate_lengths,
++                cu_seqlens_q=cu_lens,
++                cu_seqlens_k=None,
++                seqused_q=None,
++                seqused_k=(kv_lens // ratio).to(torch.int32),
++                # Only mask_mode=3 with cmp_ratio != 1 needs it; consumers are
++                # ratio-1 layers.
++                cmp_residual_k=None,
++                block_table=page_table.to(torch.int32),
++                output_idx_offset=None,
++                metadata=metadata,
++                topk=topk,
++                candidate_block_size=indexer.candidate_block_size,
++                quant_mode=1,
++                max_seqlen_q=-1,
++                mask_mode=3,
++                cmp_ratio=ratio,
++                layout_q="TND",
++                layout_k="PA_BBND",
++                return_value=False,
++            )
++            return indices.view(t, topk).to(torch.int32)
++
++        inputs = dict(x=x, q_lora=q_lora, pos=pos, candidate_indices=candidate_indices,
++                      candidate_lengths=candidate_lengths, cu_lens=fm.actual_seq_lengths_q_pa,
++                      kv_lens=self._dsv41_qli_kv_lens(forward_batch),
++                      page_table=page_table, metadata=metadata)
++        if (self._tail_sparse_graphs is not None and t == 128 and ratio == 1
++                and layer.layer_id in (24, 28, 32, 36)
++                and forward_batch.batch_size == 1 and forward_batch.forward_mode.is_extend()
++                and fm is self.tail_forward_metadata and fm.late_layer_tail is not None
++                and not torch.is_grad_enabled() and not torch.npu.is_current_stream_capturing()
++                and all(isinstance(v, torch.Tensor) and v.device == x.device for v in inputs.values())
++                and getattr(pool, "layer_transfer_counter", None) is None):
++            lengths = forward_batch.seq_lens_cpu
++            context = (int(lengths[0]) if lengths is not None and lengths.device.type == "cpu"
++                       else getattr(forward_batch, "max_seq_len_host", None))
++            if context == 131072:
++                from sglang.srt.hardware_backend.npu.dsv4.tail_sparse_index_graph import SparseIndexGraph
++                bank = self._tail_sparse_graphs
++                if layer.layer_id not in bank:
++                    bank[layer.layer_id] = SparseIndexGraph()
++                return bank[layer.layer_id].run(compute, inputs, key, scale, layer.layer_id)
++        return compute(**inputs)
+
+     def _dsv41_qli_kv_lens(self, forward_batch: ForwardBatch) -> torch.Tensor:
+         """Per-request FINAL KV length for the QLI/QSLI ``seqused_k`` bound.
+@@ -3035,6 +3063,7 @@
+         speculative_step_id: int = 0,
+     ):
+         super().__init__(model_runner, speculative_step_id=speculative_step_id)
++        self._tail_sparse_graphs = ({} if os.getenv("SGLANG_NPU_TAIL_SPARSE_GRAPH") == "1" else None)
+         self.use_graph_swa_mask = False
+         cfg = model_runner.model_config
+         self._dsv4_config = cfg
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/tail_sparse_index_graph.py
+@@ -0,0 +1,46 @@
++"""Capture one fixed-shape sparse indexer per tail source on its worker stream."""
++import logging
++
++import torch
++
++log = logging.getLogger(__name__)
++
++
++class SparseIndexGraph:
++    def __init__(self):
++        self.stream = None
++        self.graph = None
++        self.checks = 0
++
++    def run(self, compute, inputs, key, scale, layer_id):
++        stream = torch.npu.current_stream(inputs["x"].device)
++        if self.stream is None:
++            self.stream = stream
++            return compute(**inputs)
++        if self.stream != stream:
++            return compute(**inputs)
++        signature = tuple((v.shape, v.stride(), v.dtype, v.device) for v in inputs.values())
++        kv = tuple((v.data_ptr(), v.shape, v.stride(), v.dtype) for v in (key, scale))
++        if self.graph is not None and (self.signature != signature or self.kv != kv):
++            return compute(**inputs)
++        if self.graph is None:
++            self.values = {name: torch.empty_like(v, memory_format=torch.contiguous_format)
++                           for name, v in inputs.items()}
++        for name, v in inputs.items():
++            self.values[name].copy_(v)
++        if self.graph is None:
++            side = torch.npu.Stream(device=inputs["x"].device)
++            side.wait_stream(stream)
++            graph = torch.npu.NPUGraph()
++            with torch.npu.graph(graph, stream=side, auto_dispatch_capture=True):
++                output = compute(**self.values)
++            stream.wait_stream(side)
++            self.graph, self.output, self.signature, self.kv = graph, output, signature, kv
++            self.cache_refs = key, scale
++        self.graph.replay()
++        if self.checks < 2:
++            if not torch.equal(self.output, compute(**inputs)):
++                raise RuntimeError(f"Sparse index graph differs from eager at layer {layer_id}")
++            self.checks += 1
++            log.info("Verified sparse index graph layer %d sample %d", layer_id, self.checks)
++        return self.output

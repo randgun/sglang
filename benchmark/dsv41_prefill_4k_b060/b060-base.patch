@@ -1,0 +1,3095 @@
+diff --git a/python/sglang/srt/arg_groups/deepseek_v4_hook.py b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+index eaab3fe7a5d45a70eb1db425f856b40178d5a5e9..d68313b65cdaf0838d8f44cd6fd5bd15072e3eee 100644
+--- a/python/sglang/srt/arg_groups/deepseek_v4_hook.py
++++ b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+@@ -347,10 +347,11 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
+     if cfg.enable_encoder_swa_bounded_replay:
+         incompatible = (
+             (
+-                "hardware other than CUDA or gfx950",
++                "hardware other than CUDA, gfx950 or NPU",
+                 not (
+                     get_platform().is_cuda
+                     or (get_platform().is_hip and is_gfx95_supported())
++                    or get_platform().is_npu
+                 ),
+             ),
+             (
+@@ -457,7 +458,11 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
+                 cfg.attn_dp_size == cfg.tp_size
+                 and cfg.attn_cp_size == 1
+                 and (
+-                    (get_platform().is_hip and cfg.moe_a2a_backend == "none")
++                    (
++                        get_platform().is_npu
++                        and cfg.moe_a2a_backend in ("none", "deepep", "ascend_ops")
++                    )
++                    or (get_platform().is_hip and cfg.moe_a2a_backend == "none")
+                     or (
+                         get_platform().is_cuda
+                         and cfg.moe_a2a_backend in ("none", "megamoe")
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
+index 1905fe968a152e1df4b83a0797ee76f891947018..69ea3275358f71d0f0170c17d4163e885e895916 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
+@@ -712,7 +712,9 @@ class AscendAttnBackend(AttentionBackend):
+                 ][:, :: self.page_size]
+                 // self.page_size
+             )
+-            if self.is_hybrid_swa:
++            # Encoder replay keeps SWA in the request window, so the paged
++            # full-to-SWA mapping does not exist.
++            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                 self.forward_metadata.block_tables_swa = (
+                     (
+                         self.full_to_swa_index_mapping[
+@@ -1302,7 +1304,7 @@ class AscendAttnBackend(AttentionBackend):
+             max_len = attention_kv_lens_cpu.max().item()
+             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
+
+-            if self.is_hybrid_swa:
++            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                 full_page_locs = self.req_to_token[
+                     req_pool_indices[:bs],
+                     0 : max_len : self.page_size,
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+index b6d1ec524cc87d35efde199f4e4816fb4736ecc5..62ccff730a0c54769b76e2c27806180cba961463 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+@@ -5,6 +5,7 @@ import functools
+ import logging
+ import math
+ from contextlib import contextmanager
++from copy import copy
+ from types import SimpleNamespace
+ from typing import TYPE_CHECKING, Optional
+
+@@ -15,6 +16,9 @@ from sgl_kernel_npu.operators import attention as npu_attention_ops
+ from sgl_kernel_npu.operators import indexer as npu_indexer_ops
+ from sgl_kernel_npu.operators import mem_cache as npu_cache_ops
+
++from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
++    late_layer_tail_layout,
++)
+ from sglang.srt.environ import envs
+ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+     AscendAttnBackend,
+@@ -25,7 +29,22 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
+     Dsv4PrefillGraphMetadata,
+ )
+ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
++from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
++    NPURequestWindowController,
++)
++from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
++    RingPageTableCache,
++    ring_req_positions,
++    ring_row_loc,
++)
+ from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
++from sglang.srt.layers.attention.deepseek_v4_backend import (
++    SWA_WINDOW,
++    LateLayerTail,
++    _tail_rows,
++    late_layer_num_tokens,
++    late_layer_whole_extend,
++)
+ from sglang.srt.layers.cp.base import get_cp_strategy
+ from sglang.srt.layers.cp.utils import cp_materialize_global_token_order
+ from sglang.srt.model_executor.cuda_graph_config import (
+@@ -36,7 +55,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
+ from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
+ from sglang.srt.model_executor.forward_context import get_attn_backend
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+-from sglang.srt.runtime_context import get_parallel
++from sglang.srt.runtime_context import get_exec, get_parallel
+ from sglang.srt.speculative.ragged_verify import (
+     RaggedVerifyMode,
+     read_ragged_verify_mode,
+@@ -1331,9 +1350,10 @@ class LowRatioCompressAscendBackendMixin:
+     # The prefill-graph contract is CUDA-only; ``_low_ratio_sources_break``
+     # short-circuits on ``is_in_breakable_cuda_graph()`` before this attr is read.
+     low_ratio_prefill_graph = False
+-    # Read by ``_low_ratio_compress`` below; still unset on NPU because the
+-    # replay-tail path that writes it is CUDA-only, so it stays None.
++    # Set by write_tail_source_kv; forward_low_ratio_sources skips the
++    # compressor for this layer inside the tail.
+     tail_source_kv_layer_id: Optional[int] = None
++    request_window_controller = None
+
+     def forward_low_ratio_sources(
+         self,
+@@ -1366,7 +1386,7 @@ class LowRatioCompressAscendBackendMixin:
+             )
+             return
+
+-        query_tokens = self._dsv41_a3_query_tokens(forward_batch)
++        query_tokens = self._dsv41_query_row_count(forward_batch)
+         if query_tokens is not None:
+             # TP-only padding is not an extra query in the last request. Keep
+             # compressor, indexer Q and candidate rows on the same TND geometry.
+@@ -1398,7 +1418,7 @@ class LowRatioCompressAscendBackendMixin:
+                 target_rows = min(
+                     forward_batch.positions.numel(), forward_batch.out_cache_loc.numel()
+                 )
+-                query_tokens = self._dsv41_a3_query_tokens(forward_batch)
++                query_tokens = self._dsv41_query_row_count(forward_batch)
+                 if query_tokens is not None:
+                     target_rows = min(target_rows, query_tokens)
+                 if x_global.shape[0] < target_rows:
+@@ -1421,6 +1441,26 @@ class LowRatioCompressAscendBackendMixin:
+                 layer, None, x, q_lora, positions, forward_batch, store_index_k=False
+             )
+
++    def write_tail_source_kv(self, *, layer, x, positions, forward_batch) -> None:
++        """Write the tail source layer's compressed KV and index K on the full
++        extend; NPU's index step owns the K store CUDA does in compress."""
++        if layer.compress_ratio not in (1, 2) or layer.compressor is None:
++            raise RuntimeError(
++                "decoder SWA bounded replay needs a ratio-1/2 source layer with "
++                f"a compressor, got layer {layer.layer_id}"
++            )
++        query_tokens = self._dsv41_query_row_count(forward_batch)
++        if query_tokens is not None:
++            # Keep the full-extend source pass on the logical TND rows, like
++            # the normal low-ratio source path; the tail may include padding.
++            x = x[:query_tokens]
++            positions = positions[:query_tokens]
++        if x.shape[0] > 0:
++            latent = self._low_ratio_compress(layer, x, positions, forward_batch)
++            if layer.indexer is not None and layer.indexer.owns_k:
++                self._dsv41_index_k_store(layer, latent)
++        self.tail_source_kv_layer_id = layer.layer_id
++
+     def _low_ratio_compress(self, layer, x, pos, forward_batch):
+         """Project, normalize and RoPE one ratio-1/2 compressed latent, then
+         write it into the ratio's compressed pool. Returns the pre-RoPE latent
+@@ -1537,6 +1577,11 @@ class LowRatioCompressAscendBackendMixin:
+         pool shared by QLI and QSLI.
+         """
+         if latent is None:
++            if layer.layer_id == self.tail_source_kv_layer_id:
++                # write_tail_source_kv already stored every row's K.
++                return
++            # NPU always folds encoder replay, so None latent means the caller
++            # skipped the compressor without a source pass.
+             raise RuntimeError(
+                 "DeepSeek-V4.1 index K needs the compressor latent, but the "
+                 f"compressor did not run for layer {layer.layer_id}."
+@@ -2065,6 +2110,25 @@ class LowRatioCompressAscendBackendMixin:
+         topk = int(self._dsv4_sliding_window_size)
+         indices = getattr(fm, "dsv41_win_sparse_indices", None)
+         lengths = getattr(fm, "dsv41_win_topk_length", None)
++        layout = getattr(fm, "request_window_layout", None)
++        if layout is not None:
++            # Layout indices address staged workspace rows, independently of
++            # the tokens' absolute positions in their request.
++            assert indices is not None and lengths is not None, (
++                "request-window layout must bind its sparse indices and lengths"
++            )
++            # MLP-sync padding leaves positions longer than the staged rows.
++            t = int(layout.indices.shape[0])
++            live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
++            if live_rows is not None:
++                lengths.copy_(
++                    torch.where(
++                        live_rows.reshape(-1, 1),
++                        lengths,
++                        torch.zeros_like(lengths),
++                    )
++                )
++            return indices, lengths
+         if indices is None or indices.shape[0] != t:
+             indices = torch.empty(
+                 (t, 1, topk), dtype=torch.int32, device=positions.device
+@@ -2074,12 +2138,20 @@ class LowRatioCompressAscendBackendMixin:
+             setattr(fm, "dsv41_win_topk_length", lengths)
+         offsets = torch.arange(topk, dtype=positions.dtype, device=positions.device)
+         valid_len = torch.clamp(positions + 1, max=topk)
++        window_start = positions - valid_len + 1
++        floor = getattr(fm, "dsv41_win_floor", None)
++        if floor is not None and floor.numel() == t:
++            # Bounded replay: rows older than one window back have no late-layer
++            # SWA KV, so the window is floored at seq_len - SWA_WINDOW.
++            window_start = torch.maximum(
++                window_start, floor.reshape(-1).to(window_start.dtype)
++            )
++            valid_len = torch.clamp(positions - window_start + 1, min=0)
+         # Dead rows (batch padding / idle slots): see _dsv41_live_row_mask; the
+         # final-length mirror tells an idle dummy verify window from a live one.
+         live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
+         if live_rows is not None:
+             valid_len = torch.where(live_rows, valid_len, torch.zeros_like(valid_len))
+-        window_start = positions - valid_len + 1
+         ids = window_start.unsqueeze(1) + offsets.unsqueeze(0)
+         valid = offsets.unsqueeze(0) < valid_len.unsqueeze(1)
+         ids = torch.where(valid, ids, ids.new_full((), -1))
+@@ -2091,6 +2163,9 @@ class LowRatioCompressAscendBackendMixin:
+         """Per-query valid compressed top-k length, ``min((p+1)//ratio, index_topk)``."""
+         fm = self.forward_metadata
+         positions = forward_batch.positions.reshape(-1)
++        rows = self._dsv41_query_row_count(forward_batch)
++        if rows is not None:
++            positions = positions[:rows]
+         t = int(positions.numel())
+         buf = getattr(fm, f"dsv41_cmp_topk_length_c{ratio}", None)
+         if buf is None or buf.shape[0] != t:
+@@ -2164,21 +2239,28 @@ class LowRatioCompressAscendBackendMixin:
+             out[key] = metadata
+         return out
+
+-    def _dsv41_a3_query_tokens(self, forward_batch) -> int | None:
++    def _dsv41_query_row_count(self, forward_batch) -> int | None:
++        """Operator query rows; None keeps the full input, including padding."""
+         mode = getattr(forward_batch, "forward_mode", None)
+-        if is_npu_arch35() or mode is None:
++        if mode is None:
+             return None
+-        local_lens = getattr(self.forward_metadata, "dsv41_cp_kv_lens", None)
+-        if local_lens is not None:
+-            return local_lens.numel()
+-        if mode.is_target_verify():
++        is_a5 = is_npu_arch35()
++        if not is_a5:
++            local_lens = getattr(self.forward_metadata, "dsv41_cp_kv_lens", None)
++            if local_lens is not None:
++                return local_lens.numel()
++        if not is_a5 and mode.is_target_verify():
+             # Fixed-width verify may be graph-captured: use host geometry.
+             width = int(forward_batch.spec_info.draft_token_num)
+             return int(forward_batch.batch_size) * width
+         if mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+-            # Eager prefill: packed TND rows must end at cu_q[-1], even when
+-            # MLP sync padded the token axis for attention TP.
+-            return int(self.forward_metadata.actual_seq_lengths_q_pa_cpu[-1])
++            if not is_a5:
++                # Eager prefill: packed TND rows must end at cu_q[-1], even when
++                # MLP sync padded the token axis for attention TP.
++                return int(self.forward_metadata.actual_seq_lengths_q_pa_cpu[-1])
++            layout = getattr(self.forward_metadata, "request_window_layout", None)
++            if layout is not None:
++                return int(layout.pos.numel())
+         return None
+
+     def _dsv41_a3_kv_lengths(self, forward_batch, *, metadata=None):
+@@ -2199,9 +2281,16 @@ class LowRatioCompressAscendBackendMixin:
+         # compressed prefix from lengths, masks and the unfinished C2 pair.
+         seq_lens = self._dsv41_a3_kv_lengths(forward_batch, metadata=metadata)
+         fm = self.forward_metadata if metadata is None else metadata
++        # Window positions are relative to the staged span; the compressed
++        # side still addresses the full sequence.
++        ori_lens = getattr(fm, "dsv41_window_kv_lens", None)
++        if ori_lens is not None:
++            ori_lens = ori_lens.to(device=seq_lens.device, dtype=torch.int32)
++        else:
++            ori_lens = seq_lens
+         return dict(
+             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
+-            seqused_ori_kv=seq_lens,
++            seqused_ori_kv=ori_lens,
+             seqused_cmp_kv=seq_lens // ratio if ratio else None,
+             cmp_residual_kv=seq_lens % ratio if ratio > 1 else None,
+             cmp_ratio=ratio or 1,
+@@ -2246,7 +2335,7 @@ class LowRatioCompressAscendBackendMixin:
+                 f"available: {list(fm.kernel_metadata.keys())}."
+             )
+         if not is_npu_arch35():
+-            query_tokens = self._dsv41_a3_query_tokens(forward_batch)
++            query_tokens = self._dsv41_query_row_count(forward_batch)
+             attention_q = q if query_tokens is None else q[:query_tokens]
+             kwargs = self._dsv41_a3_attention_kwargs(forward_batch, compress_ratio)
+             if compress_ratio:
+@@ -2282,6 +2371,8 @@ class LowRatioCompressAscendBackendMixin:
+                 )
+             return attn_out
+         # The metadata pass owns A5's explicit window geometry.
++        query_tokens = self._dsv41_query_row_count(forward_batch)
++        attention_q = q if query_tokens is None else q[:query_tokens]
+         win_indices = fm.dsv41_win_sparse_indices
+         win_lengths = fm.dsv41_win_topk_length
+         attn_kwargs = dict(
+@@ -2313,6 +2404,8 @@ class LowRatioCompressAscendBackendMixin:
+                     f"c{compress_ratio}_topk_indices; the indexer source layer "
+                     "must run before this layer."
+                 )
++            if query_tokens is not None:
++                topk = topk[:query_tokens]
+             # Reserved by the operator; derived so the value stays live.
+             kv_lens = getattr(fm, "dsv41_cp_kv_lens", None)
+             if kv_lens is None:
+@@ -2334,11 +2427,15 @@ class LowRatioCompressAscendBackendMixin:
+             )
+         # The DSL attention is caller-allocated: pass the output and the
+         # (unused, empty) softmax-lse tensors explicitly.
+-        attn_out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+-        lse = torch.empty((0,), dtype=torch.float32, device=q.device)
++        attn_out = torch.empty(
++            attention_q.shape, dtype=torch.bfloat16, device=attention_q.device
++        )
++        lse = torch.empty((0,), dtype=torch.float32, device=attention_q.device)
+         _ds41_ops().mixed_quant_sparse_flash_mla_dsl(
+-            q, out=attn_out, lse=lse, **attn_kwargs
++            attention_q, out=attn_out, lse=lse, **attn_kwargs
+         )
++        if attn_out.shape[0] < q.shape[0]:
++            attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
+         return attn_out
+
+     # ---- V4.1 metadata assembly ------------------------------------------------
+@@ -2391,25 +2488,29 @@ class LowRatioCompressAscendBackendMixin:
+             for ratio in ratios:
+                 self._build_dsv41_ratio_metadata(forward_batch, ratio)
+
+-    @staticmethod
+     def _dsv41_ratio_row_values(
++        self,
+         positions: torch.Tensor,
+         out_loc: torch.Tensor,
+         ratio: int,
+         page_size: int,
+         row_live: Optional[torch.Tensor] = None,
++        write_rows: Optional[torch.Tensor] = None,
+     ):
+-        """Shared eager/replay row selection for one low ratio.
+-
+-        Returns ``(keep, pos_values, slot_values)`` over the flat token rows:
+-        ``keep`` marks rows closing a ``ratio``-token group with a real slot
+-        (slots below one page are the reserved dummy page), ``pos_values`` the
+-        group-start position ``(position // ratio) * ratio``, ``slot_values``
+-        the compressed slot ``full_loc // ratio``. ``row_live`` optionally drops
+-        padding rows. Callers compact (ratio > 1) or mask in place (ratio == 1,
+-        whose row order must not shift), so eager and every replay variant
+-        share one formula.
+-        """
++        """Select compressed rows, aligned group starts and cache slots.
++        Keep compressor order while write_rows filters writes for folded replay."""
++        if write_rows is not None and ratio > 1:
++            keep = (positions % ratio) == (ratio - 1)
++            writable = (out_loc >= page_size) & write_rows
++            if row_live is not None:
++                keep = keep & (row_live > 0)
++                writable = writable & (row_live > 0)
++            slot_values = torch.where(
++                writable,
++                out_loc // ratio,
++                torch.full_like(out_loc, self._DSV41_SLOT_SKIP),
++            )
++            return keep, (positions // ratio) * ratio, slot_values
+         keep = ((positions % ratio) == (ratio - 1)) & (out_loc >= page_size)
+         if row_live is not None:
+             keep = keep & (row_live > 0)
+@@ -2424,7 +2525,7 @@ class LowRatioCompressAscendBackendMixin:
+         device = forward_batch.positions.device
+         positions = forward_batch.positions.reshape(-1).to(torch.int64)
+         out_loc = forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
+-        query_tokens = self._dsv41_a3_query_tokens(forward_batch)
++        query_tokens = self._dsv41_query_row_count(forward_batch)
+         is_a3_verify = (
+             query_tokens is not None and forward_batch.forward_mode.is_target_verify()
+         )
+@@ -2436,6 +2537,19 @@ class LowRatioCompressAscendBackendMixin:
+         if query_tokens is not None:
+             n = min(n, query_tokens)
+         positions, out_loc = positions[:n], out_loc[:n]
++        fold_rows = getattr(forward_batch, "encoder_swa_compress_rows", None)
++        write_rows = None
++        if fold_rows is not None:
++            if ratio == 1:
++                # Ratio 1 is per-row: zeroing the replay rows keeps its row
++                # order and masks the write below.
++                out_loc = torch.zeros_like(out_loc).index_copy_(
++                    0, fold_rows, out_loc[fold_rows]
++                )
++            else:
++                write_rows = torch.zeros(n, dtype=torch.bool, device=device)
++                if fold_rows.numel():
++                    write_rows[fold_rows.to(device=device, dtype=torch.int64)] = True
+         bs = int(forward_batch.batch_size)
+         if is_a3_verify:
+             # A3 verification uses fixed-width blocks. Keep ghost request rows
+@@ -2447,7 +2561,11 @@ class LowRatioCompressAscendBackendMixin:
+             valid = (req < bs) & (rows % width < fm.seqused[safe_req])
+             out_loc = torch.where(valid, out_loc, torch.zeros_like(out_loc))
+         keep, pos_values, slot_values = self._dsv41_ratio_row_values(
+-            positions, out_loc, ratio, int(self.page_size)
++            positions,
++            out_loc,
++            ratio,
++            int(self.page_size),
++            write_rows=write_rows,
+         )
+         if ratio == 1:
+             # Ratio 1 has no fused compressor: row i is token i, so mask in
+@@ -2871,6 +2989,7 @@ class DeepseekV4AscendAttnBackend(
+     CompressorAscendBackendMixin,
+     LowRatioCompressAscendBackendMixin,
+ ):
++    _window_in_graph = False
+     _DSV4_CP_LOCAL_FIELDS = (
+         "actual_seq_lengths_q",
+         "actual_seq_lengths_q_pa",
+@@ -2992,6 +3111,36 @@ class DeepseekV4AscendAttnBackend(
+         if getattr(model_runner, "is_draft_worker", False):
+             self._validate_draft_window_rows()
+         self._dsv4_graph_tokens_per_req = int(model_runner.decode_num_tokens_per_req())
++        # Draft workers run their own extend path; only the target trims late layers.
++        self.enable_decoder_swa_bounded_replay: bool = (
++            get_exec().features.enable_decoder_swa_bounded_replay
++            and not self.is_draft_worker
++        )
++        # Tail metadata for the current extend; the model switches onto it at
++        # late_layer_start and restores the full metadata in exit_late_layer_tail.
++        self.tail_forward_metadata: Optional[ForwardMetadata] = None
++        self.tail_source_kv_layer_id: Optional[int] = None
++        # Encoder SWA bounded replay keeps SWA in a per-request row window; the
++        # pool creates one only when the feature is resolved on.
++        self.request_window = self.token_to_kv_pool.request_window
++        self.enable_encoder_swa_bounded_replay = (
++            self.request_window is not None and not self.is_draft_worker
++        )
++        # The shared worker folds the replay rows into the extend; the row
++        # window then rebuilds the SWA window in one forward.
++        self.folds_encoder_swa_replay = self.enable_encoder_swa_bounded_replay
++        self.request_window_controller = (
++            NPURequestWindowController(
++                window=self.request_window,
++                page_size=self.page_size,
++                sliding_window=self._dsv4_sliding_window_size,
++                device=self.device,
++                graph_metadata=lambda: self.graph_metadata,
++                graph_tokens_per_req=self._dsv4_graph_tokens_per_req,
++            )
++            if self.request_window is not None
++            else None
++        )
+         self._dsv4_state_pools_by_ratio = {
+             pool.ratio: pool
+             for pool in self.token_to_kv_pool.compress_state_pools
+@@ -3000,7 +3149,8 @@ class DeepseekV4AscendAttnBackend(
+         # High-water mark of written page-table columns per shared graph
+         # buffer; see _copy_page_table_into_graph.
+         self._graph_table_high_water: dict[str, int] = {}
+-
++        # Draft-ring page table reused across steps.
++        self._draft_page_tables = RingPageTableCache()
+         # The prefill graph records compressor / indexer kernels, so their
+         # metadata must live in stable, capacity-sized buffers.  See
+         # dsv4_prefill_graph.py for the refresh contract.
+@@ -3128,7 +3278,9 @@ class DeepseekV4AscendAttnBackend(
+             )
+
+         ori_sparse_indices, ori_topk_length = self._build_dspark_sparse_metadata(
+-            seq_lens=forward_batch.seq_lens, block_size=block_size
++            seq_lens=forward_batch.seq_lens,
++            block_size=block_size,
++            req_pool_indices=forward_batch.req_pool_indices,
+         )
+         # The query is padded to an attn_tp multiple (prepare_mlp_sync_batch),
+         # but seq_lens is not, so pad the tail with -1/0 to match.
+@@ -3156,9 +3308,74 @@ class DeepseekV4AscendAttnBackend(
+         # adapter maps explicit A5 sparse attention to the released -1/-1 ABI.
+         fm.ori_win_left = self._dsv4_sliding_window_size + block_size - 1
+         fm.ori_win_right = 0
++        if self._draft_swa_ring_size is not None:
++            # Both generations index the draft ring through this per-request
++            # table; the default table targets the full paged pool.
++            fm.swa_page_table = self._draft_ring_page_table(
++                req_pool_indices=forward_batch.req_pool_indices,
++                logical_pages=self._draft_logical_pages(
++                    forward_batch.seq_lens_cpu,
++                    block_size,
++                    seq_lens=forward_batch.seq_lens,
++                ),
++            )
++
++    @property
++    def _draft_swa_ring_size(self) -> Optional[int]:
++        return getattr(self.token_to_kv_pool, "swa_req_ring_size", None)
++
++    def _seed_draft_graph_page_table(self, bs, tokens_per_req) -> None:
++        if not self._is_dspark_draft_worker:
++            return
++        if self._draft_swa_ring_size is None:
++            return
++        # Seed through the same per-request ring table the replay refreshes, so
++        # capture and replay share one addressing path.
++        table = self._draft_ring_page_table(
++            req_pool_indices=torch.arange(bs, device=self.device),
++            logical_pages=self._draft_logical_pages(None, tokens_per_req),
++        )
++        self._copy_page_table_into_graph("swa_page_table", table)
++
++    def _draft_logical_pages(
++        self,
++        seq_lens_cpu,
++        block_size: int,
++        *,
++        seq_lens: Optional[torch.Tensor] = None,
++    ) -> int:
++        """Logical page-table width of the draft ring; host lengths first."""
++        max_seq = 0
++        if seq_lens_cpu is not None:
++            if torch.is_tensor(seq_lens_cpu):
++                max_seq = int(seq_lens_cpu.max()) if seq_lens_cpu.numel() else 0
++            else:
++                values = list(seq_lens_cpu)
++                max_seq = max(values) if values else 0
++        if max_seq <= 0 and seq_lens is not None and seq_lens.numel():
++            # No host mirror; the device read is what this path did before.
++            max_seq = int(seq_lens.max())
++        max_seq = max(1, max_seq)
++        # The scan bound already carries the whole draft block, and the captured
++        # graph table holds exactly ceil((max_context + draft) / page) pages.
++        return max(1, -(-(max_seq + block_size) // self.page_size))
++
++    def _draft_ring_page_table(self, *, req_pool_indices, logical_pages):
++        ring = self._draft_swa_ring_size
++        if ring is None:
++            return None
++        return self._draft_page_tables.table(
++            req_pool_indices=req_pool_indices,
++            ring_pages=ring // self.page_size,
++            logical_pages=logical_pages,
++        )
+
+     def _build_dspark_sparse_metadata(
+-        self, *, seq_lens: torch.Tensor, block_size: int
++        self,
++        *,
++        seq_lens: torch.Tensor,
++        block_size: int,
++        req_pool_indices: Optional[torch.Tensor] = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """Return [bs * block_size, K] logical KV positions and row lengths.
+
+@@ -3171,10 +3388,25 @@ class DeepseekV4AscendAttnBackend(
+         swa_window = self._dsv4_sliding_window_size
+         width = _dspark_sparse_width(swa_window, block_size)
+         context_lens = seq_lens.clamp(max=swa_window)
++        start = seq_lens - context_lens
++        if req_pool_indices is not None:
++            # The draft ring is empty below swa_valid_from; the window must not
++            # reach past it. PD passes the prefill's mark as request-row state.
++            valid_from = getattr(self.token_to_kv_pool, "swa_valid_from", None)
++            if valid_from is not None:
++                start = torch.maximum(
++                    start.to(torch.int64),
++                    valid_from.index_select(
++                        0, req_pool_indices.reshape(-1).to(torch.int64)
++                    ),
++                ).to(torch.int32)
++                # A stale PD mark can exceed the committed length; keep the
++                # block addressable instead of indexing with a negative length.
++                context_lens = (seq_lens.to(torch.int32) - start).clamp(min=0)
+
+         positions = torch.full((bs, width), -1, dtype=torch.int32, device=device)
+         window_col = torch.arange(swa_window, dtype=torch.int32, device=device)
+-        window_pos = (seq_lens - context_lens).unsqueeze(1) + window_col
++        window_pos = start.unsqueeze(1) + window_col
+         window_valid = window_col.unsqueeze(0) < context_lens.unsqueeze(1)
+         positions[:, :swa_window] = torch.where(window_valid, window_pos, -1)
+
+@@ -3380,8 +3612,18 @@ class DeepseekV4AscendAttnBackend(
+
+         # -1 = invalid-page sentinel; full max_pages width keeps the replay
+         # in-place copy shape-aligned across seq lengths.
++        swa_max_pages = max_pages
++        window = getattr(self, "request_window", None)
++        if window is not None and not window.segmented:
++            swa_max_pages = max(
++                max_pages,
++                -(
++                    -(max_bs * self._dsv4_sliding_window_size + max_num_tokens)
++                    // self.page_size
++                ),
++            )
+         self.graph_metadata["swa_page_table"] = torch.full(
+-            (max_bs, max_pages), -1, dtype=torch.int32, device=device
++            (max_bs, swa_max_pages), -1, dtype=torch.int32, device=device
+         )
+
+         if self._dsv4_has_c4:
+@@ -3498,6 +3740,29 @@ class DeepseekV4AscendAttnBackend(
+             in_capture=in_capture,
+         )
+
++    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
++        """Record the window layout and its kernel metadata in the graph."""
++        controller = self.request_window_controller
++        layout = getattr(self.forward_metadata, "request_window_layout", None)
++        if controller is None or layout is None:
++            return
++        if not is_npu_arch35():
++            # A3 metadata is an AICPU op; keep it out of graph capture.
++            return
++        mode = forward_batch.forward_mode
++        if not (mode.is_decode() or mode.is_target_verify()):
++            return
++        controller.refresh_graph_in_graph(layout, forward_batch)
++        ctx = SimpleNamespace(
++            fm=self.forward_metadata,
++            forward_batch=forward_batch,
++            bs=int(forward_batch.batch_size),
++            graph_mode=mode,
++        )
++        self._refresh_graph_kernel_metadata(ctx)
++        if torch.npu.is_current_stream_capturing():
++            self._window_in_graph = True
++
+     def _init_dsv4_graph_metadata(
+         self,
+         *,
+@@ -3549,6 +3814,7 @@ class DeepseekV4AscendAttnBackend(
+
+         metadata.swa_page_table = self.graph_metadata["swa_page_table"][:bs, :]
+         metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
++        self._seed_draft_graph_page_table(bs, tokens_per_req)
+         metadata.dsv4_max_input_capacity = tokens_per_req
+         # C2 addresses a bank per request; C4/C128 use explicit token locations.
+         metadata.dsv4_cycle_state_block_table = (
+@@ -3635,6 +3901,11 @@ class DeepseekV4AscendAttnBackend(
+                 metadata, bs, tokens_per_req, device, forward_batch=forward_batch
+             )
+
++        # Bind the request-window layout after _init_dsv41_graph_metadata,
++        # which allocates its window buffers and would otherwise overwrite it.
++        if self.request_window_controller is not None:
++            self.request_window_controller.init_graph_metadata(metadata, forward_batch)
++
+         metadata.ori_sparse_indices = None
+         metadata.ori_topk_length = None
+         metadata.ori_mask_mode = 4
+@@ -3974,6 +4245,8 @@ class DeepseekV4AscendAttnBackend(
+                 ) > int(ctx.tokens_per_bs)
+                 mask = per_req.repeat_interleave(int(ctx.tokens_per_bs))
+             else:
++                # Seq-len liveness, distinct from the window's slot mask; keep
++                # both until the combined semantics are validated on hardware.
+                 mask = ctx.live_seq_lens_cpu[: ctx.bs].to(torch.int64) > 0
+             mask_buf.copy_(mask.to(mask_buf.dtype))
+         fm.actual_seq_lengths_kv.copy_(attn_seq_lens.clamp(min=1))
+@@ -4190,6 +4463,19 @@ class DeepseekV4AscendAttnBackend(
+
+     def _refresh_graph_swa_metadata_direct(self, ctx) -> None:
+         fm = ctx.fm
++        layout = getattr(fm, "request_window_layout", None)
++        if layout is not None:
++            # fm.swa_loc aliases layout.write_loc, refreshed in place; the
++            # window page table is fixed per bucket and bound at capture.
++            return
++        ring = self._draft_swa_ring_size
++        if ring is not None:
++            req, positions = ring_req_positions(
++                ctx.forward_batch.req_pool_indices, ctx.forward_batch.positions
++            )
++            self._copy_1d_with_zero_tail(fm.swa_loc, ring_row_loc(req, positions, ring))
++            # The ring page table is refreshed with the draft sparse indices.
++            return
+         swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+             ctx.forward_batch.out_cache_loc
+         ).to(torch.int64)
+@@ -4239,6 +4525,7 @@ class DeepseekV4AscendAttnBackend(
+         src, src_len = self._build_dspark_sparse_metadata(
+             seq_lens=ctx.live_seq_lens[: ctx.raw_bs],
+             block_size=ctx.tokens_per_bs,
++            req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
+         )
+         src = src.unsqueeze(1)
+         if (
+@@ -4259,6 +4546,15 @@ class DeepseekV4AscendAttnBackend(
+         topk_dst.zero_()
+         topk_dst[: src_len.shape[0], 0].copy_(src_len)
+
++        if self._draft_swa_ring_size is not None:
++            table = self._draft_ring_page_table(
++                req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
++                logical_pages=self._draft_logical_pages(
++                    ctx.live_seq_lens_cpu[: ctx.raw_bs], ctx.tokens_per_bs
++                ),
++            )
++            self._copy_page_table_into_graph("swa_page_table", table)
++
+     def _refresh_graph_kernel_metadata(self, ctx) -> None:
+         fm = ctx.fm
+         if self._dsv4_has_low_ratio:
+@@ -4330,7 +4626,7 @@ class DeepseekV4AscendAttnBackend(
+                 metadata.block_tables.shape[1],
+             )
+
+-        if self.is_hybrid_swa:
++        if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+             full_page_locs = self.req_to_token[
+                 req_pool_indices[:bs],
+                 0 : max_len : self.page_size,
+@@ -4357,6 +4653,16 @@ class DeepseekV4AscendAttnBackend(
+         # Shared: request bank + sequence lengths/masks (both generations).
+         self._refresh_cycle_state_block_table(ctx)
+         self._refresh_graph_seq_metadata(ctx)
++        window_layout = getattr(ctx.fm, "request_window_layout", None)
++        if (
++            window_layout is not None
++            and not self._window_in_graph
++            and self.request_window_controller is not None
++        ):
++            # Eager fallback for capture paths without the in-graph hook.
++            self.request_window_controller.refresh_graph_in_graph(
++                window_layout, ctx.forward_batch
++            )
+
+         # Generation page tables.
+         self._refresh_v4_compress_page_tables(ctx)
+@@ -4374,11 +4680,230 @@ class DeepseekV4AscendAttnBackend(
+         self._refresh_graph_explicit_state_block_tables(ctx)
+         self._refresh_graph_swa_metadata_direct(ctx)
+         self._refresh_graph_dspark_sparse_metadata(ctx)
+-        self._refresh_graph_kernel_metadata(ctx)
++        if window_layout is None or not self._window_in_graph:
++            self._refresh_graph_kernel_metadata(ctx)
+
+         self.forward_metadata = ctx.fm
+
+     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
++        self.forward_metadata = self._build_npu_forward_metadata(forward_batch)
++        self.tail_forward_metadata = (
++            self._build_late_layer_tail_metadata(forward_batch)
++            if self.enable_decoder_swa_bounded_replay
++            and forward_batch.forward_mode.is_extend_without_speculative()
++            else None
++        )
++        # Building the tail metadata activates its request-window layout as a
++        # side effect; rebind the full one before any layer's SWA prewrite.
++        self._activate_request_window()
++
++    @staticmethod
++    def _tail_forward_batch_view(
++        forward_batch: ForwardBatch,
++        *,
++        positions: torch.Tensor,
++        out_cache_loc: torch.Tensor,
++        tail_lens_cpu: list[int],
++        tail_start_lens: list[int],
++    ) -> ForwardBatch:
++        view = copy(forward_batch)
++        view.positions = positions
++        view.out_cache_loc = out_cache_loc
++        view.extend_seq_lens = torch.tensor(
++            tail_lens_cpu, dtype=torch.int32, device=positions.device
++        )
++        view.extend_seq_lens_cpu = list(tail_lens_cpu)
++        view.extend_prefix_lens = torch.tensor(
++            tail_start_lens, dtype=torch.int64, device=positions.device
++        )
++        view.extend_prefix_lens_cpu = list(tail_start_lens)
++        return view
++
++    def _build_late_layer_tail_metadata(
++        self, forward_batch: ForwardBatch
++    ) -> Optional[ForwardMetadata]:
++        if self._decoder_tail_needs_full_extend(forward_batch):
++            return None
++        extend_lens_cpu = forward_batch.extend_seq_lens_cpu
++        seq_lens_cpu = forward_batch.seq_lens_cpu
++        if extend_lens_cpu is None or seq_lens_cpu is None:
++            return None
++        if not isinstance(extend_lens_cpu, list):
++            extend_lens_cpu = extend_lens_cpu.tolist()
++        if not isinstance(seq_lens_cpu, list):
++            seq_lens_cpu = seq_lens_cpu.tolist()
++        assert self._dsv4_sliding_window_size == SWA_WINDOW, (
++            "decoder SWA bounded replay needs a 128-token sliding window, got "
++            f"{self._dsv4_sliding_window_size}"
++        )
++        device = forward_batch.out_cache_loc.device
++        token_indices, tail_lens_cpu, swa_replay_start = late_layer_tail_layout(
++            extend_lens_cpu=extend_lens_cpu,
++            seq_lens_cpu=seq_lens_cpu,
++            tail_len=SWA_WINDOW,
++            device=device,
++            whole_extend=late_layer_whole_extend(
++                forward_batch, dspark=self._is_dspark_algorithm
++            ),
++        )
++        row_floor = forward_batch.encoder_swa_row_floor
++        if row_floor is not None:
++            # Folded hits: a tail row never reads below its request's replay start.
++            swa_replay_start = torch.maximum(
++                swa_replay_start, row_floor[token_indices].to(swa_replay_start.dtype)
++            )
++        if sum(tail_lens_cpu) == 0:
++            return None
++        contiguous_start = (
++            extend_lens_cpu[0] - tail_lens_cpu[0] if len(extend_lens_cpu) == 1 else None
++        )
++
++        def tail_rows(t: torch.Tensor) -> torch.Tensor:
++            return _tail_rows(
++                t, token_indices=token_indices, contiguous_start=contiguous_start
++            )
++
++        positions = tail_rows(forward_batch.positions)
++        out_cache_loc = tail_rows(forward_batch.out_cache_loc)
++        tail_start_lens = [
++            seq_len - tail_len for seq_len, tail_len in zip(seq_lens_cpu, tail_lens_cpu)
++        ]
++        tail_view = self._tail_forward_batch_view(
++            forward_batch,
++            positions=positions,
++            out_cache_loc=out_cache_loc,
++            tail_lens_cpu=tail_lens_cpu,
++            tail_start_lens=tail_start_lens,
++        )
++        # Tail rows may read only from swa_replay_start (decoder + fold floor);
++        # without this floor the layout stages never-written ring rows.
++        tail_view.encoder_swa_row_floor = swa_replay_start
++        # Compress-row indices address the full folded extend; remap them onto
++        # the tail rows, or the ratio metadata gathers out of bounds.
++        tail_view.encoder_swa_compress_rows = self._tail_compress_rows(
++            forward_batch.encoder_swa_compress_rows,
++            token_indices,
++            num_rows=int(forward_batch.input_ids.shape[0]),
++        )
++        saved = self.forward_metadata
++        try:
++            tail_metadata = self._build_npu_forward_metadata(
++                tail_view, win_floor=swa_replay_start
++            )
++        finally:
++            self.forward_metadata = saved
++
++        # With encoder replay the target keeps SWA in the request window (the
++        # tail metadata carries its layout), so there is no paged mapping.
++        swa_out_cache_loc = (
++            self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc).to(
++                torch.int64
++            )
++            if self.token_to_kv_pool.full_to_swa_index_mapping is not None
++            else out_cache_loc
++        )
++        tail_metadata.late_layer_tail = LateLayerTail(
++            token_indices=token_indices,
++            positions=positions,
++            extend_seq_lens=tail_view.extend_seq_lens,
++            extend_seq_lens_cpu=tail_lens_cpu,
++            swa_out_cache_loc=swa_out_cache_loc,
++            contiguous_start=contiguous_start,
++        )
++        tail_metadata.full_out_cache_loc = out_cache_loc
++        return tail_metadata
++
++    @staticmethod
++    def _tail_compress_rows(compress_rows, token_indices, *, num_rows: int):
++        """Remap the extend's keep rows onto the tail's rows; both address the
++        folded extend, so its row count bounds the mask (no device max())."""
++        if compress_rows is None:
++            return None
++        rows = token_indices.to(torch.int64)
++        if rows.numel() == 0:
++            return rows
++        keep = compress_rows.to(torch.int64)
++        non_replay = torch.zeros(int(num_rows), dtype=torch.bool, device=rows.device)
++        if keep.numel():
++            non_replay[keep] = True
++        return torch.nonzero(non_replay[rows], as_tuple=False).flatten()
++
++    def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
++        if not self.enable_decoder_swa_bounded_replay:
++            return None
++        if self._decoder_tail_needs_full_extend(forward_batch):
++            # All rows run late here, but the DP row exchange still needs this
++            # rank's count so peers run the same collectives and size buffers.
++            return forward_batch.input_ids.shape[0]
++        return late_layer_num_tokens(
++            forward_batch,
++            dspark=self._is_dspark_algorithm,
++        )
++
++    def _decoder_tail_needs_full_extend(self, forward_batch: ForwardBatch) -> bool:
++        """Whether this extend must run the late layers over every row: A3
++        paged SWA cannot express the tail floor; A5 and window layouts can."""
++        if self.request_window is not None:
++            return False
++        if is_npu_arch35():
++            # A5 carries the floor into explicit window indices; A3 needs a
++            # relocated ORI page table, so it keeps the full-extend fallback.
++            return False
++        seq_lens_cpu = forward_batch.seq_lens_cpu
++        extend_lens_cpu = forward_batch.extend_seq_lens_cpu
++        if seq_lens_cpu is None or extend_lens_cpu is None:
++            return True
++        if torch.is_tensor(seq_lens_cpu):
++            seq_lens_cpu = seq_lens_cpu.tolist()
++        if torch.is_tensor(extend_lens_cpu):
++            extend_lens_cpu = extend_lens_cpu.tolist()
++        whole_extend = late_layer_whole_extend(
++            forward_batch, dspark=self._is_dspark_algorithm
++        )
++        for i, (seq_len, extend_len) in enumerate(zip(seq_lens_cpu, extend_lens_cpu)):
++            # Whole-extend rows were all computed by this forward, so only the
++            # rows before their replay start can be missing.
++            if whole_extend is not None and whole_extend[i]:
++                floor = max(0, int(seq_len) - int(extend_len) - SWA_WINDOW)
++            else:
++                floor = max(0, int(seq_len) - SWA_WINDOW)
++            if floor > 0:
++                return True
++        return False
++
++    def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> tuple:
++        tail_metadata = self.tail_forward_metadata
++        assert tail_metadata is not None, "no tail metadata for this forward"
++        tail = tail_metadata.late_layer_tail
++        assert tail is not None, "tail metadata carries no LateLayerTail"
++        assert tail_metadata.full_out_cache_loc is not None, (
++            "the NPU tail metadata needs the tail rows' full-pool write locations"
++        )
++        saved = (
++            self.forward_metadata,
++            forward_batch.positions,
++            forward_batch.out_cache_loc,
++        )
++        forward_batch.positions = tail.positions
++        forward_batch.out_cache_loc = tail_metadata.full_out_cache_loc
++        self.forward_metadata = tail_metadata
++        # Late-layer SWA prewrites must stage through the tail layout too.
++        self._activate_request_window()
++        return saved
++
++    def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
++        (
++            self.forward_metadata,
++            forward_batch.positions,
++            forward_batch.out_cache_loc,
++        ) = saved
++        self.tail_source_kv_layer_id = None
++        # The restored full metadata carries its own window layout.
++        self._activate_request_window()
++
++    def _build_npu_forward_metadata(
++        self, forward_batch: ForwardBatch, *, win_floor=None
++    ):
+         super().init_forward_metadata(forward_batch)
+         fm = self.forward_metadata
+
+@@ -4399,7 +4924,7 @@ class DeepseekV4AscendAttnBackend(
+             fm.actual_seq_lengths_q = None
+             fm.actual_seq_lengths_q_pa = None
+             fm.kernel_metadata = {}
+-            return
++            return fm
+
+         device = forward_batch.seq_lens.device
+         ragged_layout = self._dspark_ragged_verify_layout(forward_batch)
+@@ -4414,17 +4939,15 @@ class DeepseekV4AscendAttnBackend(
+                 seq_lens_cpu = torch.tensor(seq_lens_cpu, dtype=torch.int32)
+             else:
+                 seq_lens_cpu = seq_lens_cpu.int()
+-            actual_q = torch.cumsum(seq_lens_cpu, dim=0).int().to(device)
++            actual_q_cpu = torch.cumsum(seq_lens_cpu, dim=0).int()
++            actual_q = actual_q_cpu.to(device)
+             fm.actual_seq_lengths_q = actual_q
+             fm.actual_seq_lengths_q_pa = torch.cat(
+                 [torch.zeros(1, dtype=torch.int32, device=device), actual_q],
+                 dim=0,
+             )
+             fm.actual_seq_lengths_q_pa_cpu = torch.cat(
+-                [
+-                    torch.zeros(1, dtype=torch.int32),
+-                    torch.cumsum(seq_lens_cpu, dim=0).int(),
+-                ],
++                [torch.zeros(1, dtype=torch.int32), actual_q_cpu],
+                 dim=0,
+             )
+         elif forward_batch.forward_mode.is_decode():
+@@ -4473,6 +4996,8 @@ class DeepseekV4AscendAttnBackend(
+             fm.actual_seq_lengths_q_pa = None
+             fm.actual_seq_lengths_q_pa_cpu = None
+
++        if self.enable_encoder_swa_bounded_replay:
++            self.request_window_controller.init_forward(fm, forward_batch)
+         if ragged_layout is not None:
+             fm.actual_seq_lengths_kv = (
+                 (
+@@ -4499,7 +5024,7 @@ class DeepseekV4AscendAttnBackend(
+                 fm.actual_seq_lengths_kv = torch.where(
+                     forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
+                 )
+-                if self.is_hybrid_swa:
++                if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                     # The base built only full pages. As in graph replay, leave
+                     # one page of slack for the potentially lagging host bound.
+                     hint = forward_batch.max_seq_len_host
+@@ -4513,15 +5038,22 @@ class DeepseekV4AscendAttnBackend(
+             else:
+                 fm.actual_seq_lengths_kv = forward_batch.seq_lens.to(torch.int32)
+
+-        fm.swa_page_table = (
+-            fm.block_tables_swa if fm.block_tables_swa is not None else fm.block_tables
+-        )
++        if not self.enable_encoder_swa_bounded_replay:
++            fm.swa_page_table = (
++                fm.block_tables_swa
++                if fm.block_tables_swa is not None
++                else fm.block_tables
++            )
+         self._init_dspark_sparse_metadata(forward_batch)
++        if win_floor is not None:
++            fm.dsv41_win_floor = win_floor
+         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
+
+         if self._dsv4_compress_ratios:
+             self._build_npu_compress_metadata(forward_batch)
+
++        return self.forward_metadata
++
+     def init_forward_metadata_for_breakable_cuda_graph_capture(
+         self, forward_batch: ForwardBatch
+     ) -> ForwardMetadata:
+@@ -4774,6 +5306,9 @@ class DeepseekV4AscendAttnBackend(
+         # idle ranks only feed the MoE collectives; skip attn + store_cache and return zeros
+         if forward_batch.forward_mode.is_idle():
+             return torch.zeros_like(q)
++        # The full extend and the decoder tail build separate window layouts;
++        # bind the one this layer's metadata addresses before any SWA access.
++        self._activate_request_window()
+         # MQALayer prepass already stores K and passes save_kv_cache=False; True callers still get the write
+         if save_kv_cache:
+             self.store_cache(
+@@ -4782,14 +5317,21 @@ class DeepseekV4AscendAttnBackend(
+         if self._dsv4_has_low_ratio:
+             # V4.1 uses ds41.mixed_quant_sparse_flash_mla_dsl for every ratio:
+             # both sides are explicit sparse indices, so ratio 0 included.
+-            return self._forward_low_ratio_attention(
++            out = self._forward_low_ratio_attention(
+                 q, layer, forward_batch, attn_sink, compress_ratio
+             )
+-        if compress_ratio == 0:
+-            return self._forward_swa(q, layer, forward_batch, attn_sink)
+-        return self._forward_compressed(
+-            q, layer, forward_batch, attn_sink, compress_ratio
+-        )
++        elif compress_ratio == 0:
++            out = self._forward_swa(q, layer, forward_batch, attn_sink)
++        else:
++            out = self._forward_compressed(
++                q, layer, forward_batch, attn_sink, compress_ratio
++            )
++        layout = getattr(self.forward_metadata, "request_window_layout", None)
++        if layout is not None:
++            # Persist the new rows in the request ring.
++            local = self.token_to_kv_pool._swa_local_layer_id(layer.layer_id)
++            self.request_window.commit(local)
++        return out
+
+     def _dsv41_a3_draft_attention_kwargs(self, metadata=None):
+         fm = self.forward_metadata if metadata is None else metadata
+@@ -4983,6 +5525,10 @@ class DeepseekV4AscendAttnBackend(
+             ) from exc
+         return out
+
++    def _activate_request_window(self) -> None:
++        if self.request_window_controller is not None:
++            self.request_window_controller.activate(self.forward_metadata)
++
+     def get_swa_out_cache_loc(self, forward_batch: ForwardBatch) -> torch.Tensor:
+         """Return the SWA KV write locations used by DeepSeek-V4 draft layers.
+
+@@ -4993,13 +5539,32 @@ class DeepseekV4AscendAttnBackend(
+         """
+         out_cache_loc = forward_batch.out_cache_loc
+         metadata = self.forward_metadata
++        window_layout = getattr(metadata, "request_window_layout", None)
++        if window_layout is not None:
++            return window_layout.write_loc
++        if self.request_window is not None and forward_batch.forward_mode.is_idle():
++            # Idle rows stage into the workspace and are never committed.
++            return self.request_window.activate_idle(out_cache_loc.numel())
++        tail = getattr(metadata, "late_layer_tail", None)
++        if tail is not None:
++            return tail.swa_out_cache_loc
+         cached = getattr(metadata, "swa_loc", None)
+         if (
+             cached is not None
+             and not forward_batch.forward_mode.is_idle()
+             and cached.shape[0] == out_cache_loc.shape[0]
+         ):
++            # Graph capture/replay: the scatter must target the graph-owned
++            # buffer, which the replay refresh fills (ring rows included).
+             return cached
++        ring = self._draft_swa_ring_size
++        if ring is not None:
++            # The DSpark draft stores each row in its request ring, keyed by
++            # (slot, position); there is no paged full-to-SWA mapping.
++            req, positions = ring_req_positions(
++                forward_batch.req_pool_indices, forward_batch.positions
++            )
++            return ring_row_loc(req, positions, ring)
+         return self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc).to(
+             torch.int64
+         )
+@@ -5007,10 +5572,20 @@ class DeepseekV4AscendAttnBackend(
+     def store_cache(self, *, layer_id: int, swa_k: torch.Tensor, forward_batch):
+         pool = self.token_to_kv_pool
+         swa_loc = self.get_swa_out_cache_loc(forward_batch)
++        fm = self.forward_metadata
++        layout = getattr(fm, "request_window_layout", None)
++        # Eager layouts carry workspace addresses; graph padding still uses
++        # the scratch-row mapping.
++        all_valid = (
++            swa_loc.numel() == swa_k.shape[0]
++            and layout is not None
++            and not self.graph_mode
++        )
+         pool.set_swa_buffer(
+             layer_id=layer_id,
+             loc=swa_loc,
+             cache=swa_k,
++            all_valid=all_valid,
+         )
+
+     # ---- shared eager seq scalars ---------------------------------------------
+@@ -5041,7 +5616,10 @@ class DeepseekV4AscendAttnBackend(
+         bs = forward_batch.batch_size
+         cu = fm.actual_seq_lengths_q_pa
+
+-        cu_cpu = cu.cpu().tolist()
++        cu_cpu_t = getattr(fm, "actual_seq_lengths_q_pa_cpu", None)
++        if cu_cpu_t is None or cu_cpu_t.numel() != cu.numel():
++            cu_cpu_t = cu.cpu()
++        cu_cpu = cu_cpu_t.tolist()
+         fm.dsv4_max_input_capacity = max(
+             1,
+             max(
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_memory_pool.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_memory_pool.py
+index 788bc04e5a098f2230e9f7dd0df1d048117302ac..f5f04122742b98d944a161c1700729ba34f0fb17 100644
+--- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_memory_pool.py
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_memory_pool.py
+@@ -453,6 +453,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
+                 f"{npu_window_generation!r}"
+             )
+         self._npu_window_generation = npu_window_generation
++        # The shared base sets this only for a draft ring; default it so the
++        # SWA sink selection can tell a ring from a paged pool.
++        self.swa_req_ring_size = None
+         super().__init__(*args, **kwargs)
+
+     def _is_v41_model(self) -> bool:
+@@ -488,6 +491,47 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
+             )
+         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
+
++    def _build_request_window(
++        self,
++        *,
++        layers: int,
++        page_size: int,
++        dtype: torch.dtype,
++        device: str,
++        enable_memory_saver: bool,
++        draft_tokens: int,
++    ):
++        """Use shared window metadata with NPU row storage and A3 address mapping."""
++        from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
++            NPURequestWindowMemory,
++            dsv41_request_window_spec,
++        )
++        from sglang.srt.mem_cache.dsv41_request_window import (
++            request_window_workspace_rows,
++        )
++
++        layout = self._window_kv_layout()
++        row_dim, row_dtype = layout.kv_info(
++            self.qk_nope_head_dim, self.qk_rope_head_dim
++        )
++        spec = dsv41_request_window_spec(
++            num_slots=self.num_req_slots,
++            layers=layers,
++            page_size=page_size,
++            capacity=self.sliding_window + draft_tokens,
++            workspace_rows=request_window_workspace_rows(
++                self.num_req_slots, self.sliding_window, draft_tokens
++            ),
++            row_dim=row_dim,
++            row_dtype=row_dtype,
++        )
++        memory = NPURequestWindowMemory(
++            spec,
++            device=torch.device(device),
++            enable_memory_saver=enable_memory_saver,
++        )
++        return memory.view, memory
++
+     def _make_kv_pool(
+         self,
+         *,
+@@ -726,10 +770,23 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
+
+     def get_state_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
+         """SWA KV, C4 attention state, then C4 indexer state, all SWA-page indexed."""
+-        buffers = self.swa_kv_pool.kv_buffer
+-        data_ptrs = [buf.data_ptr() for buf in buffers]
+-        data_lens = [buf.nbytes for buf in buffers]
+-        item_lens = [buf[0].nbytes for buf in buffers]
++        if self.request_window is not None:
++            # Export the persistent request rings; attention stages their rows
++            # through the shared workspace.
++            window = self.request_window
++            data_ptrs: List[int] = []
++            data_lens: List[int] = []
++            item_lens: List[int] = []
++            for layer in range(window.state.shape[0]):
++                buf = window.state[layer]
++                data_ptrs.append(buf.data_ptr())
++                data_lens.append(buf.nbytes)
++                item_lens.append(buf[0].nbytes * window.page_size)
++        else:
++            buffers = self.swa_kv_pool.kv_buffer
++            data_ptrs = [buf.data_ptr() for buf in buffers]
++            data_lens = [buf.nbytes for buf in buffers]
++            item_lens = [buf[0].nbytes for buf in buffers]
+
+         for pools in (self.compress_state_pools, self.indexer_compress_state_pools):
+             for pool in pools:
+@@ -824,6 +881,13 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
+         flatten across (num_pages, page_size) and gather the matching tokens,
+         so the shape becomes (num_tokens, 1, dim).
+         """
++        if self.request_window is not None:
++            window = self.request_window
++            local = self._swa_local_layer_id(layer_id)
++            kv = window.buffer(local)
++            if loc is not None:
++                return kv[loc.to(torch.int64)].unsqueeze(1)
++            return kv.view(-1, window.page_size, 1, kv.shape[-1])
+         self.wait_layer_transfer(layer_id)
+         # Index by PP-stage-local layer_id, not compress_layer_id (a per-bucket
+         # counter that would collide across ratios). swa_kv_pool is sized
+@@ -882,20 +946,72 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
+             kv = kv.flatten(0, 1)[loc]
+         return kv
+
++    @staticmethod
++    def _dead_rows_to_sink(
++        cache: torch.Tensor, loc: torch.Tensor, sink: int
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        """Map -1 rows to ``sink`` and zero their payload, without a host sync."""
++        dead = loc < 0
++        loc = torch.where(dead, loc.new_full((), sink), loc)
++        rows = dead.reshape(-1, *([1] * (cache.dim() - 1)))
++        return torch.where(rows, cache.new_zeros(()), cache), loc
++
+     def set_swa_buffer(
+         self,
+         layer_id: int,
+         loc: torch.Tensor,
+         cache: torch.Tensor,
++        *,
++        all_valid: bool = False,
+     ) -> None:
+-        """Write ``cache`` into the SWA pool at flat token positions ``loc``.
+-
+-        ``cache`` shape: (num_tokens, num_kv_heads=1, dim). The buffer view is
+-        (num_pages, page_size, 1, dim) so we flatten the first two dims and
+-        index_put.
+-        """
++        """Write SWA rows at flat token locations.
++        Use all_valid when every cache row already has a valid slot."""
++        if self.request_window is not None:
++            window = self.request_window
++            local = self._swa_local_layer_id(layer_id)
++            if cache.ndim == 3:
++                cache = cache.squeeze(1)
++            if all_valid and loc.numel() != cache.shape[0]:
++                all_valid = False
++            # MLP-sync padding can extend the model's KV rows past the
++            # layout's valid slots; park those rows on the sink.
++            if not all_valid:
++                if loc.numel() < cache.shape[0]:
++                    loc = torch.cat(
++                        [
++                            loc.reshape(-1),
++                            torch.full(
++                                (cache.shape[0] - loc.numel(),),
++                                -1,
++                                dtype=loc.dtype,
++                                device=loc.device,
++                            ),
++                        ]
++                    )
++                elif loc.numel() > cache.shape[0]:
++                    raise ValueError(
++                        "request-window SWA write has more slots than KV rows: "
++                        f"{loc.numel()} > {cache.shape[0]}"
++                    )
++            buf = window.buffer(local)
++            # Eager and graph layouts both park dead rows on the workspace tail.
++            sink = buf.shape[0] - 1
++            if not all_valid:
++                cache, loc = self._dead_rows_to_sink(cache, loc, sink)
++            layout = self._window_kv_layout()
++            if layout is NPUDSV4KVLayout.V41_SWA_FP8:
++                # Packed V4.1 window rows (FP8 + BF16 scales) need the epilog
++                # writer, not a plain bf16 copy.
++                self._write_dsv41_packed_kv(
++                    buf=buf, loc=loc, cache=cache, layout=layout
++                )
++            else:
++                buf[loc.to(torch.int64)] = cache.to(buf.dtype)
++            return
+         # Index by PP-stage-local layer_id (see get_swa_buffer).
+         pool = self.swa_kv_pool
++        if self.swa_req_ring_size is not None:
++            cache, loc = self._dead_rows_to_sink(cache, loc, pool.size)
+         buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+         if isinstance(pool, DSV41NPUSingleKVPool):
+             if not is_npu_arch35():
+@@ -1020,10 +1136,12 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
+             qk_nope_dim=kv_out.shape[-1] - rope_dim,
+         )
+
+-        safe_swa_loc = swa_loc.clamp_min(0).to(torch.int64)
++        # Window and draft-ring stores resolve dead rows to their own sinks.
++        if self.request_window is None and self.swa_req_ring_size is None:
++            swa_loc = swa_loc.clamp_min(0)
+         self.set_swa_buffer(
+             layer_id,
+-            safe_swa_loc,
++            swa_loc.to(torch.int64),
+             kv_out,
+         )
+
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_pool_configurator.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_pool_configurator.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c7702f4c2d2535b2c89b597977faa95746bbbf9
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_pool_configurator.py
+@@ -0,0 +1,78 @@
++from __future__ import annotations
++
++from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
++    NPUDSV4KVLayout,
++)
++from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
++
++
++class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
++    """Budget the Ascend KV layouts and reserved pages."""
++
++    def _init_row_bytes(self, model_ratios: list[int]) -> None:
++        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
++
++        arch35 = is_npu_arch35()
++        self._is_v41 = any(
++            ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS for ratio in model_ratios
++        )
++        v4_layout = NPUDSV4KVLayout.V4_FP8 if arch35 else NPUDSV4KVLayout.V4_BF16
++        self._npu_kv_row_bytes: dict[int, int] = {}
++        for ratio in (0, *self.stage_owner_layers):
++            layout = v4_layout
++            if self._is_v41:
++                if ratio == 0:
++                    layout = (
++                        NPUDSV4KVLayout.V41_SWA_FP8
++                        if arch35
++                        else NPUDSV4KVLayout.V41_BF16
++                    )
++                elif ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
++                    layout = (
++                        NPUDSV4KVLayout.V41_CMP_FP4
++                        if arch35
++                        else NPUDSV4KVLayout.V41_BF16
++                    )
++            dim, dtype = layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
++            self._npu_kv_row_bytes[ratio] = dim * dtype.itemsize
++        self.kv_bytes = self._npu_kv_row_bytes[0]
++        k, scale, k_dtype, scale_dtype = v4_layout.indexer_kv_info(
++            self.indexer_head_dim
++        )
++        self.indexer_bytes_per_token = (
++            k * k_dtype.itemsize + scale * scale_dtype.itemsize
++        )
++
++    def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
++        return self._npu_kv_row_bytes[compress_ratio]
++
++    def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
++        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
++            DSV41_INDEX_PAGE_SIZE,
++        )
++
++        padding_bytes = 0
++        if self._is_v41 or self.swa_cap_tokens is None:
++            swa_layers = self.num_swa_layers + self._npu_dspark_draft_layers
++            padding_bytes = self.page_size * self.kv_bytes * swa_layers
++
++        if self._is_v41:
++            for ratio in (1, 2):
++                num_layers = self.num_layers(ratio)
++                if not num_layers:
++                    continue
++                # FULL capacity is aligned, so main KV allocates one reserved page.
++                page = self.page_size // ratio
++                main_padding = page * self._get_paged_kv_bytes_per_token(ratio)
++                index_size = (full_tokens + self.page_size) // ratio
++                index_page = DSV41_INDEX_PAGE_SIZE
++                index_rows = ((index_size + index_page + 1) // index_page) * index_page
++                index_padding = (
++                    index_rows - full_tokens // ratio
++                ) * self.low_ratio_index_bytes
++                padding_bytes += (main_padding + index_padding) * num_layers
++            # A3 V4.1 uses the unscaled physical padding budget.
++            if self._npu_low_ratio_bf16:
++                return padding_bytes
++
++        return padding_bytes * self._spec_infl
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/npu_request_window.py b/python/sglang/srt/hardware_backend/npu/dsv4/npu_request_window.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b663f253ab8c2a87e59d9119c344468f4ed606d
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/npu_request_window.py
+@@ -0,0 +1,689 @@
++"""Row-style request-window storage and metadata for NPU encoder bounded replay."""
++
++import msgspec
++import torch
++
++from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
++from sglang.srt.environ import InvariantCheckLevel
++from sglang.srt.mem_cache.dsv41_request_window import (
++    _SWA_HISTORY_PRESENT,
++    RequestWindow,
++    WindowLayout,
++    window_layout,
++)
++from sglang.srt.utils.common import ceil_align
++from sglang.srt.utils.invariants import expect, resolve_level
++from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
++
++
++class NPURequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
++    num_slots: int
++    layers: int
++    page_size: int
++    capacity: int
++    workspace_rows: int
++    row_dim: int
++    row_dtype: torch.dtype
++
++    def __post_init__(self):
++        if (
++            min(
++                self.num_slots,
++                self.layers,
++                self.page_size,
++                self.capacity,
++                self.workspace_rows,
++                self.row_dim,
++            )
++            < 1
++        ):
++            raise ValueError("request-window extents must be positive")
++        if self.capacity % self.page_size or self.workspace_rows % self.page_size:
++            raise ValueError("request-window extents must contain whole pages")
++
++    @property
++    def tag_rows(self) -> int:
++        return self.num_slots * self.capacity + self.page_size
++
++    @property
++    def state_rows(self) -> int:
++        # Reserve one page after the request rings for the zero and sink rows.
++        return self.tag_rows
++
++    @property
++    def nbytes(self) -> int:
++        row_bytes = self.row_dtype.itemsize * self.row_dim
++        return (
++            self.layers * self.state_rows + self.workspace_rows
++        ) * row_bytes + self.layers * self.tag_rows * 8
++
++    @classmethod
++    def create(
++        cls,
++        *,
++        num_slots: int,
++        layers: int,
++        page_size: int,
++        capacity: int,
++        workspace_rows: int,
++        row_dim: int,
++        row_dtype: torch.dtype,
++    ):
++        return cls(
++            num_slots=num_slots,
++            layers=layers,
++            page_size=page_size,
++            capacity=ceil_align(capacity, page_size),
++            workspace_rows=ceil_align(workspace_rows, page_size),
++            row_dim=row_dim,
++            row_dtype=row_dtype,
++        )
++
++
++class NPUWindowLayout(WindowLayout, frozen=True):
++    """Shared window metadata with NPU addresses and a reusable commit plan."""
++
++    kv_lens: torch.Tensor
++    commit_src: torch.Tensor
++    commit_dst: torch.Tensor
++    commit_tags: torch.Tensor
++    base: torch.Tensor
++    group_pages: torch.Tensor
++    group_pages_max: int
++
++    def copy_(self, other: "NPUWindowLayout") -> None:
++        super().copy_(other)
++        # base/group_pages stay fixed per graph bucket; commit_tags aliases
++        # positions, which the base copy already refreshed.
++        names = ["kv_lens", "commit_src", "commit_dst"]
++        if self.commit_tags is not self.pos:
++            names.append("commit_tags")
++        for name in names:
++            getattr(self, name).copy_(getattr(other, name))
++
++
++class _WindowGeometry(msgspec.Struct, frozen=True):
++    starts: torch.Tensor
++    counts: torch.Tensor
++    base: torch.Tensor
++    pages: torch.Tensor
++    active: torch.Tensor
++    owner: torch.Tensor
++    group: torch.Tensor
++    first: torch.Tensor
++    last: torch.Tensor
++    first_rows: torch.Tensor
++    history_owner: torch.Tensor
++    size: int
++    max_pages: int
++
++
++def _cpu_max(values, rows: int) -> int:
++    """Largest of the first ``rows`` host values (``None`` and empty are 0)."""
++    if values is None:
++        return 0
++    values = values[:rows]
++    if torch.is_tensor(values):
++        return int(values.max()) if values.numel() else 0
++    values = list(values)
++    return max(values) if values else 0
++
++
++def _row_view(t: torch.Tensor) -> torch.Tensor:
++    """Use byte views for NPU gather/scatter of one-byte row formats."""
++    return t.view(torch.uint8) if t.element_size() == 1 else t
++
++
++def token_live_rows(forward_batch, rows: int, raw_bs: int, page_size: int, device):
++    """Per-token validity of a replay block's KV slots; None means idle."""
++    if raw_bs <= 0 or forward_batch.positions.numel() < rows:
++        return None
++    loc = forward_batch.out_cache_loc.reshape(-1)
++    if loc.numel() >= rows:
++        return loc[:rows] >= page_size
++    live = torch.zeros(rows, dtype=torch.bool, device=device)
++    if loc.numel():
++        live[: loc.numel()] = loc >= page_size
++    return live
++
++
++def npu_workspace_rows(shared_rows: int, *, num_slots: int, page_size: int) -> int:
++    """Reserve one alignment page per request in the shared workspace."""
++    return int(shared_rows) + int(num_slots) * int(page_size)
++
++
++def dsv41_request_window_spec(
++    *,
++    num_slots: int,
++    layers: int,
++    page_size: int,
++    capacity: int,
++    workspace_rows: int,
++    row_dim: int,
++    row_dtype: torch.dtype,
++) -> NPURequestWindowSpec:
++    """The one spec both the pool allocation and the memory budget derive from."""
++    return NPURequestWindowSpec.create(
++        num_slots=num_slots,
++        layers=layers,
++        page_size=page_size,
++        capacity=capacity,
++        workspace_rows=npu_workspace_rows(
++            workspace_rows, num_slots=num_slots, page_size=page_size
++        ),
++        row_dim=row_dim,
++        row_dtype=row_dtype,
++    )
++
++
++class NPURequestWindowMemory:
++    def __init__(
++        self,
++        spec: NPURequestWindowSpec,
++        *,
++        device: torch.device,
++        enable_memory_saver: bool = False,
++    ):
++        self.spec = spec
++        # The window outlives every forward, like the KV pools: put it in the
++        # same memory-saver region so pause/resume covers its allocation.
++        adapter = TorchMemorySaverAdapter.create(enable=enable_memory_saver)
++        with adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
++            self.state = torch.empty(
++                (spec.layers, spec.state_rows, spec.row_dim),
++                dtype=spec.row_dtype,
++                device=device,
++            )
++            # Invalid history reads the zero row; zero it through a byte view
++            # because A5 fp8 rows do not implement fill_.
++            self.state.view(torch.uint8)[:, spec.num_slots * spec.capacity :].zero_()
++            self.tags = torch.full(
++                (spec.layers, spec.tag_rows), -1, dtype=torch.int64, device=device
++            )
++            self.workspace = torch.empty(
++                (spec.workspace_rows, spec.row_dim),
++                dtype=spec.row_dtype,
++                device=device,
++            )
++            # The operator may scan pages past staged rows; zero workspace once,
++            # via a byte view because A5 fp8 rows do not implement fill_.
++            self.workspace.view(torch.uint8).zero_()
++        self.view = NPURequestWindow(
++            spec, state=self.state, tags=self.tags, workspace=self.workspace
++        )
++
++    def reset_rows(self, rows) -> None:
++        indices = torch.as_tensor(rows, dtype=torch.int64, device=self.view.tags.device)
++        self.view.reset(indices)
++
++
++class NPURequestWindow(RequestWindow):
++    def __init__(self, spec, *, state, tags, workspace):
++        super().__init__(spec, state=state, tags=tags, workspace=workspace)
++        self.graph_capture = False
++        # The A3 BF16 operator requires each request's staged KV to be contiguous.
++        self.segmented = spec.row_dtype == torch.bfloat16
++        self._graph_geometry = {}
++
++    def activate(self, layout) -> None:
++        if self.layout is layout:
++            return
++        if layout.size >= self.workspace.shape[0]:
++            raise RuntimeError(
++                f"request-window workspace too small: {self.workspace.shape[0]} rows "
++                f"for a layout of {layout.size} plus a scratch row"
++            )
++        self.layout = layout
++        self.prepared = None
++
++    def _layout_inputs(self, req, counts, window, graph):
++        key = (tuple(counts.tolist()), window)
++        geometry = self._graph_geometry.get(key) if graph else None
++        if geometry is not None:
++            return geometry, req.reshape(-1).to(torch.int64)
++        groups = counts.numel()
++        starts = counts.cumsum(0) - counts
++        active = torch.nonzero(counts, as_tuple=True)[0]
++        owner = torch.repeat_interleave(torch.arange(groups), counts)
++        if self.segmented:
++            history = window - int(graph)
++            pages = torch.where(
++                counts > 0, (history + counts + self.page_size - 1) // self.page_size, 0
++            )
++            base = (pages.cumsum(0) - pages) * self.page_size
++            size = int(pages.sum()) * self.page_size
++        else:
++            size = active.numel() * window + owner.numel()
++            pages = torch.where(
++                counts > 0, ceil_align(size, self.page_size) // self.page_size, 0
++            )
++            base = torch.zeros_like(counts)
++        group = (counts > 0).cumsum(0)[owner] - 1
++        parts = (
++            starts,
++            counts,
++            base,
++            pages,
++            active,
++            owner,
++            group,
++            starts[owner],
++            (starts + counts - 1)[owner],
++            starts[active],
++            active.repeat_interleave(window),
++        )
++        if not graph:
++            parts += (req.reshape(-1).to(device="cpu", dtype=torch.int64),)
++        # Pack host geometry and request slots into one prefill H2D transfer.
++        values = torch.cat(parts).to(self.tags.device).split([v.numel() for v in parts])
++        geometry = _WindowGeometry(*values[:11], size, int(pages.max()))
++        if graph:
++            self._graph_geometry[key] = geometry
++        return geometry, req.reshape(-1).to(torch.int64) if graph else values[-1]
++
++    def build_layout(
++        self,
++        req,
++        positions,
++        *,
++        extend_lens_cpu,
++        window,
++        floor=None,
++        live=None,
++        graph=False,
++    ) -> NPUWindowLayout:
++        counts = torch.as_tensor(extend_lens_cpu, dtype=torch.int64, device="cpu")
++        rows = positions.numel()
++        if rows == 0:
++            raise ValueError("request-window layout needs at least one query")
++        if counts.numel() != req.numel():
++            raise ValueError(
++                f"request-window lengths describe {counts.numel()} requests for "
++                f"{req.numel()} request slots"
++            )
++        total = int(counts.sum())
++        if total != rows:
++            raise ValueError(
++                f"request-window lengths describe {total} rows for {rows} positions"
++            )
++        geometry, slots = self._layout_inputs(req, counts, int(window), graph)
++        owner = geometry.owner
++        row_req = slots[owner]
++        pos = positions.reshape(-1).to(torch.int64)
++        live_req = None
++        if live is not None:
++            live = live.reshape(-1).to(torch.bool)
++            live_req = live.reshape(counts.numel(), -1).any(dim=1)
++        if graph:
++            first = pos[geometry.starts]
++            floor = (first - (window - 1)).clamp_min(0)[owner]
++        shared = window_layout(
++            row_req,
++            pos,
++            zero_row=self.zero_row,
++            window=window,
++            capacity=self.capacity,
++            floor=floor,
++            num_groups=geometry.active.numel(),
++            row_offsets=(
++                geometry.group,
++                geometry.first,
++                geometry.last,
++                geometry.first_rows,
++            ),
++            emit_write_loc=not self.segmented,
++        )
++        if live is not None:
++            history_group = geometry.history_owner
++            history_valid = shared.history_valid & live_req[history_group]
++            shared = msgspec.structs.replace(
++                shared,
++                req=row_req,
++                lengths=torch.where(live, shared.lengths, 0),
++                write_loc=(
++                    shared.write_loc
++                    if self.segmented
++                    else torch.where(
++                        live, shared.write_loc, self.workspace.shape[0] - 1
++                    )
++                ),
++                history_valid=history_valid,
++                history_src=torch.where(
++                    history_valid, shared.history_src, self.zero_row
++                ),
++                commit_mask=shared.commit_mask & live,
++            )
++        fields = {
++            name: getattr(shared, name) for name in WindowLayout.__struct_fields__
++        }
++        kv_lens = geometry.counts.to(torch.int32)
++        if self.segmented:
++            first = pos[geometry.starts.clamp_max(rows - 1)]
++            # History is the suffix [max(0, first-window, floor), first); its
++            # length follows from the first position and floor, so no 2D sum.
++            if graph:
++                hist_floor = (first - (window - 1)).clamp_min(0)
++            elif floor is not None:
++                hist_floor = floor[geometry.starts.clamp_max(rows - 1)].clamp_min(0)
++            else:
++                hist_floor = torch.zeros_like(first)
++            hist_start = torch.maximum(torch.clamp(first - window, min=0), hist_floor)
++            history = torch.clamp(first - hist_start, 0, window)
++            history = torch.where(geometry.counts > 0, history, history.new_zeros(()))
++            history_group = geometry.history_owner
++            history_loc = (
++                geometry.base[history_group]
++                + shared.history_pos
++                - (first - history)[history_group]
++            )
++            # A3 consumes implicit windows; sparse indices are used only by A5.
++            fields.update(
++                write_loc=(
++                    geometry.base[owner] + history[owner] + pos - first[owner]
++                ).int(),
++                history_loc=torch.where(
++                    shared.history_valid, history_loc, self.workspace.shape[0] - 1
++                ),
++                size=geometry.size,
++            )
++            kv_lens = (history + geometry.counts).int()
++            if live is not None:
++                fields["write_loc"] = torch.where(
++                    live, fields["write_loc"], self.workspace.shape[0] - 1
++                )
++                kv_lens = torch.where(live_req, kv_lens, 0)
++        keep = shared.commit_mask
++        if graph:
++            commit_src = fields["write_loc"].to(torch.int64)
++            commit_dst = torch.where(keep, self.row_loc(row_req, pos), self.sink_row)
++            # commit_tags aliases positions on graph layouts; copy_ skips it.
++            commit_tags = fields["pos"]
++        else:
++            commit_src = fields["write_loc"][keep].to(torch.int64)
++            commit_dst = self.row_loc(row_req[keep], pos[keep])
++            commit_tags = pos[keep]
++        return NPUWindowLayout(
++            **fields,
++            kv_lens=kv_lens,
++            commit_src=commit_src,
++            commit_dst=commit_dst,
++            commit_tags=commit_tags,
++            base=geometry.base,
++            group_pages=geometry.pages,
++            group_pages_max=geometry.max_pages,
++        )
++
++    def _scatter_commit(self, layer: int, layout: NPUWindowLayout) -> None:
++        # The layout precomputes the commit addresses once per step; every
++        # layer reuses them.
++        _row_view(self.state[layer]).index_copy_(
++            0,
++            layout.commit_dst,
++            _row_view(self.workspace).index_select(0, layout.commit_src),
++        )
++        self.tags[layer].index_copy_(0, layout.commit_dst, layout.commit_tags)
++        self.prepared = None
++
++    def initialize_dummy_history(self) -> None:
++        layout = self.layout
++        self.tags.fill_(-1)
++        # See __init__: float8 rows cannot use fill_ on A5.
++        self.state.view(torch.uint8).zero_()
++        if layout.history_src.numel():
++            self.tags[:, layout.history_src.to(torch.int64)] = layout.history_pos
++        self.prepared = None
++
++    def buffer(self, layer: int) -> torch.Tensor:
++        """Copy the layer's history rows into the workspace and return it."""
++        if self.prepared != layer:
++            layout = self.layout
++            if layout is None:
++                raise RuntimeError("request-window metadata was not activated")
++            if layout.history_src.numel() == 0:
++                # No replayable history in this layout (e.g. a fresh/folded
++                # request): nothing to gather.
++                self.prepared = layer
++                return self.workspace
++            src = layout.history_src.to(torch.int64)
++            if not self.graph_capture and resolve_level() >= InvariantCheckLevel.WARN:
++                # A reset slot or a reused ring row must not be read as history;
++                # the tags record the position each row currently holds.
++                expect(
++                    _SWA_HISTORY_PRESENT,
++                    (self.tags[layer, src] == layout.history_pos)
++                    | ~layout.history_valid,
++                    msg="replay or window ownership is invalid",
++                )
++            _row_view(self.workspace).index_copy_(
++                0,
++                layout.history_loc.to(torch.int64),
++                _row_view(self.state[layer]).index_select(0, src),
++            )
++            self.prepared = layer
++        return self.workspace
++
++    def commit(self, layer: int) -> None:
++        layout = self.layout
++        if not isinstance(layout, NPUWindowLayout):
++            raise RuntimeError("request-window commit needs a staged layout")
++        self._scatter_commit(layer, layout)
++
++
++class NPURequestWindowController:
++    """Bind forward metadata to the row-style window for one attention backend."""
++
++    def __init__(
++        self,
++        *,
++        window: NPURequestWindow,
++        page_size: int,
++        sliding_window: int,
++        device: torch.device,
++        graph_metadata,
++        graph_tokens_per_req: int,
++    ) -> None:
++        self.window = window
++        self.page_size = page_size
++        self.sliding_window = sliding_window
++        self.device = device
++        # The backend rebinds graph_metadata when graph buffers are built.
++        self.graph_metadata = graph_metadata
++        self.graph_tokens_per_req = graph_tokens_per_req
++        self._graph_page_tables: dict[tuple, torch.Tensor] = {}
++
++    def _page_table(self, layout, width: int):
++        base_pages = layout.base // self.page_size
++        pages_per_req = layout.group_pages.clamp_min(1)
++        columns = torch.arange(width, dtype=torch.int64, device=layout.base.device)
++        pages = base_pages[:, None] + columns[None, :] % pages_per_req[:, None]
++        return torch.where(layout.group_pages[:, None] > 0, pages, 0).to(torch.int32)
++
++    def _max_seq_len(self, fm, forward_batch, rows: int) -> int:
++        """Read the largest host-mirrored sequence length, falling back to device."""
++        max_seq = _cpu_max(forward_batch.seq_lens_cpu, rows)
++        mirror = getattr(fm, "seq_lens_cpu_int", None)
++        max_seq = max(max_seq, _cpu_max(mirror, rows))
++        if max_seq > 0:
++            return max_seq
++        seq_lens = forward_batch.seq_lens
++        return int(seq_lens.max()) if seq_lens.numel() else 1
++
++    def init_forward(self, fm, forward_batch) -> None:
++        window = self.window
++        window.graph_capture = False
++        mode = forward_batch.forward_mode
++        floor = None
++        live = None
++        if mode.is_extend_without_speculative():
++            lens_cpu = forward_batch.extend_seq_lens_cpu
++            floor = forward_batch.encoder_swa_row_floor
++        elif mode.is_decode() or mode.is_target_verify():
++            width = (
++                1 if mode.is_decode() else int(forward_batch.spec_info.draft_token_num)
++            )
++            lens_cpu = (width,) * int(forward_batch.batch_size)
++        else:
++            return
++        num_rows = sum(lens_cpu)
++        req_cpu = forward_batch.req_pool_indices_cpu
++        if req_cpu is None:
++            req_cpu = forward_batch.req_pool_indices.cpu()
++        positions = forward_batch.positions[:num_rows].to(torch.int64)
++        if not mode.is_extend_without_speculative():
++            live = forward_batch.out_cache_loc.reshape(-1)[:num_rows] >= self.page_size
++        if floor is not None:
++            floor = floor.reshape(-1).to(torch.int64)
++            if floor.numel() < num_rows:
++                floor = torch.cat([floor, floor.new_zeros(num_rows - floor.numel())])
++            floor = floor[:num_rows]
++        layout = window.build_layout(
++            req_cpu,
++            positions,
++            floor=floor,
++            extend_lens_cpu=lens_cpu,
++            window=self.sliding_window,
++            live=live,
++        )
++        window.activate(layout)
++        fm.request_window_layout = layout
++        fm.dsv41_window_kv_lens = layout.kv_lens
++        fm.swa_loc = layout.write_loc
++        indices = layout.indices.unsqueeze(1).contiguous()
++        lengths = layout.lengths.unsqueeze(1).contiguous()
++        fm.dsv41_win_sparse_indices = indices
++        fm.dsv41_win_topk_length = lengths
++        fm.swa_page_table = self._page_table(
++            layout,
++            max(
++                layout.group_pages_max,
++                -(
++                    -self._max_seq_len(fm, forward_batch, forward_batch.batch_size)
++                    // self.page_size
++                ),
++                1,
++            ),
++        )
++
++    def init_graph_metadata(self, metadata, forward_batch) -> None:
++        window = self.window
++        window.graph_capture = True
++        bs = int(forward_batch.batch_size)
++        mode = forward_batch.forward_mode
++        if mode.is_decode():
++            num_draft = 1
++        elif mode.is_target_verify():
++            num_draft = self.graph_tokens_per_req
++        else:
++            return
++        rows = bs * num_draft
++        raw_bs = bs - int(getattr(forward_batch, "num_padding", 0) or 0)
++        live = token_live_rows(forward_batch, rows, raw_bs, self.page_size, self.device)
++        layout = window.build_layout(
++            forward_batch.req_pool_indices[:bs],
++            forward_batch.positions[:rows],
++            extend_lens_cpu=(num_draft,) * bs,
++            window=self.sliding_window,
++            live=live,
++            graph=True,
++        )
++        window.activate(layout)
++        metadata.request_window_layout = layout
++        metadata.swa_loc = layout.write_loc
++        metadata.dsv41_window_kv_lens = layout.kv_lens
++        metadata.dsv41_win_sparse_indices = layout.indices.unsqueeze(1).contiguous()
++        metadata.dsv41_win_topk_length = layout.lengths.unsqueeze(1).contiguous()
++        table_width = int(self.graph_metadata()["swa_page_table"].shape[1])
++        metadata.swa_page_table = self._cached_page_table(layout, table_width)
++
++    def _cached_page_table(self, layout, width: int) -> torch.Tensor:
++        """The window page table is fixed by the bucket's base/group_pages."""
++        key = (
++            int(layout.base.numel()),
++            layout.base.data_ptr(),
++            layout.group_pages.data_ptr(),
++            self.device,
++        )
++        table = self._graph_page_tables.get(key)
++        if table is None:
++            table = self._page_table(layout, width)
++            self._graph_page_tables[key] = table
++        return table
++
++    def refresh_graph_in_graph(self, layout, forward_batch) -> None:
++        """Rebuild a graph layout in place from the captured batch buffers."""
++        mode = forward_batch.forward_mode
++        bs = int(forward_batch.batch_size)
++        if mode.is_decode():
++            num_draft = 1
++        elif mode.is_target_verify():
++            num_draft = self.graph_tokens_per_req
++        else:
++            return
++        rows = bs * num_draft
++        loc = forward_batch.out_cache_loc.reshape(-1)[:rows]
++        if loc.numel() < rows:
++            loc = torch.cat([loc, loc.new_zeros(rows - loc.numel())])
++        live = loc >= self.page_size
++        layout.copy_(
++            self.window.build_layout(
++                forward_batch.req_pool_indices[:bs],
++                forward_batch.positions[:rows],
++                extend_lens_cpu=(num_draft,) * bs,
++                window=self.sliding_window,
++                live=live,
++                graph=True,
++            )
++        )
++
++    def activate(self, metadata) -> None:
++        layout = getattr(metadata, "request_window_layout", None)
++        if layout is not None:
++            self.window.activate(layout)
++
++
++def request_window_nbytes(
++    *,
++    num_slots: int,
++    layers: int,
++    page_size: int,
++    capacity: int,
++    workspace_rows: int,
++    qk_nope_head_dim: int,
++    qk_rope_head_dim: int,
++    draft_ring_size: int,
++    draft_ring_layers: int,
++) -> int:
++    from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
++        NPUDSV4KVLayout,
++    )
++    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
++
++    row_layout = (
++        NPUDSV4KVLayout.V41_SWA_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V41_BF16
++    )
++    # A V4.1 draft worker still uses the V4 sparse-attention op, so its ring
++    # rows keep the V4 format; budget them separately from the target window.
++    draft_row_layout = (
++        NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
++    )
++    row_dim, row_dtype = row_layout.kv_info(qk_nope_head_dim, qk_rope_head_dim)
++    spec = dsv41_request_window_spec(
++        num_slots=num_slots,
++        layers=layers,
++        page_size=page_size,
++        capacity=capacity,
++        workspace_rows=workspace_rows,
++        row_dim=row_dim,
++        row_dtype=row_dtype,
++    )
++    nbytes = spec.nbytes
++    if draft_ring_size and draft_ring_layers:
++        # Share the pool's page formula so the budget matches the
++        # allocation (whole pages plus one spare).
++        draft_dim, draft_dtype = draft_row_layout.kv_info(
++            qk_nope_head_dim, qk_rope_head_dim
++        )
++        ring_rows = (num_slots * draft_ring_size + page_size + 1) // page_size
++        row_bytes = draft_dim * draft_dtype.itemsize
++        nbytes += ring_rows * page_size * draft_ring_layers * row_bytes
++    return nbytes
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/ring_layout.py b/python/sglang/srt/hardware_backend/npu/dsv4/ring_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e83de3d1c3cf4e9627c6601e595133c67b9d4a5b
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/ring_layout.py
+@@ -0,0 +1,67 @@
++"""Per-request ring addressing and reusable page tables for NPU SWA storage."""
++
++import torch
++
++
++def ring_req_positions(req, positions):
++    """Flatten request slots and positions, repeating each slot for its token rows."""
++    req = req.reshape(-1).to(torch.int64)
++    positions = positions.reshape(-1).to(torch.int64)
++    if req.numel() != positions.numel():
++        req = torch.repeat_interleave(req, positions.numel() // req.numel())
++    return req, positions
++
++
++def _ring_page_pattern(ring_pages: int, width: int, device) -> torch.Tensor:
++    return torch.arange(width, dtype=torch.int32, device=device) % ring_pages
++
++
++def ring_row_loc(slots, positions, capacity: int) -> torch.Tensor:
++    """Physical row of a request slot's ring for logical ``positions``."""
++    slots = torch.as_tensor(slots, dtype=torch.int64)
++    positions = torch.as_tensor(positions, dtype=torch.int64)
++    return slots * capacity + positions % capacity
++
++
++class RingPageTableCache:
++    """Map logical page p to slot * ring_pages + p % ring_pages.
++    Reuse table storage, doubling capacity when the required width grows."""
++
++    def __init__(self) -> None:
++        self._tables: dict[tuple, torch.Tensor] = {}
++        self._patterns: dict[tuple, torch.Tensor] = {}
++
++    def table(
++        self,
++        *,
++        req_pool_indices: torch.Tensor,
++        ring_pages: int,
++        logical_pages: int,
++    ) -> torch.Tensor:
++        req = req_pool_indices.reshape(-1)
++        device = req.device
++        ring_pages = int(ring_pages)
++        key = (int(req.numel()), ring_pages, device)
++        table = self._tables.get(key)
++        if table is None or table.shape[1] < logical_pages:
++            width = (
++                int(logical_pages)
++                if table is None
++                else max(int(logical_pages), 2 * table.shape[1])
++            )
++            table = torch.empty((key[0], width), dtype=torch.int32, device=device)
++            self._tables[key] = table
++        pattern = self._patterns.get((ring_pages, table.shape[1], device))
++        if pattern is None:
++            pattern = _ring_page_pattern(ring_pages, table.shape[1], device)
++            self._patterns[(ring_pages, table.shape[1], device)] = pattern
++        # table[i, q] = req_i * ring_pages + q % ring_pages, scaled in place: no
++        # base vector allocation, and the contiguous rewrite beats a strided slice.
++        if req.dtype != torch.int32:
++            req = req.to(torch.int32)
++        table.copy_(req[:, None])
++        table.mul_(ring_pages)
++        table.add_(pattern)
++        # The cache doubles its width; callers copy this into a graph buffer
++        # sized for the live table, so expose only the valid columns.
++        return table[:, : int(logical_pages)]
+diff --git a/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py b/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py
+index 150c1c00872b12703b5441fdf28b373425e31888..56ca5eb1f5bd8bb8ab438689a64d525698544a2b 100644
+--- a/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py
++++ b/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py
+@@ -1218,35 +1218,19 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
+             not uses_draft_swa_ring() and get_spec().speculative_algorithm is not None
+         )
+         if encoder_replay and not is_draft_worker:
+-            from sglang.srt.mem_cache.dsv41_request_window import (
+-                RequestWindowSpec,
+-                request_window_workspace_rows,
+-            )
+-            from sglang.srt.mem_cache.kv.memory.request_window import (
+-                RequestWindowMemory,
+-            )
+-
+             self.swa_kv_pool = None
+             self.unified_kv_pool = None
+-            window_spec = RequestWindowSpec.create(
+-                num_slots=self.num_req_slots,
++            (
++                self.request_window,
++                self.request_window_memory,
++            ) = self._build_request_window(
+                 layers=swa_layer_num,
+                 page_size=swa_page_size,
+-                capacity=self.sliding_window + (online_mtp_max_draft_tokens or 0),
+-                workspace_rows=request_window_workspace_rows(
+-                    self.num_req_slots,
+-                    self.sliding_window,
+-                    online_mtp_max_draft_tokens or 0,
+-                ),
+-                kv_layout=self._window_kv_layout(),
+-            )
+-            self.request_window_memory = RequestWindowMemory(
+-                window_spec,
+                 dtype=dtype,
+                 device=device,
+                 enable_memory_saver=enable_memory_saver,
++                draft_tokens=online_mtp_max_draft_tokens or 0,
+             )
+-            self.request_window = self.request_window_memory.view
+         elif uses_draft_swa_ring():
+             # The DSpark draft writes SWA rows only from target hidden states, never
+             # while attending, so it addresses its ring directly with no workspace.
+@@ -1874,6 +1858,39 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
+         pool role; the default keeps the model-level value."""
+         return self.kv_layout
+
++    def _build_request_window(
++        self,
++        *,
++        layers: int,
++        page_size: int,
++        dtype: torch.dtype,
++        device: str,
++        enable_memory_saver: bool,
++        draft_tokens: int,
++    ):
++        """Create the encoder-replay request window; NPU subclasses replace the
++        packed-page window with their row representation."""
++        from sglang.srt.mem_cache.dsv41_request_window import (
++            RequestWindowSpec,
++            request_window_workspace_rows,
++        )
++        from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
++
++        spec = RequestWindowSpec.create(
++            num_slots=self.num_req_slots,
++            layers=layers,
++            page_size=page_size,
++            capacity=self.sliding_window + draft_tokens,
++            workspace_rows=request_window_workspace_rows(
++                self.num_req_slots, self.sliding_window, draft_tokens
++            ),
++            kv_layout=self._window_kv_layout(),
++        )
++        memory = RequestWindowMemory(
++            spec, dtype=dtype, device=device, enable_memory_saver=enable_memory_saver
++        )
++        return memory.view, memory
++
+     def compressed_kv_layout(self, compress_ratio: int) -> KVLayout:
+         """See :func:`resolve_compressed_kv_layout`."""
+         layout = resolve_compressed_kv_layout(
+diff --git a/python/sglang/srt/mem_cache/dsv41_request_window.py b/python/sglang/srt/mem_cache/dsv41_request_window.py
+index 4f80e0e4df3acf47fe46663e61eed0e1d6f73ad3..4abd963208bee8c9884d34630e35046e993cbe51 100644
+--- a/python/sglang/srt/mem_cache/dsv41_request_window.py
++++ b/python/sglang/srt/mem_cache/dsv41_request_window.py
+@@ -100,16 +100,26 @@ def window_layout(
+     floor: Optional[torch.Tensor] = None,
+     num_groups: Optional[int] = None,
+     padded_rows: Optional[int] = None,
++    row_offsets: Optional[
++        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
++    ] = None,
++    emit_write_loc: bool = True,
+ ):
+-    """padded_rows is set for the prefill CUDA graph, which pads the layout to that
+-    many query rows past the live ones in req and pos."""
++    """padded_rows pads the layout past the live rows; emit_write_loc=False lets
++    A3 callers overwrite write_loc later (padded_rows requires the default)."""
+     n = pos.numel()
+     if n == 0:
+         raise ValueError("request-window layout needs at least one query")
+-    if req.is_cuda and not _is_hip:
++    if padded_rows is not None and not emit_write_loc:
++        raise ValueError("padded_rows requires emit_write_loc")
++    # torch_npu aliases Tensor.is_cuda to is_npu, so select the CUDA kernel by
++    # the device type instead of the tensor flag.
++    if req.device.type == "cuda" and not _is_hip:
+         from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
+
+-        group, first, last = _first_row_offsets(req)
++        group, first, last = (
++            _first_row_offsets(req) if row_offsets is None else row_offsets[:3]
++        )
+         if (
+             num_groups is not None
+             and resolve_level() >= InvariantCheckLevel.WARN
+@@ -134,13 +144,24 @@ def window_layout(
+     req = req.to(torch.int64)
+     pos = pos.to(torch.int64)
+     device = pos.device
+-    groups = n if num_groups is None else int(num_groups)
++    # Planned offsets contain group, first row, last row, and request starts.
++    groups = (
++        (n if row_offsets is None else row_offsets[3].numel())
++        if num_groups is None
++        else int(num_groups)
++    )
+     offset = torch.arange(n, device=device)
+-    group, group_first, group_last = _first_row_offsets(req)
++    group, group_first, group_last = (
++        _first_row_offsets(req) if row_offsets is None else row_offsets[:3]
++    )
+     first_pos = pos - (offset - group_first)
+     history_rows = groups * window
+
+-    write_loc = (history_rows + offset).to(torch.int32)
++    write_loc = (
++        (history_rows + offset).to(torch.int32)
++        if emit_write_loc
++        else torch.empty(0, dtype=torch.int32, device=device)
++    )
+     lookback = torch.arange(window, device=device)
+     seen_pos = pos[:, None] - lookback
+     old = seen_pos < first_pos[:, None]
+@@ -153,23 +174,37 @@ def window_layout(
+     indices = torch.where(valid, torch.where(old, old_loc, new_loc), -1).to(torch.int32)
+     lengths = valid.sum(-1).to(torch.int32)
+
+-    g_req = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
+-        0, group, req
+-    )
+-    g_first = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
+-        0, group, first_pos
+-    )
+-    g_live = torch.zeros(groups, dtype=torch.bool, device=device).scatter_(
+-        0, group, torch.ones_like(group, dtype=torch.bool)
+-    )
++    if row_offsets is None:
++        g_req = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
++            0, group, req
++        )
++        g_first = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
++            0, group, first_pos
++        )
++        g_live = torch.zeros(groups, dtype=torch.bool, device=device).scatter_(
++            0, group, torch.ones_like(group, dtype=torch.bool)
++        )
++    else:
++        first_rows = row_offsets[3]
++        g_req = req[first_rows]
++        g_first = pos[first_rows]
++        g_live = torch.ones_like(g_req, dtype=torch.bool)
+     history_pos = (g_first[:, None] - window + lookback[None, :]).flatten()
+-    history_valid = (history_pos >= 0) & g_live.repeat_interleave(window)
++    history_valid = (history_pos >= 0) & g_live.repeat_interleave(
++        window, output_size=history_rows
++    )
+     if floor is not None:
+-        g_floor = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
+-            0, group, floor
++        g_floor = (
++            torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
++                0, group, floor
++            )
++            if row_offsets is None
++            else floor[first_rows]
++        )
++        history_valid &= history_pos >= g_floor.repeat_interleave(
++            window, output_size=history_rows
+         )
+-        history_valid &= history_pos >= g_floor.repeat_interleave(window)
+-    history_req = g_req.repeat_interleave(window)
++    history_req = g_req.repeat_interleave(window, output_size=history_rows)
+     history_loc = torch.arange(history_rows, device=device)
+     history_src = torch.where(
+         history_valid, history_req * capacity + history_pos % capacity, zero_row
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index d6a408930b94cff2fbe0f3131c117cd451bd56c1..71015a49e1228dc76b6de531472f5e26196f329a 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -2241,7 +2241,9 @@ class KVCacheConfigurator:
+             unified_fp8=unified_fp8,
+             kv_source_layers=kv_source_layers,
+             full_size=full_max_total_num_tokens,
+-            **({"is_draft_worker": self.is_draft_worker} if not _is_npu else {}),
++            # Register swa_valid_from as PD request-row state on every platform;
++            # a PD decode (barred from the encoder window) misses its peer's mark.
++            is_draft_worker=self.is_draft_worker,
+             **kv_layout_kwargs,
+         )
+         if not self.is_draft_worker:
+@@ -3173,7 +3175,13 @@ class KVCacheConfigurator:
+                 or is_compressed_kv_model
+                 or self.hybrid_gdn_config is not None
+             ):
+-                if self.is_hybrid_swa:
++                # Encoder replay uses request-window SWA storage. A zero-size SWA
++                # allocator would report no capacity and block every prefill.
++                effective_hybrid_swa = self.is_hybrid_swa and not (
++                    isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
++                    and not token_to_kv_pool.needs_paged_swa_allocator
++                )
++                if effective_hybrid_swa:
+                     # DSV4 on NPU: SWA allocator subclass that also drives the
+                     # c4/c128 allocators, producing a DSV4OutCacheLoc per alloc.
+                     # V4.1 (compress_ratios 1/2) is excluded: its compressed
+diff --git a/python/sglang/srt/model_executor/pool_configurator.py b/python/sglang/srt/model_executor/pool_configurator.py
+index a88f2d4a28c39114bfa95b922faf9f0eb2ddbe12..cb9ae8b7d9160c6e701b71263e6d7263c99b579b 100644
+--- a/python/sglang/srt/model_executor/pool_configurator.py
++++ b/python/sglang/srt/model_executor/pool_configurator.py
+@@ -1406,6 +1406,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
+             use_bf16_indexer=self._npu_low_ratio_bf16,
+         )
+
++        # Resolve backend row widths once this stage's KV owners are known.
++        self._init_row_bytes(cfg.compress_ratios)
++
+         # kvc.sliding_window_size is None on a runner without SWA layers.
+         self._swa_ring_size = get_swa_ring_size(cfg.window_size, self.is_speculative)
+         self._spec_infl = 1.0
+@@ -1507,6 +1510,25 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
+             self.request_window_bytes = max(
+                 self.request_window_bytes, window_spec.nbytes + draft_ring_bytes
+             )
++            from sglang.srt.platforms import current_platform
++
++            exact_window_bytes = current_platform.request_window_nbytes(
++                num_slots=request_slots,
++                layers=layers,
++                page_size=self.page_size,
++                capacity=(
++                    self.sliding_window_size + self.online_c128_mtp_max_draft_tokens
++                ),
++                workspace_rows=window_spec.workspace_rows,
++                qk_nope_head_dim=self.qk_nope_head_dim,
++                qk_rope_head_dim=self.qk_rope_head_dim,
++                draft_ring_size=draft_ring_size,
++                draft_ring_layers=draft_ring_layers,
++            )
++            if exact_window_bytes is not None:
++                self.request_window_bytes = max(
++                    self.request_window_bytes, exact_window_bytes
++                )
+             if not self.paged_draft_layers:
+                 self.swa_ratio = 0
+         self.swa_prefix_tails = self._resolve_swa_prefix_tails()
+@@ -1573,6 +1595,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
+                     "DSV4 compressed attention: online c128 enabled (ring_size=1)"
+                 )
+
++    def _init_row_bytes(self, model_ratios: list[int]) -> None:
++        """Allow a backend configurator to apply its physical row widths."""
++
+     def num_layers(self, ratio: int) -> int:
+         """Layers of this stage owning ratio's compressed storage."""
+         return len(self.stage_owner_layers.get(ratio, ()))
+@@ -1643,8 +1668,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
+         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
+         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
+         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
+-            if self._npu_low_ratio_bf16 and compress_ratio in (0, 1, 2):
+-                return self.attn_head_dim * torch.bfloat16.itemsize
+             return self.kv_bytes
+         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+             resolve_compressed_kv_layout,
+@@ -1703,32 +1726,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
+     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
+         """Reserved main/indexer pages beyond the token-scaled low-ratio bytes."""
+         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
+-            if self._npu_low_ratio_bf16:
+-                from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+-                    DSV41_INDEX_PAGE_SIZE,
+-                )
+-
+-                # A3 physical NPU pools reserve one page beyond their `size`.
+-                # Indexer size already includes the reserved FULL logical page.
+-                # Include SWA's reserved page here as well (not in the token
+-                # coefficient, regardless of whether SWA uses cap or ratio sizing).
+-                padding = (
+-                    self.page_size
+-                    * self._get_paged_kv_bytes_per_token()
+-                    * (self.num_layers_total + self._npu_dspark_draft_layers)
+-                )
+-                for ratio in (1, 2):
+-                    page = self.page_size // ratio
+-                    size = (full_tokens + self.page_size) // ratio
+-                    index_slots = (
+-                        (size + DSV41_INDEX_PAGE_SIZE + 1) // DSV41_INDEX_PAGE_SIZE
+-                    ) * DSV41_INDEX_PAGE_SIZE
+-                    padding += self.num_layers(ratio) * (
+-                        page * self._get_paged_kv_bytes_per_token(ratio)
+-                        + (index_slots - full_tokens // ratio)
+-                        * self.low_ratio_index_bytes
+-                    )
+-                return padding
+             return 0
+         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+             DSV41_INDEX_PAGE_SIZE,
+@@ -2053,6 +2050,12 @@ def create_memory_pool_configurator(
+             )
+
+             return Ernie5_5PoolConfigurator(kvc)
++        if _is_npu:
++            from sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator import (
++                DSV4NPUPoolConfigurator,
++            )
++
++            return DSV4NPUPoolConfigurator(kvc)
+         return DSV4PoolConfigurator(kvc)
+     if kvc.is_hybrid_swa:
+         if SWARequestCapPoolConfigurator.is_applicable(kvc):
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index 73cda8fbe4f1dae44e9c31b704dd35f7f3c53f9e..0e635301e3baa1a583fc5f8a07f9c6b91848e287 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -4209,8 +4209,12 @@ class DeepseekV4Model(nn.Module):
+             and forward_batch.forward_mode.is_extend_without_speculative()
+         ):
+             attn_backend = get_attn_backend()
+-            tail = attn_backend.tail_forward_metadata.late_layer_tail
+-            self._check_late_layer_tail_readers(forward_batch, tail)
++            # Without a request window and with a non-zero floor the backend
++            # falls back to a full extend: no tail metadata, every late row runs.
++            tail_metadata = attn_backend.tail_forward_metadata
++            if tail_metadata is not None:
++                tail = tail_metadata.late_layer_tail
++                self._check_late_layer_tail_readers(forward_batch, tail)
+         tail_in_graph = (
+             tail is not None
+             and tail.scatter_indices is not None
+@@ -5194,7 +5198,12 @@ class DeepseekV4ForCausalLM(
+             and self.model.late_layer_start is not None
+             and forward_batch.forward_mode.is_extend_without_speculative()
+         ):
+-            return get_attn_backend().tail_forward_metadata.late_layer_tail
++            # A full-extend fallback publishes no tail metadata: hidden states
++            # are already in the plain row layout.
++            tail_metadata = get_attn_backend().tail_forward_metadata
++            if tail_metadata is None:
++                return None
++            return tail_metadata.late_layer_tail
+         return None
+
+     def postprocess_cp_output(self, hidden_states, forward_batch):
+diff --git a/python/sglang/srt/models/deepseek_v4_mhc.py b/python/sglang/srt/models/deepseek_v4_mhc.py
+index a11611402b154eb581a3a8a4ed4f22d190d2808a..26e80d1f40ea32ff85345ead2ff04f287e41c3bb 100644
+--- a/python/sglang/srt/models/deepseek_v4_mhc.py
++++ b/python/sglang/srt/models/deepseek_v4_mhc.py
+@@ -577,6 +577,7 @@ def _npu_combine_premix(
+         cfg.sinkhorn_iters,
+         cfg.eps,
+         cfg.rms_eps,
++        impl="cann_recipes_infer_cann920",
+         pre_mix=apply_pre,
+         return_pre=True,
+     )
+diff --git a/python/sglang/srt/platforms/interface.py b/python/sglang/srt/platforms/interface.py
+index 001e6175eea8fa138849109ea569185210f471ac..fce5abc0a6bdf46aca7753a86907ca2b3786db0d 100644
+--- a/python/sglang/srt/platforms/interface.py
++++ b/python/sglang/srt/platforms/interface.py
+@@ -295,6 +295,10 @@ class SRTPlatform(DeviceMixin):
+         """Whether this platform supports a draft backend for an algorithm."""
+         return False
+
++    def request_window_nbytes(self, **kwargs) -> Optional[int]:
++        """Return exact request-window bytes, or None for default pool sizing."""
++        return None
++
+     def support_mamba_cache_extra_buffer(self) -> bool:
+         """Whether this out-of-tree platform supports Mamba cache snapshots."""
+         return False
+diff --git a/python/sglang/srt/platforms/npu.py b/python/sglang/srt/platforms/npu.py
+index ecc43c3308f417dca2c63e8444fa7210764a14d5..b78a97b1a80cbcaa2cde6f306b35151c400f26b1 100644
+--- a/python/sglang/srt/platforms/npu.py
++++ b/python/sglang/srt/platforms/npu.py
+@@ -88,3 +88,10 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
+         )
+
+         destroy_mega_moe_buffers()
++
++    def request_window_nbytes(self, **kwargs) -> int:
++        from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
++            request_window_nbytes,
++        )
++
++        return request_window_nbytes(**kwargs)
+diff --git a/test/registered/unit/model_executor/test_pool_configurator.py b/test/registered/unit/model_executor/test_pool_configurator.py
+index 9410ee3cb16fd15d756c81575cd4f6c650989ac1..84382cbbe34e7a055eb82c6e0bf5fdbd1681d877 100644
+--- a/test/registered/unit/model_executor/test_pool_configurator.py
++++ b/test/registered/unit/model_executor/test_pool_configurator.py
+@@ -1994,9 +1994,14 @@ class TestSWAPoolFloor(CustomTestCase):
+                 dflash_draft_num_layers=40, dspark_num_stages=3
+             ),
+         )
+-        with patch(
+-            "sglang.srt.model_executor.pool_configurator.uses_draft_swa_ring",
+-            return_value=draft_ring,
++        from sglang.srt.platforms.interface import SRTPlatform
++
++        with (
++            patch("sglang.srt.platforms.current_platform", SRTPlatform()),
++            patch(
++                "sglang.srt.model_executor.pool_configurator.uses_draft_swa_ring",
++                return_value=draft_ring,
++            ),
+         ):
+             return DSV4PoolConfigurator(kvc)
+
+@@ -2255,15 +2260,25 @@ class TestDSV4LowRatioBudget(CustomTestCase):
+
+     @contextlib.contextmanager
+     def _planner(
+-        self, layout, option, page_size, index_page_size, ratios, sources, stage=None
++        self,
++        layout,
++        option,
++        page_size,
++        index_page_size,
++        ratios,
++        sources,
++        stage=None,
++        *,
++        npu=False,
+     ):
+         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+-        from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
++        from sglang.srt.model_executor import pool_configurator
+
+         mr = _make_model_runner(
+             self,
+             num_layers=len(ratios),
+             page_size=page_size,
++            is_hybrid_swa=True,
+             sliding_window_size=128,
+             max_running_requests=2,
+         )
+@@ -2283,22 +2298,26 @@ class TestDSV4LowRatioBudget(CustomTestCase):
+         mr.server_args = get_server_args()
+         mr.kv_cache_dtype_str = "fp8_e4m3"
+         mr.model_config.qk_nope_head_dim = 448
++        mr.model_config.qk_rope_head_dim = 64
+         mr.model_config.index_head_dim = 128
+         mr.model_config.compress_ratios = ratios
++        mr.model_config.mla_layer_ids = []
+         mr.model_config.window_size = 128
++        mr.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
+         mr.model_config.hf_config.kv_source_layer_ids = sources
+         if stage is not None:
+             mr.layer_info.start_layer, mr.layer_info.end_layer = stage
+             mr.pp_size = 2
+         module = "sglang.srt.mem_cache.deepseek_v4_memory_pool"
+         with (
++            patch.object(pool_configurator, "_is_npu", npu),
+             patch(
+                 f"{module}.select_dsv4_kv_layout",
+                 return_value=(KVLayout(layout), option),
+             ),
+             patch(f"{module}.DSV41_INDEX_PAGE_SIZE", index_page_size),
+         ):
+-            planner = DSV4PoolConfigurator(mr)
++            planner = pool_configurator.create_memory_pool_configurator(mr)
+             # Isolate global KV and its request-scoped pair state. SWA's existing
+             # ratio/cap/replay tests above cover its separate budget contract.
+             planner.swa_cap_tokens = 0
+@@ -2395,6 +2414,65 @@ class TestDSV4LowRatioBudget(CustomTestCase):
+                 planner.calculate_pool_sizes(budget, 256).max_total_num_tokens, 512
+             )
+
++    def test_npu_v4_budget_uses_bf16_kv_rows(self):
++        npu_utils = "sglang.srt.hardware_backend.npu.utils"
++        with (
++            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
++            self._planner("v4", None, 128, 128, [4, 128], [], npu=True) as planner,
++        ):
++            planner.swa_cap_tokens = 1280
++            planner.bytes_per_full_token = planner._get_bytes_per_full_token()
++            logical_swa = 1280 * 1024 * 2 + 80 * (512 + 128) * 4 * 4
++            self.assertEqual(planner._get_swa_fixed_bytes(), logical_swa)
++            budget = logical_swa + 3200 * (1024 + 130) + 100 * 1024 + 640 * 512 * 2 * 4
++            self.assertEqual(
++                planner.calculate_pool_sizes(budget, 128).max_total_num_tokens, 12800
++            )
++            self.assertEqual(
++                planner.calculate_pool_sizes(budget - 1, 128).max_total_num_tokens,
++                12672,
++            )
++            planner.swa_cap_tokens = None
++            planner.swa_ratio = 0.1
++            self.assertEqual(
++                planner._get_low_ratio_kv_padding_bytes(12800),
++                128 * 1024 * 2,
++            )
++
++    def test_npu_v41_budget_uses_distinct_swa_and_compressed_rows(self):
++        npu_utils = "sglang.srt.hardware_backend.npu.utils"
++        with (
++            patch(f"{npu_utils}.is_npu_arch35", return_value=True),
++            self._planner(
++                "v41", None, 128, 128, [1, 2, 2], [0, 1], npu=True
++            ) as planner,
++        ):
++            planner.swa_cap_tokens = 384
++            planner.bytes_per_full_token = planner._get_bytes_per_full_token()
++            # All three layers own SWA; only the two sources own compressed
++            # rows. Indexer storage includes the reserved FULL and index pages.
++            budget = (
++                512 * 544 * 3 + (640 + 320) * 320 + (768 + 384) * 68 + 10 * 512 * 2 * 4
++            )
++            self.assertEqual(
++                planner.calculate_pool_sizes(budget, 128).max_total_num_tokens, 512
++            )
++            self.assertEqual(
++                planner.calculate_pool_sizes(budget - 1, 128).max_total_num_tokens, 384
++            )
++
++    def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
++        npu_utils = "sglang.srt.hardware_backend.npu.utils"
++        npu_layout = "sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout"
++        with (
++            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
++            patch(f"{npu_layout}.get_a3_c2_state_bank_count", return_value=6),
++            self._planner("v41", None, 128, 128, [2], [0], npu=True) as planner,
++        ):
++            planner.ring_sizes[2] = 8
++            # Six banks, one guard ring, and one guard row round to eight rings.
++            self.assertEqual(planner._get_c2_state_fixed_bytes(2), 64 * 2 * 512 * 4)
++
+     def test_no_low_ratio_owners_add_no_padding(self):
+         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+
+@@ -2416,12 +2494,11 @@ class TestDSV4LowRatioBudget(CustomTestCase):
+
+         # Exercise sizing guards only; this does not assert these backends can
+         # serve a low-ratio model or use the FlashMLA layouts.
+-        for unified, npu, backend, kv_bytes in (
+-            (True, False, "flashmla", 1024),
+-            (False, True, "flashmla", 584),
+-            (False, False, "trtllm", 512),
++        for unified, backend, kv_bytes in (
++            (True, "flashmla", 1024),
++            (False, "trtllm", 512),
+         ):
+-            with self.subTest(unified=unified, npu=npu, backend=backend):
++            with self.subTest(unified=unified, backend=backend):
+                 _publish_config(self, dsv4_attn_backend=backend)
+                 planner = object.__new__(DSV4PoolConfigurator)
+                 planner._unified = unified
+@@ -2429,7 +2506,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
+                 planner.low_ratio_index_bytes = 68
+                 planner.stage_owner_layers = {1: [0], 2: [1]}
+                 with (
+-                    patch("sglang.srt.model_executor.pool_configurator._is_npu", npu),
++                    patch("sglang.srt.model_executor.pool_configurator._is_npu", False),
+                     patch(
+                         "sglang.srt.mem_cache.deepseek_v4_memory_pool.select_dsv4_kv_layout",
+                         side_effect=AssertionError(
+diff --git a/test/registered/unit/npu/attention/test_npu_ascend_dsv4_backend.py b/test/registered/unit/npu/attention/test_npu_ascend_dsv4_backend.py
+index e84bed7301a21495fa54b38cb970ab6e9dff1aa5..1d2956ac3b4ce99f520bcc2c2c9e5158c0af1030 100644
+--- a/test/registered/unit/npu/attention/test_npu_ascend_dsv4_backend.py
++++ b/test/registered/unit/npu/attention/test_npu_ascend_dsv4_backend.py
+@@ -57,27 +57,6 @@ _ds2_stub = ModuleType("sglang.srt.models.deepseek_v2")
+ _ds2_stub._is_hip = False
+ sys.modules.setdefault("sglang.srt.models.deepseek_v2", _ds2_stub)
+
+-# Stub eagle_utils with a faithful per_step_draft_out_cache_loc.
+-_eagle_stub = ModuleType("sglang.srt.speculative.eagle_utils")
+-
+-
+-def _per_step_draft_out_cache_loc(out_cache_loc, batch_size, topk, num_steps):
+-    expected = batch_size * topk * num_steps
+-    assert out_cache_loc.shape[0] == expected, (
+-        f"out_cache_loc.shape[0]={out_cache_loc.shape[0]} != "
+-        f"batch_size * topk * num_steps = {batch_size}*{topk}*{num_steps}={expected}"
+-    )
+-    return (
+-        out_cache_loc.view(batch_size, topk, num_steps)
+-        .permute(2, 0, 1)
+-        .reshape(num_steps, -1)
+-    )
+-
+-
+-_eagle_stub.per_step_draft_out_cache_loc = _per_step_draft_out_cache_loc
+-sys.modules.setdefault("sglang.srt.speculative", ModuleType("sglang.srt.speculative"))
+-sys.modules.setdefault("sglang.srt.speculative.eagle_utils", _eagle_stub)
+-
+ from sglang.srt.disaggregation.base.conn import StateType
+ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
+     C4IndexerAscendBackendMixin,
+@@ -866,11 +845,13 @@ class TestSparseAttentionMetadata(unittest.TestCase):
+             backend._dsv4_head_dim = 512
+             backend._dsv4_has_c4 = False
+             backend._dsv4_has_c128 = False
++            backend.token_to_kv_pool = SimpleNamespace(swa_valid_from=None)
+
+             forward_batch = SimpleNamespace(
+                 spec_info=SimpleNamespace(draft_token_num=2),
+                 seq_lens=seqused_kv,
+                 out_cache_loc=torch.zeros(4, dtype=torch.int64),
++                req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+             )
+             backend._init_dspark_sparse_metadata(forward_batch)
+             backend._kernel_metadata_from_parts(
+diff --git a/test/registered/unit/npu/attention/test_npu_dsv41_low_ratio_backend.py b/test/registered/unit/npu/attention/test_npu_dsv41_low_ratio_backend.py
+index 2cc5abcf035861c1072de52759bb8527b2592f44..cd8bdbbd6c055c828684d9a3d9c9a49c6e2ccf86 100644
+--- a/test/registered/unit/npu/attention/test_npu_dsv41_low_ratio_backend.py
++++ b/test/registered/unit/npu/attention/test_npu_dsv41_low_ratio_backend.py
+@@ -81,11 +81,17 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+     DSV4NPUTokenToKVPool,
+     DSV41NPUSingleKVPool,
+ )
++from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
++    NPURequestWindow,
++    NPURequestWindowController,
++    NPURequestWindowSpec,
++)
+ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+     DSV41_INDEX_PAGE_SIZE,
+     get_dsv4_indexer_bytes_per_token,
+ )
++from sglang.srt.mem_cache.dsv41_request_window import WindowLayout
+ from sglang.srt.mem_cache.registry import create_unified_radix_cache
+ from sglang.srt.mem_cache.unified_cache.components import ComponentType
+
+@@ -634,6 +640,163 @@ class TestCompact1d(unittest.TestCase):
+
+
+ class TestWindowIndices(unittest.TestCase):
++    def test_request_window_prefill_layout_checks_counts_and_floors(self):
++        slots = torch.tensor([1, 2, 3])
++        positions = torch.cat((torch.arange(3, 5), torch.arange(30, 50)))
++        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
++            spec = NPURequestWindowSpec.create(
++                num_slots=4,
++                layers=1,
++                page_size=4,
++                capacity=16,
++                workspace_rows=128,
++                row_dim=4,
++                row_dtype=dtype,
++            )
++            state = torch.empty((1, spec.state_rows, 4), dtype=dtype)
++            workspace = torch.empty((spec.workspace_rows, 4), dtype=dtype)
++            state.view(torch.uint8).zero_()
++            workspace.view(torch.uint8).zero_()
++            window = NPURequestWindow(
++                spec,
++                state=state,
++                workspace=workspace,
++                tags=torch.full((1, spec.tag_rows), -1, dtype=torch.int64),
++            )
++            for counts in ([2, 20, 0], [2, 0, 20]):
++                for floors in ((0, 0), (2, 29), (5, 35)):
++                    with self.subTest(dtype=dtype, counts=counts, floors=floors):
++                        floor = torch.tensor([floors[0]] * 2 + [floors[1]] * 20)
++                        layout = window.build_layout(
++                            slots,
++                            positions,
++                            extend_lens_cpu=counts,
++                            window=8,
++                            floor=floor,
++                        )
++                        self.assertIsInstance(layout, WindowLayout)
++                        self.assertEqual(layout.kv_lens[counts.index(0)].item(), 0)
++                        logical_positions = torch.cat((layout.history_pos, layout.pos))
++                        for row, position in enumerate(positions.tolist()):
++                            group = 0 if row < 2 else 1
++                            indices = layout.indices[row, : layout.lengths[row]].long()
++                            visible = logical_positions[indices]
++                            expected = list(
++                                range(max(0, floors[group], position - 7), position + 1)
++                            )
++                            self.assertEqual(sorted(visible.tolist()), expected)
++                        self.assertEqual(layout.commit_dst.unique().numel(), 18)
++                        valid = layout.history_valid
++                        src = layout.history_src[valid]
++                        byte_state = state.view(torch.uint8)[0]
++                        width = byte_state.shape[-1]
++                        history = (
++                            layout.history_pos[valid].byte()[:, None].expand(-1, width)
++                        )
++                        byte_state.index_copy_(0, src, history)
++                        window.tags[0].index_copy_(0, src, layout.history_pos[valid])
++                        window.activate(layout)
++                        staged = window.buffer(0).view(torch.uint8)
++                        staged.index_copy_(
++                            0,
++                            layout.write_loc.long(),
++                            positions.byte()[:, None].expand(-1, width),
++                        )
++                        window.commit(0)
++                        self.assertTrue(
++                            torch.equal(
++                                window.tags[0, layout.commit_dst], layout.commit_tags
++                            )
++                        )
++                        self.assertTrue(
++                            torch.equal(
++                                byte_state[layout.commit_dst],
++                                layout.commit_tags.byte()[:, None].expand(-1, width),
++                            )
++                        )
++
++            counts = [3, 3, 3]
++            live = torch.tensor([True] * 3 + [False] * 6)
++            layout = window.build_layout(
++                torch.tensor([1, 0, 0]),
++                torch.cat((torch.arange(8, 11), torch.zeros(6, dtype=torch.int64))),
++                extend_lens_cpu=counts,
++                window=8,
++                live=live,
++                graph=True,
++            )
++            self.assertEqual(layout.lengths.tolist(), [8, 8, 8, 0, 0, 0, 0, 0, 0])
++            self.assertTrue(torch.equal(layout.commit_mask, live))
++            self.assertTrue((layout.write_loc[~live] == 127).all())
++            self.assertTrue((layout.commit_dst[~live] == window.sink_row).all())
++            pointers = {
++                name: getattr(layout, name).data_ptr()
++                for name in layout.__struct_fields__
++                if torch.is_tensor(getattr(layout, name))
++            }
++            refreshed = window.build_layout(
++                torch.tensor([2, 3, 0]),
++                torch.cat(
++                    (
++                        torch.arange(20, 23),
++                        torch.arange(40, 43),
++                        torch.zeros(3, dtype=torch.int64),
++                    )
++                ),
++                extend_lens_cpu=counts,
++                window=8,
++                live=torch.tensor([True] * 6 + [False] * 3),
++                graph=True,
++            )
++            layout.copy_(refreshed)
++            for name, address in pointers.items():
++                self.assertEqual(getattr(layout, name).data_ptr(), address)
++                self.assertTrue(
++                    torch.equal(getattr(layout, name), getattr(refreshed, name))
++                )
++            self.assertEqual(layout.req.tolist(), [2] * 3 + [3] * 3 + [0] * 3)
++
++            controller = NPURequestWindowController(
++                window=window,
++                page_size=4,
++                sliding_window=8,
++                device=torch.device("cpu"),
++                graph_metadata=lambda: {},
++                graph_tokens_per_req=3,
++            )
++            for mode, width in (
++                (dsv4_backend.ForwardMode.DECODE, 1),
++                (dsv4_backend.ForwardMode.TARGET_VERIFY, 3),
++            ):
++                fb = SimpleNamespace(
++                    forward_mode=mode,
++                    batch_size=3,
++                    spec_info=SimpleNamespace(draft_token_num=width),
++                    req_pool_indices_cpu=torch.tensor([1, 0, 0]),
++                    positions=torch.arange(10, 10 + 3 * width),
++                    out_cache_loc=torch.tensor([4] * width + [0] * (2 * width)),
++                    seq_lens_cpu=torch.tensor([10 + width, 0, 0]),
++                )
++                fm = SimpleNamespace()
++                controller.init_forward(fm, fb)
++                self.assertIs(window.layout, fm.request_window_layout)
++                self.assertIs(fm.swa_loc, window.layout.write_loc)
++                self.assertTrue((fm.swa_loc[width:] == 127).all())
++                self.assertTrue((window.layout.lengths[width:] == 0).all())
++
++        for bad_counts in ([2, 19, 0], [2, 21, 0]):
++            with (
++                self.subTest(counts=bad_counts),
++                self.assertRaisesRegex(ValueError, "rows for"),
++            ):
++                window.build_layout(
++                    slots, positions, extend_lens_cpu=bad_counts, window=8
++                )
++        with self.assertRaisesRegex(ValueError, "request slots"):
++            window.build_layout(
++                slots[:2], positions, extend_lens_cpu=[2, 20, 0], window=8
++            )
++
+     def test_causal_window_is_left_clamped_and_none_padded(self):
+         backend = _low_ratio_backend(window=4)
+         batch = _batch(
+@@ -1827,7 +1990,10 @@ class TestV41PoolWriteDispatch(unittest.TestCase):
+     def test_swa_buffer_routes_a_v41_pool_to_the_fp8_writer(self):
+         pool = _dsv41_llm_pool(544, torch.float8_e4m3fn, NPUDSV4KVLayout.V41_SWA_FP8)
+         ns = SimpleNamespace(
+-            swa_kv_pool=pool, _swa_local_layer_id=lambda layer_id: layer_id
++            swa_kv_pool=pool,
++            _swa_local_layer_id=lambda layer_id: layer_id,
++            request_window=None,
++            swa_req_ring_size=None,
+         )
+         writer = MagicMock()
+         ns._write_dsv41_packed_kv = writer
+@@ -1841,6 +2007,59 @@ class TestV41PoolWriteDispatch(unittest.TestCase):
+             layout=NPUDSV4KVLayout.V41_SWA_FP8,
+         )
+
++    def test_fused_swa_writer_routes_dead_rows_by_storage(self):
++        for storage in ("paged", "draft_ring", "workspace"):
++            with self.subTest(storage=storage):
++                buffer = torch.full((3, 4, 1, 4), 7, dtype=torch.bfloat16)
++                rows = buffer.view(12, 4)
++                pool = object.__new__(DSV4NPUTokenToKVPool)
++                pool.swa_kv_pool = SimpleNamespace(
++                    size=8,
++                    layout=NPUDSV4KVLayout.V4_BF16,
++                    kv_buffer=[buffer],
++                )
++                pool.swa_req_ring_size = 4 if storage == "draft_ring" else None
++                pool.request_window = None
++                pool._swa_local_layer_id = lambda layer_id: 0
++                pool._window_kv_layout = lambda: NPUDSV4KVLayout.V41_BF16
++                if storage == "workspace":
++                    pool.request_window = SimpleNamespace(
++                        buffer=lambda layer_id: rows,
++                    )
++                cache = torch.tensor([[3] * 4, [9] * 4], dtype=torch.bfloat16)
++                rope = dsv4_backend.Dsv4NpuRoPE
++                with (
++                    patch.object(
++                        dsv4_memory_pool.torch_npu,
++                        "npu_rms_norm",
++                        return_value=(cache, None),
++                    ),
++                    patch.object(
++                        rope,
++                        "for_freqs",
++                        return_value=SimpleNamespace(
++                            get_cos_sin=MagicMock(return_value=(None, None))
++                        ),
++                    ),
++                    patch.object(rope, "apply_rotary_mul_inplace"),
++                ):
++                    pool.set_swa_key_buffer_radix_fused_norm_rope(
++                        layer_id=0,
++                        swa_loc=torch.tensor([-1, 4]),
++                        kv=cache,
++                        kv_weight=torch.ones(4),
++                        eps=1e-6,
++                        freqs_cis=torch.empty(1, 2),
++                        positions=torch.tensor([0, 1]),
++                    )
++                torch.testing.assert_close(rows[4], cache[1])
++                if storage == "paged":
++                    torch.testing.assert_close(rows[0], cache[0])
++                else:
++                    sink = {"draft_ring": 8, "workspace": 11}[storage]
++                    self.assertTrue((rows[sink] == 0).all())
++                    self.assertTrue((rows[0] == 7).all())
++
+
+ def _metadata_recorder(shape):
+     """Operator stub that records its call and answers a probe-shaped tensor."""

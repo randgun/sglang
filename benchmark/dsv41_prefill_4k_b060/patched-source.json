@@ -1,0 +1,8 @@
+{
+  "sglang.srt.environ": "8146d61f1a5d4025356ffcd61514e53e07c9bd96199b6cd463bb7e79b89b0e83",
+  "sglang.srt.hardware_backend.npu.quantization.fp4_moe_methods": "e1db5e500b8b547629f71b4d23c495a2ee3545b7ece3abfe263a493db3464403",
+  "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend": "7cba4c56369550eca4c4399266d0a55a6be087257efc1c5b3dcbff6463b35498",
+  "sglang.srt.hardware_backend.npu.dsv4.tail_reader_graph": "b060a6cb0278a2d3d53f32c0ccf387ca3483412eb0bccc7ab619a22de89c9dc9",
+  "sglang.srt.models.deepseek_v4": "15f14db104542be0dc1bcf24b25428c5e2ad99959b752df877c01b6f8c5ac1fa",
+  "sglang.srt.hardware_backend.npu.dsv4.tail_sparse_index_graph": "5c2d4fbb661b40203c93bdca89f940a00c54b8acc44609ad5597b241355a0258"
+}
