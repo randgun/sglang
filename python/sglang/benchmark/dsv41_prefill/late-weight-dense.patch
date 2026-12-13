@@ -1,0 +1,175 @@
+--- a/deep_gemm/include/deep_gemm/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
+@@ -126,7 +126,7 @@
+     constexpr uint32_t kNumInputs = kConfig.num_topk + (kConfig.num_shared_experts > 0);
+     // Extra FP32 OFF output storage in BF16 row units
+     constexpr uint32_t kNumOutputBF16Rows = not kRMSNorm and std::is_same_v<rmsnorm_type, float> ? sizeof(rmsnorm_type) / sizeof(bfloat16_t) : 0;
+-    constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows;
++    constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows + 1;  // Last row stages FP32 route weights.
+     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+     constexpr uint32_t kReservedBytes = kRMSNorm ? (1 + kFinalCombine) * kConfig.hidden * sizeof(rmsnorm_type) + sizeof(vector_float) : 0;
+     const uint32_t num_available_bytes = addr + kReservedBytes <= end_addr ? end_addr - addr - kReservedBytes : 0;
+@@ -161,7 +161,12 @@
+     const auto combine_input = kWorkspace.combine_input.get_ptr(buffer);
+     auto& stage_idx = state.stage_idx;
+     const auto emit_chunk = [&](uint32_t reduce_stage_idx, uint32_t token_idx, uint32_t channel_base,
+-                                uint32_t num_inputs, uint32_t num_channels) __aicore__ {
++                                uint32_t num_inputs, uint32_t num_channels, uint32_t valid_routes) __aicore__ {
++        const auto route_weights = reinterpret_cast<__ubuf__ float*>(ub_reduce_inputs[reduce_stage_idx].ptr()
++            + (ub_reduce_inputs.shape_m - 1) * num_chunk_channels);
++        if (num_inputs != kNumInputs)
++            copy_gm_to_ub(route_weights, kWorkspace.input.topk_weights.get_ptr(buffer, token_idx * kConfig.num_topk),
++                      1, kConfig.num_topk, kConfig.num_topk * sizeof(float), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+         notify<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
+         // Accumulate in FP32; keep widening stores separate from unread inputs
+         const auto ub_inputs = ub_reduce_inputs[reduce_stage_idx].ptr();
+@@ -177,7 +182,18 @@
+             if (channel_base == 0)
+                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
+         }
+-        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
++        if (num_inputs == kNumInputs) {
++            const auto gm_weights = reinterpret_cast<__gm__ uint32_t*>(
++                kWorkspace.input.topk_weights.get_ptr(buffer, token_idx * kConfig.num_topk));
++            [&]<size_t... I>(std::index_sequence<I...>) __aicore__ {
++                vf_combine_reduce<kRMSNorm, true>(ub_inputs, ub_output, num_inputs, num_channels,
++                    ub_square_sum.ptr(), channel_base == 0, route_weights, valid_routes, kHasSharedExperts,
++                    (I < kConfig.num_topk ? __builtin_bit_cast(float, asc_load_dev(gm_weights + I)) : 1.0f)...);
++            }(std::make_index_sequence<kNumInputs>{});
++        } else {
++            vf_combine_reduce<kRMSNorm, false>(ub_inputs, ub_output, num_inputs, num_channels,
++                ub_square_sum.ptr(), channel_base == 0, route_weights, valid_routes, kHasSharedExperts, 1.0f);
++        }
+         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
+         if constexpr (kRMSNorm) {
+             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
+@@ -248,7 +264,7 @@
+                     }
+                 }
+                 if (slot.tok != ~0u and slot.pending == 0) {
+-                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
++                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden, slot.valid);
+                     slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
+                 }
+             }
+@@ -300,17 +316,19 @@
+                 wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
+ 
+             // Pack valid routed inputs, then shared output, preserving accumulation order.
+-            uint32_t num_inputs = 0;
++            uint32_t num_inputs = 0, valid_routes = 0;
+             for (uint32_t topk_slot_idx = 0; topk_slot_idx < kNumInputs; ++ topk_slot_idx) {
+                 if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
+                         buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
+                     continue;
++                if (topk_slot_idx < kConfig.num_topk)
++                    valid_routes |= 1u << topk_slot_idx;
+                 const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
+                 copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
+                               src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                 ++ num_inputs;
+             }
+-            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels);
++            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels, valid_routes);
+             stage_idx = (stage_idx + 1) % kNumReduceStages;
+ 
+             // Save the resume position
+@@ -1026,7 +1044,7 @@
+             if (is_shared) {
+                 vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+             } else {
+-                vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
++                vf_swiglu_quant<false, STORE_BLOCK_M, true>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+             }
+             epi.m_idx_in_block += stage_valid_m;
+ 
+--- a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
+@@ -36,7 +36,7 @@
+ }
+ 
+ // Linear1 epilogue: SwiGLU and FP8 quantization
+-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
++template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kSGLangQuant = false>
+ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
+                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
+                                         uint32_t valid_m, float activation_clamp) {
+@@ -103,6 +103,14 @@
+                 asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
+         }
+ 
++        if constexpr (kSGLangQuant) {
++            #pragma unroll
++            for (uint32_t i = 0; i < kNumPairs; ++i) {
++                vector_bfloat16_t rounded;
++                asc_float2bfloat16_rn(rounded, value[i], pair_mask_b32, ASC_POSITION_EVEN);
++                asc_bfloat162float(value[i], rounded, asc_create_mask_b16(PAT_ALL), ASC_POSITION_EVEN);
++            }
++        }
+         // Reduce amax for both 32-channel groups in each SF pair
+         #pragma unroll
+         for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
+@@ -118,7 +126,8 @@
+             // Round max(amax, 1e-4) / 448 up to a power of two
+             asc_select(bits[0], bits[0], bits[1], group_mask_b32);
+             asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);  // FP32 bits of 1e-4
+-            asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
++            if constexpr (!kSGLangQuant)
++                asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
+             asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
+             asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
+                            reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
+@@ -129,6 +138,10 @@
+ 
+             // Store FP8 and UE8M0 scales
+             vector_fp8_e4m3fn_t value_fp8;
++            if constexpr (kSGLangQuant) {
++                asc_min_scalar(value[pair_idx], value[pair_idx], 448.0f, pair_mask_b32);
++                asc_max_scalar(value[pair_idx], value[pair_idx], -448.0f, pair_mask_b32);
++            }
+             asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+             asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                         reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
+@@ -158,9 +171,11 @@
+ }
+ 
+ // Combine BF16 inputs in their fixed route order; input stride is num_channels
+-template <bool kRMSNorm, typename rmsnorm_type>
++template <bool kRMSNorm, bool kDense, typename rmsnorm_type, typename... Scale>
+ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
+-                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk) {
++                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk,
++                                          __ubuf__ float* weights, uint32_t valid_routes, bool has_shared, Scale... scales) {
++    const float scalar_scales[] = {scales...};
+     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+@@ -181,13 +196,27 @@
+         asc_duplicate_scalar(sum0, 0.0f);
+         asc_duplicate_scalar(sum1, 0.0f);
+         auto input_ptr = inputs + channel_idx;
+-        for (uint32_t input_idx = 0; input_idx < num_inputs; ++ input_idx) {
++        uint32_t slot = 0;
++        #pragma unroll
++        for (uint32_t input_idx = 0; input_idx < (kDense ? sizeof...(Scale) : num_inputs); ++ input_idx) {
+             vector_bfloat16_t value;
+             vector_float value0, value1;
+             asc_loadalign_postupdate(value, input_ptr, num_channels);
+ 
+             // Widen BF16 exactly with zero low bits
+             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
++            if constexpr (kDense) {
++                asc_mul_scalar(value0, value0, scalar_scales[input_idx], mask_b32);
++                asc_mul_scalar(value1, value1, scalar_scales[input_idx], mask_b32);
++            } else if (input_idx < num_inputs - static_cast<uint32_t>(has_shared)) {
++                while ((valid_routes & (1u << slot)) == 0)
++                    ++slot;
++                vector_float weight;
++                asc_loadalign_brc(weight, weights + slot);
++                asc_mul(value0, value0, weight, mask_b32);
++                asc_mul(value1, value1, weight, mask_b32);
++                ++slot;
++            }
+             asc_add(sum0, sum0, value0, mask_b32);
+             asc_add(sum1, sum1, value1, mask_b32);
+         }
