@@ -2202,9 +2202,12 @@ class LowRatioCompressAscendBackendMixin:
             topk, _ = self._dsv41_index_full_topk(
                 layer, x, q_lora, pos, forward_batch, index_q_b=index_q_b
             )
-        if self.use_dsv41_flashmla:
-            # FlashMLA consumes physical pool slots: rewrite in place right
-            # where QLI produced them, inheriting the capture topology.
+        if self.use_dsv41_flashmla and not self._dsv41_flashmla_direct_prefill(
+            forward_batch
+        ):
+            # Decode/verify (and fallback prefill) consume physical pool slots:
+            # rewrite in place right where QLI produced them. Direct prefill
+            # keeps logical indices and gathers pages directly from the table.
             self._dsv41_physicalize_cmp_indices(topk, ratio, forward_batch)
         graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
         if graph_state is not None:
@@ -3181,9 +3184,57 @@ class LowRatioCompressAscendBackendMixin:
                 out[key] = metadata
             return out
         if self.use_dsv41_flashmla:
-            self._dsv41_window_indices(forward_batch)
-            for ratio in self._dsv41_low_ratios():
-                self._dsv41_cmp_topk_length(forward_batch, ratio)
+            positions = forward_batch.positions.reshape(-1)
+            rows = positions.numel()
+            query_rows = self._dsv41_query_row_count(forward_batch)
+            if (
+                envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+                and envs.SGLANG_OPT_DSV41_FUSED_WINDOW_LENGTHS.get()
+                and positions.device.type == "npu"
+                and getattr(fm, "request_window_layout", None) is None
+                and (query_rows is None or query_rows == rows)
+                and not getattr(fm, "dsv41_draft_glue_filled", False)
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0_triton import (
+                    fill_window_and_cmp_lengths_npu,
+                )
+
+                width = int(self._dsv4_sliding_window_size)
+                win_indices = getattr(fm, "dsv41_win_sparse_indices", None)
+                win_lengths = getattr(fm, "dsv41_win_topk_length", None)
+                if win_indices is None or win_indices.shape[0] != rows:
+                    win_indices = torch.empty(
+                        (rows, 1, width), dtype=torch.int32, device=positions.device
+                    )
+                    win_lengths = torch.empty(
+                        (rows, 1), dtype=torch.int32, device=positions.device
+                    )
+                    fm.dsv41_win_sparse_indices = win_indices
+                    fm.dsv41_win_topk_length = win_lengths
+                cmp_lengths_by_ratio = {}
+                for ratio in self._dsv41_low_ratios():
+                    lengths = getattr(fm, f"dsv41_cmp_topk_length_c{ratio}", None)
+                    if lengths is None or lengths.shape[0] != rows:
+                        lengths = torch.empty(
+                            (rows, 1), dtype=torch.int32, device=positions.device
+                        )
+                        setattr(fm, f"dsv41_cmp_topk_length_c{ratio}", lengths)
+                    cmp_lengths_by_ratio[ratio] = lengths
+                floor = getattr(fm, "dsv41_win_floor", None)
+                fill_window_and_cmp_lengths_npu(
+                    positions=positions,
+                    live_mask=self._dsv41_live_rows_for(fm, forward_batch, rows),
+                    floor=floor if floor is not None and floor.numel() == rows else None,
+                    win_indices=win_indices,
+                    win_lengths=win_lengths,
+                    cmp_lengths_by_ratio=cmp_lengths_by_ratio,
+                    index_topk=int(self._dsv4_index_topk),
+                    emit_unclamped=False,
+                )
+            else:
+                self._dsv41_window_indices(forward_batch)
+                for ratio in self._dsv41_low_ratios():
+                    self._dsv41_cmp_topk_length(forward_batch, ratio)
             return {}
         positions = forward_batch.positions.reshape(-1)
         rows = positions.numel()
@@ -3456,7 +3507,12 @@ class LowRatioCompressAscendBackendMixin:
             pad = q.shape[0] - fp8.shape[0]
             if pad > 0:
                 fp8 = F.pad(fp8, (0, 0, 0, 0, 0, pad))
-                sf = F.pad(sf, (0, 0, 0, 0, 0, pad))
+                sf = (
+                    F.pad(sf, (0, 0, 0, 0, 0, pad))
+                    .permute(1, 2, 0)
+                    .contiguous()
+                    .permute(2, 0, 1)
+                )
             return fp8, sf
         if attn_out.shape[0] < q.shape[0]:
             attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
@@ -3562,6 +3618,61 @@ class LowRatioCompressAscendBackendMixin:
             attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
         return attn_out
 
+    def _dsv41_physicalize_win_indices(
+        self,
+        win_indices: torch.Tensor,
+        win_lengths: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Convert logical SWA window positions to physical pool slots once per step.
+
+        Needed when ``request_window_layout is None`` (paged SWA) because
+        FlashMLA's decode API takes ``block_table=None`` and expects physical
+        pool slot IDs in ``indices``.
+        """
+        fm = self.forward_metadata
+        t = int(win_indices.shape[0])
+        cached = getattr(fm, "_dsv41_phys_win_entry", None)
+        if cached is not None and cached[0] is win_indices and cached[1] == t:
+            return cached[2]
+
+        from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.flash_mla_utils import (
+            convert_kv_index,
+        )
+
+        page_table = getattr(fm, "swa_page_table", None)
+        if page_table is None:
+            raise RuntimeError(
+                "DeepSeek-V4.1 paged SWA FlashMLA decode requires fm.swa_page_table."
+            )
+        bs = int(forward_batch.batch_size)
+        if bs <= 0 or t <= 0:
+            return win_indices
+        phys = win_indices.clone()
+        lengths = win_lengths.reshape(t, 1).to(torch.int32).contiguous()
+        width = int(phys.shape[-1])
+        if t == bs:
+            idx = phys.view(bs, 1, width)
+            tables = page_table
+        elif (
+            t % bs == 0
+            and forward_batch.forward_mode.is_target_verify()
+            and self._dspark_ragged_verify_layout(forward_batch) is None
+        ):
+            idx = phys.view(bs, t // bs, width)
+            tables = page_table
+            lengths = lengths.view(bs, t // bs)
+        else:
+            cu_q = fm.actual_seq_lengths_q_pa
+            req_rows = torch.bucketize(
+                torch.arange(t, device=phys.device), cu_q[1:], right=True
+            )
+            tables = page_table.index_select(0, req_rows).contiguous()
+            idx = phys.view(t, 1, width)
+        convert_kv_index(idx, int(self.page_size), lengths, tables)
+        fm._dsv41_phys_win_entry = (win_indices, t, phys)
+        return phys
+
     def _dsv41_flashmla_decode(
         self,
         q: torch.Tensor,
@@ -3589,6 +3700,10 @@ class LowRatioCompressAscendBackendMixin:
         t = int(attention_q.shape[0])
         win_indices = fm.dsv41_win_sparse_indices[:t]
         win_lengths = fm.dsv41_win_topk_length[:t]
+        if getattr(fm, "request_window_layout", None) is None:
+            win_indices = self._dsv41_physicalize_win_indices(
+                win_indices, win_lengths, forward_batch
+            )
         extra_kwargs = {}
         if compress_ratio > 0:
             # Only index_source_layer_ids layers own an indexer; consumers in
@@ -3652,6 +3767,332 @@ class LowRatioCompressAscendBackendMixin:
             **extra_kwargs,
         )
 
+    # Peak gathered compressed rows before falling back to slot deduplication
+    # (524,288 BF16 rows * 512 * 2B = 512 MB).
+    _DSV41_FLASHMLA_DIRECT_MAX_CMP_ROWS = 524288
+
+    @staticmethod
+    def _dsv41_cpu_int_list(val) -> Optional[list[int]]:
+        if val is None:
+            return None
+        if isinstance(val, torch.Tensor):
+            return [int(x) for x in val.tolist()]
+        return [int(x) for x in val]
+
+    def _dsv41_flashmla_direct_prefill(self, forward_batch: ForwardBatch) -> bool:
+        """True when A5 FlashMLA prefill can gather directly from page tables
+        with zero host sync instead of physicalizing & deduplicating QLI slots.
+        """
+        mode = getattr(forward_batch, "forward_mode", None)
+        if mode is None or not mode.is_extend_without_speculative():
+            return False
+        fm = self.forward_metadata
+        if getattr(fm, "dsv4_cp_full_fields", None) is not None:
+            return False
+        seq_lens_cpu = self._dsv41_cpu_int_list(
+            getattr(forward_batch, "seq_lens_cpu", None)
+        )
+        if not seq_lens_cpu:
+            return False
+        if sum(seq_lens_cpu) > self._DSV41_FLASHMLA_DIRECT_MAX_CMP_ROWS:
+            return False
+        return True
+
+    def _dsv41_prefill_query_lens_cpu(
+        self, fm, forward_batch: ForwardBatch, bs: int, seq_lens_cpu: list[int]
+    ) -> list[int]:
+        cu_cpu = getattr(fm, "actual_seq_lengths_q_pa_cpu", None)
+        if cu_cpu is not None and len(cu_cpu) >= bs + 1:
+            cu_list = self._dsv41_cpu_int_list(cu_cpu)
+            return [cu_list[i + 1] - cu_list[i] for i in range(bs)]
+        ext = self._dsv41_cpu_int_list(
+            getattr(forward_batch, "extend_seq_lens_cpu", None)
+        )
+        if ext is not None and len(ext) >= bs:
+            return ext[:bs]
+        return seq_lens_cpu[:bs]
+
+    def _dsv41_prefill_swa_plan(
+        self,
+        fm,
+        forward_batch: ForwardBatch,
+        win_cache: torch.Tensor,
+        t: int,
+    ) -> tuple[int, torch.Tensor, torch.Tensor]:
+        """Build (win_size, win_segments, win_index_2d) once per forward_metadata.
+
+        Supports both request-window staging (encoder bounded replay) and
+        standard paged SWA (``fm.swa_page_table``) with zero D2H sync.
+        """
+        layout = getattr(fm, "request_window_layout", None)
+        cached = getattr(fm, "_dsv41_swa_plan_entry", None)
+        if cached is not None and cached[0] is layout and cached[1] == t:
+            return cached[2]
+
+        device = win_cache.device
+        page = int(win_cache.shape[1])
+        win_index_raw = fm.dsv41_win_sparse_indices[:t].reshape(t, -1)
+
+        if layout is not None:
+            win_size = int(layout.size)
+            if win_size == 0:
+                win_segments = torch.empty((0, 4), dtype=torch.int32, device=device)
+            else:
+                win_pages = -(-win_size // page)
+                win_arange = torch.arange(
+                    win_pages, dtype=torch.int32, device=device
+                ).unsqueeze(1)
+                win_segments = torch.cat(
+                    (
+                        win_arange,
+                        torch.zeros_like(win_arange),
+                        torch.minimum(
+                            torch.full_like(win_arange, page),
+                            torch.full_like(win_arange, win_size) - win_arange * page,
+                        ),
+                        win_arange * page,
+                    ),
+                    dim=1,
+                ).contiguous()
+            plan = (win_size, win_segments, win_index_raw)
+            fm._dsv41_swa_plan_entry = (layout, t, plan)
+            return plan
+
+        # Paged SWA path: gather only each request's active window span
+        # [min_pos, last_pos] directly from fm.swa_page_table.
+        swa_bt = getattr(fm, "swa_page_table", None)
+        if swa_bt is None:
+            raise RuntimeError(
+                "DeepSeek-V4.1 A5 FlashMLA paged prefill requires fm.swa_page_table."
+            )
+        seq_lens_cpu = self._dsv41_cpu_int_list(
+            getattr(forward_batch, "seq_lens_cpu", None)
+        )
+        if seq_lens_cpu is None:
+            raise RuntimeError(
+                "DeepSeek-V4.1 A5 FlashMLA paged prefill requires seq_lens_cpu."
+            )
+        bs = len(seq_lens_cpu)
+        q_lens_cpu = self._dsv41_prefill_query_lens_cpu(fm, forward_batch, bs, seq_lens_cpu)
+        prefix_lens_cpu = self._dsv41_cpu_int_list(
+            getattr(forward_batch, "extend_prefix_lens_cpu", None)
+        )
+        row_floor_cpu = self._dsv41_cpu_int_list(
+            getattr(forward_batch, "encoder_swa_row_floor_cpu", None)
+        )
+        w = int(self._dsv4_sliding_window_size)
+        max_pages = int(swa_bt.shape[1])
+        max_pos = max_pages * page - 1
+
+        # Compute per-request [min_pos, last_pos] and destination offsets on CPU.
+        req_ranges = []
+        win_base = 0
+        for r in range(bs):
+            seq_len = seq_lens_cpu[r]
+            q_len = q_lens_cpu[r]
+            if seq_len <= 0 or q_len <= 0:
+                req_ranges.append((0, -1, win_base))
+                continue
+            first_pos = seq_len - q_len
+            if prefix_lens_cpu is not None and r < len(prefix_lens_cpu):
+                first_pos = min(first_pos, prefix_lens_cpu[r])
+            floor = row_floor_cpu[r] if (row_floor_cpu is not None and r < len(row_floor_cpu)) else 0
+            min_pos = max(0, floor, first_pos - w + 1)
+            last_pos = min(seq_len - 1, max_pos)
+            if min_pos > last_pos:
+                req_ranges.append((min_pos, -1, win_base))
+                continue
+            req_ranges.append((min_pos, last_pos, win_base))
+            win_base += last_pos - min_pos + 1
+
+        win_size = win_base
+        if win_size == 0:
+            win_segments = torch.empty((0, 4), dtype=torch.int32, device=device)
+            plan = (0, win_segments, torch.full_like(win_index_raw, -1))
+            fm._dsv41_swa_plan_entry = (layout, t, plan)
+            return plan
+
+        if bs == 1:
+            min_pos, last_pos, _ = req_ranges[0]
+            first_page = min_pos // page
+            last_page = last_pos // page
+            n_pages = last_page - first_page + 1
+            blocks = swa_bt[0, first_page : last_page + 1].to(torch.int32)
+            begins = torch.zeros(n_pages, dtype=torch.int32, device=device)
+            ends = torch.full((n_pages,), page, dtype=torch.int32, device=device)
+            first_off = min_pos - first_page * page
+            last_end = last_pos - last_page * page + 1
+            if first_off:
+                begins[0] = first_off
+            if last_end != page:
+                ends[-1] = last_end
+            dsts = torch.arange(n_pages, dtype=torch.int32, device=device) * page - first_off
+            dsts[0] = 0
+            win_segments = torch.stack((blocks, begins, ends, dsts), dim=-1).contiguous()
+            if min_pos == 0:
+                win_index = win_index_raw
+            else:
+                win_index = torch.where(
+                    win_index_raw >= 0, win_index_raw - min_pos, win_index_raw
+                )
+        else:
+            seg_reqs = []
+            seg_cols = []
+            seg_begins = []
+            seg_ends = []
+            seg_dsts = []
+            shift_rows = [0] * t
+            row_cursor = 0
+            for r in range(bs):
+                min_pos, last_pos, base_r = req_ranges[r]
+                q_len = q_lens_cpu[r]
+                shift_r = base_r - min_pos
+                end_row = min(t, row_cursor + q_len)
+                for row_idx in range(row_cursor, end_row):
+                    shift_rows[row_idx] = shift_r
+                row_cursor = end_row
+                if last_pos < min_pos:
+                    continue
+                first_page = min_pos // page
+                last_page = last_pos // page
+                for p_idx in range(first_page, last_page + 1):
+                    b = (min_pos - p_idx * page) if p_idx == first_page else 0
+                    e = (last_pos - p_idx * page + 1) if p_idx == last_page else page
+                    d = base_r + (p_idx * page + b - min_pos)
+                    seg_reqs.append(r)
+                    seg_cols.append(p_idx)
+                    seg_begins.append(b)
+                    seg_ends.append(e)
+                    seg_dsts.append(d)
+            meta = torch.tensor(
+                [seg_reqs, seg_cols, seg_begins, seg_ends, seg_dsts],
+                dtype=torch.int32,
+                device=device,
+            )
+            blocks = swa_bt[meta[0].to(torch.long), meta[1].to(torch.long)].to(torch.int32)
+            win_segments = torch.stack((blocks, meta[2], meta[3], meta[4]), dim=-1).contiguous()
+            shift_dev = torch.tensor(shift_rows, dtype=torch.int32, device=device).unsqueeze(1)
+            win_index = torch.where(
+                win_index_raw >= 0, win_index_raw + shift_dev, win_index_raw
+            )
+
+        plan = (win_size, win_segments, win_index)
+        fm._dsv41_swa_plan_entry = (layout, t, plan)
+        return plan
+
+    def _dsv41_prefill_cmp_plan(
+        self,
+        fm,
+        forward_batch: ForwardBatch,
+        compress_ratio: int,
+        cmp_cache: torch.Tensor,
+        t: int,
+    ) -> tuple[int, torch.Tensor, Optional[torch.Tensor]]:
+        """Build (cmp_size, cmp_segments, per_row_cmp_base) once per (fm, ratio).
+
+        Zero D2H sync: plans all compressed pages directly from ``seq_lens_cpu``
+        and ``fm.c{ratio}_page_table``.
+        """
+        cmp_plans = getattr(fm, "_dsv41_cmp_plans", None)
+        if cmp_plans is None:
+            cmp_plans = {}
+            fm._dsv41_cmp_plans = cmp_plans
+        plan_key = (int(compress_ratio), t)
+        plan = cmp_plans.get(plan_key)
+        if plan is not None:
+            return plan
+
+        device = cmp_cache.device
+        cmp_page = int(cmp_cache.shape[1])
+        cmp_bt = getattr(fm, f"c{compress_ratio}_page_table")
+        seq_lens_cpu = self._dsv41_cpu_int_list(forward_batch.seq_lens_cpu)
+        bs = len(seq_lens_cpu)
+        max_tokens_per_req = int(cmp_bt.shape[1]) * cmp_page
+        cmp_lens = [
+            min(seq_len // compress_ratio, max_tokens_per_req)
+            for seq_len in seq_lens_cpu
+        ]
+        cmp_size = sum(cmp_lens)
+        if cmp_size == 0:
+            plan = (0, torch.empty((0, 4), dtype=torch.int32, device=device), None)
+            cmp_plans[plan_key] = plan
+            return plan
+
+        if bs == 1:
+            n_tok = cmp_lens[0]
+            n_pages = -(-n_tok // cmp_page)
+            blocks = cmp_bt[0, :n_pages].to(torch.int32)
+            begins = torch.zeros(n_pages, dtype=torch.int32, device=device)
+            ends = torch.full((n_pages,), cmp_page, dtype=torch.int32, device=device)
+            rem = n_tok % cmp_page
+            if rem:
+                ends[-1] = rem
+            dsts = torch.arange(n_pages, dtype=torch.int32, device=device) * cmp_page
+            cmp_segments = torch.stack((blocks, begins, ends, dsts), dim=-1).contiguous()
+            row_base = None
+        else:
+            q_lens_cpu = self._dsv41_prefill_query_lens_cpu(
+                fm, forward_batch, bs, seq_lens_cpu
+            )
+            seg_reqs = []
+            seg_cols = []
+            seg_ends = []
+            seg_dsts = []
+            base_rows = [0] * t
+            row_cursor = 0
+            dst_cursor = 0
+            for r in range(bs):
+                q_len = q_lens_cpu[r]
+                end_row = min(t, row_cursor + q_len)
+                for row_idx in range(row_cursor, end_row):
+                    base_rows[row_idx] = dst_cursor
+                row_cursor = end_row
+                n_tok = cmp_lens[r]
+                if n_tok <= 0:
+                    continue
+                n_pages = -(-n_tok // cmp_page)
+                for p_idx in range(n_pages):
+                    e = cmp_page if p_idx < n_pages - 1 else (n_tok - p_idx * cmp_page)
+                    seg_reqs.append(r)
+                    seg_cols.append(p_idx)
+                    seg_ends.append(e)
+                    seg_dsts.append(dst_cursor + p_idx * cmp_page)
+                dst_cursor += n_tok
+            meta = torch.tensor(
+                [seg_reqs, seg_cols, seg_ends, seg_dsts],
+                dtype=torch.int32,
+                device=device,
+            )
+            blocks = cmp_bt[meta[0].to(torch.long), meta[1].to(torch.long)].to(torch.int32)
+            begins = torch.zeros_like(blocks)
+            cmp_segments = torch.stack((blocks, begins, meta[2], meta[3]), dim=-1).contiguous()
+            row_base = torch.tensor(base_rows, dtype=torch.int32, device=device).unsqueeze(1)
+
+        plan = (cmp_size, cmp_segments, row_base)
+        cmp_plans[plan_key] = plan
+        return plan
+
+    def _dsv41_prefill_kv_workspace(
+        self, total_rows: int, head_dim: int, device: torch.device
+    ) -> torch.Tensor:
+        """Return a single reusable BF16 KV gather buffer, freeing the old one on resize."""
+        cache = self._dsv41_prefill_gather
+        buf = cache.get("kv_buf")
+        if (
+            buf is not None
+            and buf.device == device
+            and buf.shape[1] == 1
+            and buf.shape[2] == head_dim
+            and buf.shape[0] >= total_rows
+        ):
+            return buf[:total_rows]
+        # Drop previous buffer before allocating a larger one to cap peak HBM.
+        cache.pop("kv_buf", None)
+        cache.pop("kv_loaded_source", None)
+        buf = torch.empty((total_rows, 1, head_dim), dtype=torch.bfloat16, device=device)
+        cache["kv_buf"] = buf
+        return buf
+
     def _dsv41_flashmla_prefill(
         self,
         q: torch.Tensor,
@@ -3660,18 +4101,19 @@ class LowRatioCompressAscendBackendMixin:
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
     ) -> torch.Tensor:
-        """A5 prefill: gather both pools into one BF16 buffer + sparse_fwd.
+        """A5 prefill: gather both pools into one shared BF16 buffer + sparse_fwd.
 
-        The request-window workspace already holds [history | current] rows
-        for the layer, so the window section is its dequantized [0, size)
-        prefix and the layout indices address it unchanged. The compressed
-        section gathers the layer's segment pool rows that QLI's physicalized
-        top-k selected, deduplicated through a pool-wide mark buffer, and the
-        combined index concatenates both sides (cmp entries offset past the
-        window section, -1 holes kept). One gathered buffer is shared by the
-        whole share-KV segment: only the window section is rewritten per
-        layer, the compressed section and the combined index are built once
-        per source. The gather is eager-only (data-dependent shapes).
+        Direct path (normal prefill, zero D2H sync):
+        * Plans window segments (paged SWA or request-window) and compressed
+          segments directly from CPU sequence lengths + device page tables.
+        * Reuses one BF16 KV workspace across all layers in a share-KV group,
+          loading compressed KV once per KV source directly into ``kv[win_size:]``
+          and only overwriting ``kv[:win_size]`` per layer.
+        * Builds and caches the 128-aligned 3D ``kv_index`` once per index
+          source layer (9 times/step instead of 40).
+
+        Fallback path (huge multi-request batches or CP): deduplicates
+        physicalized slots via ``dedup_slots``.
         """
         from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
             dedup_slots,
@@ -3687,15 +4129,152 @@ class LowRatioCompressAscendBackendMixin:
         query_tokens = self._dsv41_query_row_count(forward_batch)
         attention_q = q if query_tokens is None else q[:query_tokens]
         t = int(attention_q.shape[0])
-        layout = getattr(fm, "request_window_layout", None)
-        if layout is None:
-            raise RuntimeError(
-                "DeepSeek-V4.1 A5 FlashMLA prefill requires the request-window "
-                "layout; it is built by the eager metadata pass."
-            )
-        win_size = int(layout.size)
+        head_dim = int(attention_q.shape[-1])
         win_cache = pool.get_swa_buffer(layer.layer_id).view(torch.uint8)
-        page = int(win_cache.shape[1])
+        direct = self._dsv41_flashmla_direct_prefill(forward_batch)
+        cache = self._dsv41_prefill_gather
+
+        if direct:
+            win_size, win_segments, win_index = self._dsv41_prefill_swa_plan(
+                fm, forward_batch, win_cache, t
+            )
+            cmp_size = 0
+            topk = None
+            cmp_segments = None
+            cmp_row_base = None
+            cmp_source_meta = None
+            cmp_cache = None
+            if compress_ratio > 0:
+                topk = getattr(fm, f"c{compress_ratio}_topk_indices", None)
+                if topk is None:
+                    raise RuntimeError(
+                        f"DeepSeek-V4.1 ratio-{compress_ratio} prefill has no "
+                        f"c{compress_ratio}_topk_indices; the indexer source layer "
+                        "must run before this layer."
+                    )
+                cmp_cache = pool.get_compress_buffer(
+                    layer.layer_id, False
+                ).view(torch.uint8)
+                cmp_size, cmp_segments, cmp_row_base = self._dsv41_prefill_cmp_plan(
+                    fm, forward_batch, compress_ratio, cmp_cache, t
+                )
+                item = pool.layer_mapping[layer.layer_id]
+                cmp_source_meta = (
+                    int(compress_ratio),
+                    int(item.compress_layer_id),
+                    win_size,
+                    cmp_size,
+                )
+
+            kv = self._dsv41_prefill_kv_workspace(
+                win_size + cmp_size, head_dim, attention_q.device
+            )
+            if win_size:
+                load_paged_kv_cache(
+                    win_cache,
+                    win_segments,
+                    win_size,
+                    out=kv[:win_size].view(win_size, head_dim),
+                )
+            loaded_src = cache.get("kv_loaded_source")
+            if cmp_size and (
+                loaded_src is None
+                or loaded_src[0] is not fm
+                or loaded_src[1] != cmp_source_meta
+            ):
+                load_paged_kv_cache(
+                    cmp_cache,
+                    cmp_segments,
+                    cmp_size,
+                    out=kv[win_size:].view(cmp_size, head_dim),
+                )
+                cache["kv_loaded_source"] = (fm, cmp_source_meta)
+
+            idx_meta = (int(compress_ratio), win_size, cmp_size, t)
+            cached_idx = cache.get("kv_index_entry")
+            if (
+                cached_idx is not None
+                and cached_idx[0] is fm
+                and cached_idx[1] is topk
+                and cached_idx[2] == idx_meta
+            ):
+                kv_index = cached_idx[3]
+            else:
+                if cmp_size:
+                    topk_t = topk[:t]
+                    k_width = int(topk_t.shape[-1])
+                    cmp_lens = getattr(
+                        fm, f"dsv41_cmp_topk_length_c{compress_ratio}"
+                    )[:t].reshape(t, 1)
+                    col_key = ("col_arange", k_width, str(attention_q.device))
+                    cols = cache.get(col_key)
+                    if cols is None:
+                        cols = torch.arange(
+                            k_width, dtype=torch.int32, device=attention_q.device
+                        ).unsqueeze(0)
+                        cache[col_key] = cols
+                    valid = (topk_t >= 0) & (cols < cmp_lens)
+                    offset = (
+                        win_size
+                        if cmp_row_base is None
+                        else (cmp_row_base + win_size)
+                    )
+                    cmp_index = torch.where(valid, topk_t + offset, -1)
+                    kv_index_2d = torch.cat((win_index, cmp_index), dim=-1)
+                else:
+                    kv_index_2d = win_index
+                padding = (-int(kv_index_2d.shape[1])) % 128
+                if padding:
+                    kv_index_2d = torch.nn.functional.pad(
+                        kv_index_2d, (0, padding), value=-1
+                    )
+                kv_index = kv_index_2d.unsqueeze(1).contiguous()
+                cache["kv_index_entry"] = (fm, topk, idx_meta, kv_index)
+
+            if getattr(layer, "_v41f_fused_flashmla_call", False):
+                from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
+                    dsv41_flashmla_mega_prefill,
+                )
+
+                pos_full = getattr(layer, "_v41f_positions", forward_batch.positions)
+                pos_entry = getattr(fm, "_dsv41_pos_i32_entry", None)
+                if pos_entry is not None and pos_entry[0] is pos_full and pos_entry[1] == t:
+                    pos_i32 = pos_entry[2]
+                else:
+                    pos_raw = pos_full[:t].reshape(-1)
+                    pos_i32 = (
+                        pos_raw if pos_raw.dtype == torch.int32 else pos_raw.to(torch.int32)
+                    )
+                    fm._dsv41_pos_i32_entry = (pos_full, t, pos_i32)
+                return dsv41_flashmla_mega_prefill(
+                    attention_q,
+                    kv,
+                    kv_index,
+                    positions=pos_i32,
+                    cos_sin_cache=layer._v41f_cos_sin,
+                    sinks=self._dsv41_attention_sinks(
+                        attn_sink, q.device, int(self._dsv4_q_head_num)
+                    ),
+                    softmax_scale=layer.scaling,
+                    live_rows=self._dsv41_live_rows_for(fm, forward_batch, t),
+                    n_wv_group=int(getattr(layer, "_v41f_n_wv_group", 8)),
+                    enable_q_norm=bool(getattr(layer, "_v41f_enable_q_norm", False)),
+                    rms_norm_eps=float(getattr(layer, "_v41f_rms_norm_eps", 0.0)),
+                )
+            return dsv41_flashmla_sparse_prefill(
+                attention_q,
+                kv,
+                kv_index,
+                sinks=self._dsv41_attention_sinks(
+                    attn_sink, q.device, int(self._dsv4_q_head_num)
+                ),
+                softmax_scale=layer.scaling,
+            )
+
+        # Fallback path: physicalized slots + dedup_slots (used for CP or >512K batches).
+        win_size, win_segments, win_index = self._dsv41_prefill_swa_plan(
+            fm, forward_batch, win_cache, t
+        )
         cmp_gather = None
         cmp_remapped = None
         cmp_size = 0
@@ -3708,8 +4287,8 @@ class LowRatioCompressAscendBackendMixin:
                     "must run before this layer."
                 )
             item = pool.layer_mapping[layer.layer_id]
-            key = (int(compress_ratio), int(item.compress_layer_id))
-            cached = self._dsv41_prefill_gather.get(key)
+            key = ("dedup", int(compress_ratio), int(item.compress_layer_id))
+            cached = cache.get(key)
             if cached is not None and cached["topk"] is topk:
                 cmp_gather = cached["kv"]
                 cmp_remapped = cached["index"]
@@ -3728,7 +4307,7 @@ class LowRatioCompressAscendBackendMixin:
                 unique, cmp_remapped = dedup_slots(topk[:t], scratch)
                 cmp_size = int(unique.numel())
                 cmp_gather = torch.empty(
-                    (cmp_size, 1, attention_q.shape[-1]),
+                    (cmp_size, 1, head_dim),
                     dtype=torch.bfloat16,
                     device=attention_q.device,
                 )
@@ -3742,52 +4321,54 @@ class LowRatioCompressAscendBackendMixin:
                         cmp_size,
                         out=cmp_gather.view(cmp_size, -1),
                     )
-                self._dsv41_prefill_gather[key] = {
+                cache[key] = {
                     "topk": topk,
                     "kv": cmp_gather,
                     "index": cmp_remapped,
                 }
-        kv = torch.empty(
-            (win_size + cmp_size, 1, attention_q.shape[-1]),
-            dtype=torch.bfloat16,
-            device=attention_q.device,
+        kv = self._dsv41_prefill_kv_workspace(
+            win_size + cmp_size, head_dim, attention_q.device
         )
-        # Window section: the whole staged [0, size) prefix, one segment per
-        # page (the last page is partial).
-        win_pages = -(-win_size // page)
-        win_arange = torch.arange(
-            win_pages, dtype=torch.int64, device=kv.device
-        ).unsqueeze(1)
-        win_segments = torch.cat(
-            (
-                win_arange,
-                torch.zeros_like(win_arange),
-                torch.minimum(
-                    torch.full_like(win_arange, page),
-                    torch.full_like(win_arange, win_size) - win_arange * page,
-                ),
-                win_arange * page,
-            ),
-            dim=1,
-        ).to(torch.int32).contiguous()
-        load_paged_kv_cache(
-            win_cache, win_segments, win_size, out=kv[:win_size].view(win_size, -1)
-        )
+        if win_size:
+            load_paged_kv_cache(
+                win_cache,
+                win_segments,
+                win_size,
+                out=kv[:win_size].view(win_size, head_dim),
+            )
         if cmp_size:
             kv[win_size:].copy_(cmp_gather)
-        win_index = fm.dsv41_win_sparse_indices[:t]
         if cmp_size:
             cmp_index = torch.where(
                 cmp_remapped[:t] >= 0,
                 cmp_remapped[:t] + win_size,
                 cmp_remapped[:t],
             )
-            kv_index = torch.cat(
-                (win_index.reshape(t, -1), cmp_index), dim=-1
-            ).contiguous()
+            kv_index = torch.cat((win_index, cmp_index), dim=-1).contiguous()
         else:
-            kv_index = win_index.reshape(t, -1).contiguous()
-        out = dsv41_flashmla_sparse_prefill(
+            kv_index = win_index.contiguous()
+        if getattr(layer, "_v41f_fused_flashmla_call", False):
+            from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
+                dsv41_flashmla_mega_prefill,
+            )
+
+            pos_raw = getattr(layer, "_v41f_positions", forward_batch.positions)[:t]
+            return dsv41_flashmla_mega_prefill(
+                attention_q,
+                kv,
+                kv_index,
+                positions=pos_raw,
+                cos_sin_cache=layer._v41f_cos_sin,
+                sinks=self._dsv41_attention_sinks(
+                    attn_sink, q.device, int(self._dsv4_q_head_num)
+                ),
+                softmax_scale=layer.scaling,
+                live_rows=self._dsv41_live_rows_for(fm, forward_batch, t),
+                n_wv_group=int(getattr(layer, "_v41f_n_wv_group", 8)),
+                enable_q_norm=bool(getattr(layer, "_v41f_enable_q_norm", False)),
+                rms_norm_eps=float(getattr(layer, "_v41f_rms_norm_eps", 0.0)),
+            )
+        return dsv41_flashmla_sparse_prefill(
             attention_q,
             kv,
             kv_index,
@@ -3796,15 +4377,6 @@ class LowRatioCompressAscendBackendMixin:
             ),
             softmax_scale=layer.scaling,
         )
-        # Dead rows (zero window length and no compressed side) read an empty
-        # softmax; zero them like the decode path.
-        dead = fm.dsv41_win_topk_length[:t].reshape(-1) == 0
-        if compress_ratio > 0:
-            dead = dead & (
-                getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}")[:t].reshape(-1)
-                == 0
-            )
-        return out.masked_fill(dead[:, None, None], 0)
 
     # ---- V4.1 metadata assembly ------------------------------------------------
     #

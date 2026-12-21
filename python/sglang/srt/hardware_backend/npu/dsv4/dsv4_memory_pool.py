@@ -1428,12 +1428,24 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     ) -> None:
         """Quantize bf16 rows into the 528-byte ue8m0 window row.
 
-        The released MXFP8 writer emits 16-bit scale words (544 B rows); the
-        fused ``v41f_qkv_lora`` kernel writes one ue8m0 byte per group instead.
-        Reuse the validated writer into a scratch 544-byte row, then compact the
-        16 scale words to their exponent bytes and scatter the 528-byte rows.
+        Use the vendored single-kernel TileLang store for fixed page-size
+        paged buffers; keep the 544B compact fallback only for non-paged
+        dynamic 2D workspaces to avoid JIT recompilation on variable block_size.
         """
         rows = cache_2d.shape[0]
+        if rows == 0:
+            return
+        if (
+            buf.ndim in (3, 4)
+            and buf.shape[1] == self.page_size
+            and buf.shape[-1] == 528
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+                store_flashmla_kv,
+            )
+
+            store_flashmla_kv(cache_2d, buf, slot_mapping)
+            return
         scratch = torch.empty(
             (rows, 544), dtype=torch.float8_e4m3fn, device=cache_2d.device
         )
