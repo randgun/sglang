@@ -13,17 +13,27 @@ from functools import lru_cache
 
 
 def store_flashmla_kv(values: torch.Tensor, cache: torch.Tensor, slots: torch.Tensor) -> None:
-    """Quantize bf16 rows [n, 512] into the 288-byte FP4+E4M3 pool rows.
+    """Quantize bf16 rows [n, 512] into 528B FP8+UE8M0 or 288B FP4+E4M3 pool rows.
 
-    ``cache`` is the PA_ND pool buffer ``(pages, page_size, 1, 288)`` uint8;
+    ``cache`` is the PA_ND pool buffer ``(pages, page_size, 1, row_bytes)`` uint8;
     ``slots`` are flat token positions with -1 skipped. A 2D workspace is
     viewed as one virtual block so flattened slot addressing keeps working.
     """
     from .flashmla_kv_ops.store_kv_cache import store_kv_cache
 
+    if values.shape[0] == 0:
+        return
+    if cache.dtype != torch.uint8:
+        cache = cache.view(torch.uint8)
     if cache.ndim == 2:
         cache = cache.view(1, cache.shape[0], 1, cache.shape[-1])
-    store_kv_cache(values, cache, slots.to(torch.int32).contiguous())
+    elif cache.ndim == 3:
+        cache = cache.unsqueeze(2)
+    if not values.is_contiguous():
+        values = values.contiguous()
+    if slots.dtype != torch.int32 or not slots.is_contiguous():
+        slots = slots.to(torch.int32).contiguous()
+    store_kv_cache(values, cache, slots)
 
 
 @lru_cache(maxsize=None)

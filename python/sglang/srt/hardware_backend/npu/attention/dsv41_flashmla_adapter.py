@@ -152,18 +152,90 @@ def dsv41_flashmla_sparse_prefill(
     module, _ = _flash_mla()
     q, sinks, num_heads = _pad_attention_heads(q, 1, sinks)
     # The sparse kernel requires the index width padded to a multiple of 128.
-    padding = (-kv_index.shape[1]) % 128
-    if padding:
-        kv_index = torch.nn.functional.pad(kv_index, (0, padding), value=-1)
+    if kv_index.ndim == 2:
+        padding = (-kv_index.shape[1]) % 128
+        if padding:
+            kv_index = torch.nn.functional.pad(kv_index, (0, padding), value=-1)
+        kv_index = kv_index.unsqueeze(1).contiguous()
+    else:
+        padding = (-kv_index.shape[2]) % 128
+        if padding:
+            kv_index = torch.nn.functional.pad(kv_index, (0, padding), value=-1)
+        if not kv_index.is_contiguous():
+            kv_index = kv_index.contiguous()
     output, _, _ = module.flash_mla_sparse_fwd(
         q,
         kv,
-        kv_index.unsqueeze(1).contiguous(),
+        kv_index,
         sm_scale=softmax_scale,
         attn_sink=sinks,
         topk_length=None,
     )
     return output[:, :num_heads]
+
+
+def dsv41_flashmla_mega_prefill(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    kv_index: torch.Tensor,
+    *,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    sinks: Optional[torch.Tensor],
+    softmax_scale: float,
+    live_rows: Optional[torch.Tensor] = None,
+    head_dim_v: int = 512,
+    n_wv_group: int = 8,
+    enable_q_norm: bool = False,
+    rms_norm_eps: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Q-RoPE + sparse prefill attention + O-invRoPE + MXFP8 cast.
+
+    Returns ``(out_fp8, out_sf)`` in the Ascend DeepGEMM TMA-aligned
+    column-major packed-UE8M0 layout, directly consumable by both
+    ``deep_gemm.fp8_einsum`` and ``deep_gemm.experimental.v41f_wv_o_proj``.
+    """
+    from flash_mla import fused_norm_rope_attn_rope_cast as _mega
+
+    if kv_index.ndim == 2:
+        padding = (-kv_index.shape[1]) % 128
+        if padding:
+            kv_index = torch.nn.functional.pad(kv_index, (0, padding), value=-1)
+        kv_index = kv_index.unsqueeze(1).contiguous()
+    else:
+        padding = (-kv_index.shape[2]) % 128
+        if padding:
+            kv_index = torch.nn.functional.pad(kv_index, (0, padding), value=-1)
+        if not kv_index.is_contiguous():
+            kv_index = kv_index.contiguous()
+    pos_i32 = positions.reshape(-1)
+    if pos_i32.dtype != torch.int32:
+        pos_i32 = pos_i32.to(torch.int32)
+    out_fp8, out_sf, _, _ = _mega.prefill(
+        enable_q_norm=enable_q_norm,
+        rms_norm_eps=rms_norm_eps,
+        token_positions=pos_i32,
+        is_rope_neox_style=False,
+        rope_dim=64,
+        cos_sin_cache=cos_sin_cache,
+        n_wv_group=n_wv_group,
+        num_per_channels=32,
+        use_tma_aligned_col_major_sf=True,
+        round_sf=True,
+        use_packed_ue8m0=True,
+        q=q,
+        kv=kv,
+        indices=kv_index,
+        sm_scale=softmax_scale,
+        d_v=head_dim_v,
+        attn_sink=sinks,
+        topk_length=None,
+    )
+    if live_rows is not None:
+        dead = ~live_rows.reshape(-1)
+        out_fp8.view(torch.int8).masked_fill_(dead[:, None, None], 0)
+        out_sf.masked_fill_(dead[:, None, None], 0)
+    return out_fp8, out_sf
 
 
 def segments_from_sorted(selected: torch.Tensor, page_size: int) -> torch.Tensor:
