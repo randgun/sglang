@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -26,6 +26,31 @@ logger = logging.getLogger(__name__)
 _V41F_COS_SIN_TABLES: dict[
     tuple[tuple[tuple[str, object], ...], str], torch.Tensor
 ] = {}
+
+
+class FusedPrefillConfig(NamedTuple):
+    positions: torch.Tensor
+    cos_sin: torch.Tensor
+    enable_q_norm: bool
+    rms_norm_eps: float
+    n_wv_group: int
+
+
+def fused_prefill_config(layer, attn_backend, forward_batch, positions):
+    if (
+        not forward_batch.forward_mode.is_extend_without_speculative()
+        or not getattr(attn_backend, "use_dsv41_flashmla", False)
+        or getattr(layer.wo_a, "lora_active", False)
+    ):
+        return None
+    rope = Dsv4NpuRoPE.for_freqs(layer.freqs_cis, layer.rotary_emb)
+    return FusedPrefillConfig(
+        positions.reshape(-1).int().contiguous(),
+        rope.ensure_half_split(),
+        layer.q_head_norm,
+        layer.eps,
+        layer.n_local_groups,
+    )
 
 
 def _shared_cos_sin_table(rope_kwargs: dict, device: torch.device) -> torch.Tensor:
@@ -502,7 +527,7 @@ def _project_wv_o_fused(
     forward_batch,
 ):
     if isinstance(o, tuple):
-        # The fused FlashMLA decode already applied the inverse RoPE and
+        # Fused FlashMLA already applied the inverse RoPE and
         # emitted the per-32 FP8 pair in the Ascend DeepGEMM layout.
         x_fp8, x_sf = o
     else:

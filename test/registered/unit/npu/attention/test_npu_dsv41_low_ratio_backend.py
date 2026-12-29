@@ -1907,6 +1907,86 @@ class TestLowRatioAttentionBody(CustomTestCase):
     the paired BF16 sparse MLA operator.
     """
 
+    def test_fused_prefill_gate_and_rope_table(self):
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv41_model_ops as ops
+
+        angles = torch.arange(128, dtype=torch.float32).view(4, 32)
+        layer = SimpleNamespace(
+            is_dsv41=True,
+            use_npu_arch35_mxfp8_wo_a=True,
+            n_local_heads=64,
+            head_dim=512,
+            qk_rope_head_dim=64,
+            wo_a=SimpleNamespace(lora_active=False),
+            freqs_cis=torch.polar(torch.ones_like(angles), angles),
+            rotary_emb=None,
+            q_head_norm=False,
+            eps=1e-6,
+            n_local_groups=8,
+        )
+        backend = _low_ratio_backend()
+        batch = SimpleNamespace(forward_mode=dsv4_backend.ForwardMode.EXTEND)
+        positions = torch.tensor([1, 3], dtype=torch.int64)
+
+        def config():
+            return ops.fused_prefill_config(layer, backend, batch, positions)
+
+        with patch.object(ops, "is_cp_active", return_value=False):
+            cfg = config()
+            self.assertEqual(cfg.positions.dtype, torch.int32)
+            torch.testing.assert_close(
+                cfg.cos_sin, torch.cat((angles.cos(), angles.sin()), -1)
+            )
+            self.assertIs(cfg.cos_sin, config().cos_sin)
+            with patch.object(layer, "is_dsv41", False):
+                self.assertIsNotNone(config())
+            with patch.object(layer.wo_a, "lora_active", True):
+                self.assertIsNone(config())
+            with patch.object(backend, "use_dsv41_flashmla", False):
+                self.assertIsNone(config())
+            with patch.object(ops, "is_cp_active", return_value=True):
+                torch.testing.assert_close(config().positions, positions.int())
+            batch.forward_mode = dsv4_backend.ForwardMode.DECODE
+            self.assertIsNone(config())
+
+    def test_fused_prefill_preserves_scale_pairs_and_pads_token_axis(self):
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_model_ops import (
+            FusedPrefillConfig,
+        )
+
+        cfg = FusedPrefillConfig(
+            torch.arange(4, dtype=torch.int32), torch.ones(4, 64), False, 1e-6, 2
+        )
+        scales = torch.arange(1, 13, dtype=torch.int16).view(2, 3, 2).permute(2, 0, 1)
+        codes = torch.ones(2, 2, 192, dtype=torch.float8_e4m3fn)
+
+        def fused(q, kv, indices, positions, table, **kwargs):
+            self.assertEqual(positions.tolist(), [0, 1])
+            self.assertEqual(kwargs["dead_rows"].tolist(), [False, True])
+            return codes, scales
+
+        with patch.object(
+            dsv4_backend.npu_attention_ops,
+            "fused_flash_mla_prefill",
+            fused,
+            create=True,
+        ):
+            out, sf = LowRatioCompressAscendBackendMixin._dsv41_fused_prefill(
+                torch.empty(2, 64, 512),
+                torch.empty(1, 1, 512),
+                torch.zeros(2, 1, dtype=torch.int32),
+                0.1,
+                None,
+                torch.tensor([False, True]),
+                cfg,
+                4,
+            )
+        self.assertEqual(sf.stride(0), 1)
+        self.assertTrue(torch.equal(sf[:2], scales))
+        self.assertTrue(torch.equal(out[:2].view(torch.uint8), codes.view(torch.uint8)))
+        self.assertEqual(sf[2:].count_nonzero().item(), 0)
+        self.assertEqual(out[2:].view(torch.uint8).count_nonzero().item(), 0)
+
     def _run(self, *, ratio, seq_lens, topk_indices=True, window=4):
         from sglang.srt.hardware_backend.npu.dsv4 import (
             dsv41_flashmla_adapter,

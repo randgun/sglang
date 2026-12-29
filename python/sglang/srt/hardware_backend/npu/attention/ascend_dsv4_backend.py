@@ -70,6 +70,7 @@ from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.dsv4.dsv41_model_ops import FusedPrefillConfig
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -2687,7 +2688,8 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch: ForwardBatch,
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
-    ) -> torch.Tensor:
+        fused_prefill: Optional[FusedPrefillConfig] = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """The V4.1 attention body: window side always, compressed side when
         ``compress_ratio > 0``.
         """
@@ -2740,12 +2742,19 @@ class LowRatioCompressAscendBackendMixin:
         mode = getattr(forward_batch, "forward_mode", None)
         if mode is not None and mode.is_extend_without_speculative():
             attn_out = self._dsv41_flashmla_prefill(
-                q, layer, forward_batch, attn_sink, compress_ratio
+                q,
+                layer,
+                forward_batch,
+                attn_sink,
+                compress_ratio,
+                fused_prefill=fused_prefill,
             )
         else:
             attn_out = self._dsv41_flashmla_decode(
                 q, layer, forward_batch, attn_sink, compress_ratio
             )
+        if isinstance(attn_out, tuple):
+            return attn_out
         if attn_out.shape[0] < q.shape[0]:
             attn_out = F.pad(
                 attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0])
@@ -2822,8 +2831,9 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch: ForwardBatch,
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
-    ) -> torch.Tensor:
-        """A5 prefill: gather both pools into one BF16 buffer + sparse_fwd.
+        fused_prefill: Optional[FusedPrefillConfig] = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """A5 prefill: gather both pools into one BF16 buffer for sparse or fused attention.
 
         The request-window workspace already holds [history | current] rows
         for the layer, so the window section is its dequantized [0, size)
@@ -2941,14 +2951,8 @@ class LowRatioCompressAscendBackendMixin:
             ).contiguous()
         else:
             kv_index = win_index.reshape(t, -1).contiguous()
-        out = dsv41_flashmla_sparse_prefill(
-            attention_q,
-            kv,
-            kv_index,
-            sinks=self._dsv41_attention_sinks(
-                attn_sink, q.device, int(self._dsv4_q_head_num)
-            ),
-            softmax_scale=layer.scaling,
+        sinks = self._dsv41_attention_sinks(
+            attn_sink, q.device, int(self._dsv4_q_head_num)
         )
         # Dead rows (zero window length and no compressed side) read an empty
         # softmax; zero them like the decode path.
@@ -2958,7 +2962,46 @@ class LowRatioCompressAscendBackendMixin:
                 getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}")[:t].reshape(-1)
                 == 0
             )
+        if fused_prefill is not None:
+            return self._dsv41_fused_prefill(
+                attention_q,
+                kv,
+                kv_index,
+                layer.scaling,
+                sinks,
+                dead,
+                fused_prefill,
+                q.shape[0],
+            )
+        out = dsv41_flashmla_sparse_prefill(
+            attention_q, kv, kv_index, sinks=sinks, softmax_scale=layer.scaling
+        )
         return out.masked_fill(dead[:, None, None], 0)
+
+    @staticmethod
+    def _dsv41_fused_prefill(q, kv, indices, scale, sinks, dead, config, padded_rows):
+        rows = q.shape[0]
+        out_fp8, out_sf = npu_attention_ops.fused_flash_mla_prefill(
+            q,
+            kv,
+            indices,
+            config.positions[:rows],
+            config.cos_sin,
+            softmax_scale=scale,
+            sinks=sinks,
+            dead_rows=dead,
+            enable_q_norm=config.enable_q_norm,
+            rms_norm_eps=config.rms_norm_eps,
+            n_wv_group=config.n_wv_group,
+        )
+        pad = padded_rows - rows
+        if pad:
+            out_fp8 = F.pad(out_fp8, (0, 0, 0, 0, 0, pad))
+            # DeepGEMM requires unit stride along the token axis for packed scales.
+            out_sf = F.pad(out_sf.permute(1, 2, 0).contiguous(), (0, pad)).permute(
+                2, 0, 1
+            )
+        return out_fp8, out_sf
 
     # ---- V4.1 metadata assembly ------------------------------------------------
     #
@@ -6051,7 +6094,8 @@ class DeepseekV4AscendAttnBackend(
         compress_ratio: int = 0,
         attn_sink: Optional[torch.Tensor] = None,
         save_kv_cache: bool = True,
-    ) -> torch.Tensor:
+        fused_prefill: Optional[FusedPrefillConfig] = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Generation-exclusive: V4.1 declares compress_ratios in (0, 1, 2),
         # V4 in (0, 4, 128); mixing them would route a ratio to an operator
         # that has no metadata for it.
@@ -6077,7 +6121,12 @@ class DeepseekV4AscendAttnBackend(
             # V4.1 attends through FlashMLA on A5 (explicit sparse indices on
             # both sides, ratio 0 included) and the paired BF16 SMLA on A3.
             out = self._forward_low_ratio_attention(
-                q, layer, forward_batch, attn_sink, compress_ratio
+                q,
+                layer,
+                forward_batch,
+                attn_sink,
+                compress_ratio,
+                fused_prefill=fused_prefill,
             )
         elif compress_ratio == 0:
             out = self._forward_swa(q, layer, forward_batch, attn_sink)
