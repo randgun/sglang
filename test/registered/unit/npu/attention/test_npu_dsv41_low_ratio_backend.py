@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -34,6 +35,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 )
 from sglang.srt.hardware_backend.npu.dsv4 import (
     dsv4_memory_pool,
+    dsv41_model_ops,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
@@ -1907,6 +1909,158 @@ class TestIndexerRopeSource(CustomTestCase):
         self.assertEqual(seen["qli_kwargs"]["cmp_ratio"], 2)
 
 
+class TestDsv41FusedFlashMLADecode(CustomTestCase):
+    @envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE.override(True)
+    @patch.object(dsv41_model_ops, "is_cp_active", return_value=False)
+    @patch.object(dsv41_model_ops.Dsv4NpuRoPE, "for_freqs")
+    def test_fused_config_is_per_call(self, for_freqs, cp):
+        mode = dsv4_backend.ForwardMode
+        layer = SimpleNamespace(
+            freqs_cis=object(),
+            rotary_emb=object(),
+            wo_a=SimpleNamespace(lora_active=False),
+            n_local_groups=8,
+            q_head_norm=False,
+            eps=1e-6,
+        )
+        backend = SimpleNamespace(use_dsv41_flashmla=True)
+        positions = torch.arange(4)
+        table = torch.ones(4, 64)
+        for_freqs.return_value.ensure_half_split.return_value = table
+
+        def config(forward_mode=mode.DECODE, pos=positions, spec=None):
+            batch = SimpleNamespace(forward_mode=forward_mode, spec_algorithm=spec)
+            return dsv41_model_ops.fused_decode_config(layer, backend, batch, pos)
+
+        dspark = SimpleNamespace(is_dspark=lambda: True)
+        first = config()
+        second = config(mode.TARGET_VERIFY, positions[1:], dspark)
+        torch.testing.assert_close(first.positions, positions)
+        torch.testing.assert_close(second.positions, positions[1:])
+        for_freqs.assert_called_with(layer.freqs_cis, layer.rotary_emb)
+        self.assertIs(first.cos_sin, table)
+        self.assertEqual(first.n_wv_group, layer.n_local_groups)
+        self.assertEqual(first.enable_q_norm, layer.q_head_norm)
+        self.assertEqual(first.rms_norm_eps, layer.eps)
+        self.assertIsNone(config(mode.TARGET_VERIFY))
+        self.assertIsNone(config(mode.EXTEND))
+        with patch.object(layer.wo_a, "lora_active", True):
+            self.assertIsNone(config())
+        with patch.object(backend, "use_dsv41_flashmla", False):
+            self.assertIsNone(config())
+        with envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE.override(False):
+            self.assertIsNone(config())
+        cp.return_value = True
+        self.assertIsNone(config())
+
+    def test_forward_skips_fused_decode_during_graph_capture(self):
+        from sglang.srt.models import deepseek_v4 as model
+
+        x, positions = torch.zeros(4, 8), torch.arange(4)
+        layer = MagicMock(
+            enable_decode_dp_for_prefill_cp=False,
+            alt_streams=None,
+            use_mega_attention=False,
+            is_dsv41=True,
+            q_head_norm=False,
+            n_local_heads=64,
+            compress_ratio=1,
+        )
+        layer._kernel_num_heads.return_value = layer.n_local_heads
+        layer._forward_prepare.return_value = (torch.zeros(4, 64, 8), None)
+        backend = MagicMock()
+        ops = MagicMock()
+        config = ops.fused_decode_config
+        mode = dsv4_backend.ForwardMode
+        with (
+            patch.multiple(
+                model,
+                _is_npu=True,
+                dsv41_model_ops=ops,
+                get_attn_backend=lambda: backend,
+                get_token_to_kv_pool=lambda: SimpleNamespace(uniform_fp8=False),
+                create=True,
+            ),
+            patch.object(
+                model, "is_in_breakable_cuda_graph", return_value=False
+            ) as bcg,
+            patch.object(
+                model, "is_device_stream_capturing", return_value=True
+            ) as capturing,
+        ):
+            for forward_mode in (mode.DECODE, mode.TARGET_VERIFY):
+                batch = SimpleNamespace(forward_mode=forward_mode)
+                model.MQALayer.forward(layer, x, positions, batch)
+                config.assert_not_called()
+                self.assertFalse(
+                    layer._forward_prepare.call_args.kwargs["skip_npu_q_rope"]
+                )
+                self.assertNotIn("fused_decode", backend.forward.call_args.kwargs)
+
+            capturing.assert_called_with(positions.device)
+            capturing.return_value = False
+            batch = SimpleNamespace(forward_mode=mode.DECODE)
+            model.MQALayer.forward(layer, x, positions, batch)
+            config.assert_called_once_with(layer, backend, batch, positions)
+            self.assertIs(
+                backend.forward.call_args.kwargs["fused_decode"], config.return_value
+            )
+
+            bcg.return_value = True
+            config.reset_mock()
+            model.MQALayer.forward(layer, x, positions, batch)
+            config.assert_not_called()
+
+    @patch.object(dsv41_model_ops, "is_cp_active", return_value=False)
+    @patch.object(dsv41_model_ops, "_forward_prepare_v41f_qkv_lora")
+    def test_qkv_lora_forwards_q_rope_decision(self, prepare, _cp):
+        state = dsv41_model_ops.Dsv41ModelState()
+        state.use_qkv_lora = True
+        layer = SimpleNamespace(_dsv41_npu_state=state)
+        backend = SimpleNamespace(use_dsv41_flashmla=True)
+        batch = SimpleNamespace(forward_mode=dsv4_backend.ForwardMode.DECODE)
+        x, positions = torch.zeros(4, 8), torch.arange(4)
+        for skip in (True, False):
+            with self.subTest(skip=skip):
+                out = dsv41_model_ops.try_prepare_qkv_lora(
+                    layer, x, positions, batch, backend, None, skip_npu_q_rope=skip
+                )
+                self.assertIs(out, prepare.return_value)
+                self.assertIs(prepare.call_args.kwargs["skip_npu_q_rope"], skip)
+
+    def test_prequant_scale_pairs_and_deferred_projection(self):
+        from sglang.srt.models.deepseek_v4 import MQALayer
+
+        state = dsv41_model_ops.Dsv41ModelState()
+        state.use_wv_o_proj = True
+        layer = SimpleNamespace(
+            _dsv41_npu_state=state,
+            use_npu_arch35_mxfp8_wo_a=True,
+            _npu_mxfp8_wo_a=MagicMock(),
+        )
+        fp8 = torch.zeros(3, 8, 4096, dtype=torch.float8_e4m3fn)
+        sf = torch.arange(3 * 8 * 64, dtype=torch.int16).view(8, 64, 3).permute(2, 0, 1)
+        kwargs = dict(
+            positions=torch.arange(3),
+            forward_batch=SimpleNamespace(forward_mode=dsv4_backend.ForwardMode.DECODE),
+            inv_rope=None,
+            wo_a_quant_freqs=None,
+        )
+        self.assertIsNone(
+            dsv41_model_ops.try_project_wv_o(
+                layer, (fp8, sf), defer_all_reduce=True, **kwargs
+            )
+        )
+        out = MQALayer._project_wo_a(layer, (fp8, sf), **kwargs)
+        self.assertIs(out, layer._npu_mxfp8_wo_a.return_value)
+        layer._npu_mxfp8_wo_a.assert_called_once()
+        codes, scales = layer._npu_mxfp8_wo_a.call_args.args
+        self.assertIs(codes, fp8)
+        self.assertEqual(scales.shape, (3, 8, 64, 2))
+        self.assertEqual(scales.dtype, torch.uint8)
+        torch.testing.assert_close(scales.view(torch.int16).squeeze(-1), sf)
+
+
 class TestLowRatioAttentionBody(CustomTestCase):
     """``_forward_low_ratio_attention`` wires both KV sides into FlashMLA on A5.
 
@@ -1916,7 +2070,7 @@ class TestLowRatioAttentionBody(CustomTestCase):
     the paired BF16 sparse MLA operator.
     """
 
-    def _run(self, *, ratio, seq_lens, topk_indices=True, window=4):
+    def _run(self, *, ratio, seq_lens, topk_indices=True, window=4, fused_decode=None):
         from sglang.srt.hardware_backend.npu.dsv4 import (
             dsv41_flashmla_adapter,
         )
@@ -1967,11 +2121,49 @@ class TestLowRatioAttentionBody(CustomTestCase):
         )
         with patch.object(dsv41_flashmla_adapter, "dsv41_flashmla_decode", _decode):
             out = backend._forward_low_ratio_attention(
-                torch.zeros(1, 64, 512), layer, batch, None, ratio
+                torch.zeros(1, 64, 512),
+                layer,
+                batch,
+                None,
+                ratio,
+                fused_decode=fused_decode,
             )
         seen["swa_buffer"] = swa_buffer
         seen["cmp_buffer"] = cmp_buffer
         return seen, fm, layer, out
+
+    def test_fused_decode_reuses_window_and_compressed_metadata(self):
+        config = dsv41_model_ops.FusedDecodeConfig(
+            torch.arange(4), torch.ones(4, 64), True, 1e-6, 8
+        )
+        op = MagicMock(return_value=(object(), object()))
+        with patch.object(
+            dsv4_backend,
+            "npu_attention_ops",
+            SimpleNamespace(fused_flash_mla_decode=op),
+        ):
+            seen, fm, layer, out = self._run(ratio=1, seq_lens=[7], fused_decode=config)
+        self.assertIs(out, op.return_value)
+        op.assert_called_once()
+        args = op.call_args.kwargs
+        self.assertEqual(
+            args["indices"].data_ptr(), fm.dsv41_win_sparse_indices.data_ptr()
+        )
+        self.assertEqual(
+            args["extra_indices"].data_ptr(), fm.c1_topk_indices.data_ptr()
+        )
+        self.assertEqual(
+            args["extra_k_cache"].data_ptr(), seen["cmp_buffer"].data_ptr()
+        )
+        self.assertEqual(args["topk_length"].tolist(), [4])
+        self.assertEqual(args["extra_topk_length"].tolist(), [7])
+        self.assertEqual(args["live_rows"].tolist(), [True])
+        self.assertEqual(args["softmax_scale"], layer.scaling)
+        self.assertEqual(args["positions"].tolist(), [0])
+        self.assertIs(args["cos_sin_cache"], config.cos_sin)
+        self.assertEqual(args["n_wv_group"], config.n_wv_group)
+        self.assertTrue(args["enable_q_norm"])
+        self.assertEqual(args["rms_norm_eps"], config.rms_norm_eps)
 
     def test_both_sides_are_wired_with_their_own_pool_buffers(self):
         seen, fm, layer, out = self._run(ratio=2, seq_lens=[7])

@@ -248,6 +248,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_device_stream_capturing
 
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 if _is_npu:
@@ -2369,12 +2370,19 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
+        skip_npu_q_rope: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
         use_cp = is_cp_active(forward_batch)
         if _is_npu:
             prepared = dsv41_model_ops.try_prepare_qkv_lora(
-                self, x, positions, forward_batch, attn_backend, q_out
+                self,
+                x,
+                positions,
+                forward_batch,
+                attn_backend,
+                q_out,
+                skip_npu_q_rope=skip_npu_q_rope,
             )
             if prepared is not None:
                 return prepared, None
@@ -2578,7 +2586,7 @@ class MQALayer(MqaAttentionBase):
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm:
+            if self.q_head_norm and not skip_npu_q_rope:
                 q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
             if qkv_a is not None:
@@ -2590,9 +2598,10 @@ class MQALayer(MqaAttentionBase):
             cos4, sin4 = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
+            # The fused decoder rotates Q; KV still needs RoPE before storage.
             Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
+                kv.unsqueeze(1) if skip_npu_q_rope else q,
+                None if skip_npu_q_rope else kv.unsqueeze(1),
                 cos4,
                 sin4,
                 qk_nope_dim=self.qk_nope_head_dim,
@@ -2991,6 +3000,16 @@ class MQALayer(MqaAttentionBase):
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
+        fused_decode = None
+        if (
+            _is_npu
+            and not is_in_breakable_cuda_graph()
+            and not is_device_stream_capturing(positions.device)
+        ):
+            fused_decode = dsv41_model_ops.fused_decode_config(
+                self, attn_backend, forward_batch, positions
+            )
+
         q_rope_freqs = None
         if enable_decode_dp_for_prefill_cp:
             q, kv = self._forward_prepare_decode_dp_for_prefill_cp(
@@ -3050,6 +3069,7 @@ class MQALayer(MqaAttentionBase):
                 q_rope_out=q_rope,
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
+                skip_npu_q_rope=fused_decode is not None,
             )
             # set by _forward_prepare when q comes back unroped for the attention to rope
             q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
@@ -3149,6 +3169,8 @@ class MQALayer(MqaAttentionBase):
                     attn_kwargs["q_rope_freqs"] = q_rope_freqs
                 if enable_decode_dp_for_prefill_cp:
                     attn_kwargs["query_layout"] = query_layout
+                if fused_decode is not None:
+                    attn_kwargs["fused_decode"] = fused_decode
                 o = attn_backend.forward(
                     q=attn_q,
                     k=attn_k,
@@ -3160,7 +3182,8 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     **attn_kwargs,
                 )
-            o = o[:, tp_slice, :]
+            if not isinstance(o, tuple):
+                o = o[:, tp_slice, :]
         projected = None
         if _is_npu:
             projected = dsv41_model_ops.try_project_wv_o(
@@ -3187,7 +3210,26 @@ class MQALayer(MqaAttentionBase):
             else projected
         )
 
+    def _npu_mxfp8_wo_a(self, out_fp8, o_scale):
+        return npu_matmul_ops.transpose_quant_batchmatmul(
+            out_fp8,
+            self.wo_a.weight,
+            dtype=torch.bfloat16,
+            bias=None,
+            group_sizes=(0, 0, 32),
+            x1_scale=o_scale.view(torch.float8_e8m0fnu),
+            x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
+            perm_x1=(1, 0, 2),
+            perm_x2=(0, 1, 2),
+            perm_y=(1, 0, 2),
+        )
+
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
+        if self.use_npu_arch35_mxfp8_wo_a and isinstance(o, tuple):
+            # Fused FlashMLA applied inverse RoPE and packed two UE8M0 scales per int16.
+            out_fp8, out_sf = o
+            o_scale = out_sf.contiguous().unsqueeze(-1).view(torch.uint8)
+            return self._npu_mxfp8_wo_a(out_fp8, o_scale)
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
@@ -3276,18 +3318,7 @@ class MQALayer(MqaAttentionBase):
                 o, o_scale = npu_quant_ops.dynamic_mx_quant(
                     o, dst_type=torch.float8_e4m3fn
                 )
-                o = npu_matmul_ops.transpose_quant_batchmatmul(
-                    o,
-                    self.wo_a.weight,
-                    dtype=torch.bfloat16,
-                    bias=None,
-                    group_sizes=(0, 0, 32),
-                    x1_scale=o_scale.view(torch.float8_e8m0fnu),
-                    x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
-                    perm_x1=(1, 0, 2),
-                    perm_x2=(0, 1, 2),
-                    perm_y=(1, 0, 2),
-                )
+                o = self._npu_mxfp8_wo_a(o, o_scale)
             elif self.wo_a_fp8 and _wo_a_fp8_mxscale is not None:
                 # ROCm gfx950/gfx1250: same fp8 absorb GEMM as the DeepGEMM path below,
                 # but through aiter's e8m0 block-scale batched GEMM. The

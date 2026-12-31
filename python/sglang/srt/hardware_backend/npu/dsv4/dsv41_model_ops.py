@@ -10,17 +10,16 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.utils.common import e8m0_to_float
-from sglang.srt.model_executor.forward_context import (
-    get_token_to_kv_pool,
-)
+from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +35,14 @@ def _sf_to_fp32(sf: torch.Tensor) -> torch.Tensor:
     if sf.dtype == torch.uint8:
         return e8m0_to_float(sf)
     return sf.to(torch.float32)
+
+
+class FusedDecodeConfig(NamedTuple):
+    positions: torch.Tensor
+    cos_sin: torch.Tensor
+    enable_q_norm: bool
+    rms_norm_eps: float
+    n_wv_group: int
 
 
 class Dsv41ModelState:
@@ -109,6 +116,35 @@ def setup_layer(layer) -> None:
         return
     _setup_wv_o_proj(layer, state)
     _setup_qkv_lora(layer, state)
+
+
+def fused_decode_config(
+    layer, attn_backend, forward_batch, positions
+) -> Optional[FusedDecodeConfig]:
+    mode = forward_batch.forward_mode
+    if (
+        not envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE.get()
+        or not (
+            mode.is_decode()
+            or (
+                mode.is_target_verify()
+                and forward_batch.spec_algorithm is not None
+                and forward_batch.spec_algorithm.is_dspark()
+            )
+        )
+        or not getattr(attn_backend, "use_dsv41_flashmla", False)
+        or getattr(layer.wo_a, "lora_active", False)
+        or is_cp_active(forward_batch)
+    ):
+        return None
+    rope = Dsv4NpuRoPE.for_freqs(layer.freqs_cis, layer.rotary_emb)
+    return FusedDecodeConfig(
+        positions.reshape(-1),
+        rope.ensure_half_split(),
+        layer.q_head_norm,
+        layer.eps,
+        layer.n_local_groups,
+    )
 
 
 def _setup_wv_o_proj(layer, state: Dsv41ModelState) -> None:
@@ -316,6 +352,8 @@ def _forward_prepare_v41f_qkv_lora(
     forward_batch,
     attn_backend,
     q_out: Optional[torch.Tensor],
+    *,
+    skip_npu_q_rope: bool = False,
 ) -> torch.Tensor:
     import deep_gemm
     from sgl_kernel_npu.operators import norm as npu_norm_ops
@@ -356,16 +394,17 @@ def _forward_prepare_v41f_qkv_lora(
         index_q_b = index_q_b.contiguous()
     q = q.view(-1, layer.n_local_heads, layer.head_dim)
     # The kernel stops at the raw q_b GEMM output. V4.1 has no per-head
-    # RMSNorm (q_head_norm False). The q RoPE stays here; the indexer accepts
-    # the raw projection or the preprojected index Q folded into q_b.
-    if layer.q_head_norm:
-        q = npu_norm_ops.rms_norm(q, layer.q_rms_norm_ones, layer.eps)[0]
-    cos4_q, sin4_q = layer._get_npu_rope_position_cache(
-        forward_batch, positions, q.dtype, inverse=False
-    )
-    Dsv4NpuRoPE.apply_rotary_mul_inplace(
-        q, None, cos4_q, sin4_q, qk_nope_dim=layer.qk_nope_head_dim
-    )
+    # RMSNorm (q_head_norm False). Only unfused attention needs rotated Q;
+    # the indexer accepts raw Q or the index projection folded into q_b.
+    if not skip_npu_q_rope:
+        if layer.q_head_norm:
+            q = npu_norm_ops.rms_norm(q, layer.q_rms_norm_ones, layer.eps)[0]
+        cos4_q, sin4_q = layer._get_npu_rope_position_cache(
+            forward_batch, positions, q.dtype, inverse=False
+        )
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            q, None, cos4_q, sin4_q, qk_nope_dim=layer.qk_nope_head_dim
+        )
     if q_out is not None:
         q_out.copy_(q)
     if layer.compress_ratio in (1, 2) and (
@@ -394,6 +433,8 @@ def try_prepare_qkv_lora(
     forward_batch,
     attn_backend,
     q_out: Optional[torch.Tensor],
+    *,
+    skip_npu_q_rope: bool = False,
 ) -> Optional[torch.Tensor]:
     state = getattr(layer, "_dsv41_npu_state", None)
     if (
@@ -409,7 +450,14 @@ def try_prepare_qkv_lora(
     ):
         return None
     return _forward_prepare_v41f_qkv_lora(
-        layer, state, x, positions, forward_batch, attn_backend, q_out
+        layer,
+        state,
+        x,
+        positions,
+        forward_batch,
+        attn_backend,
+        q_out,
+        skip_npu_q_rope=skip_npu_q_rope,
     )
 
 
